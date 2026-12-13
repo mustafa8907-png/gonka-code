@@ -1053,11 +1053,14 @@ mod tests {
         let dir = TestDir::new();
         let tools = ToolRegistry::new(dir.path()).unwrap();
         let started = std::time::Instant::now();
+        // A command that blocks on both platforms so the 1s budget fires.
+        let slow = if cfg!(windows) {
+            "ping -n 30 127.0.0.1 >NUL"
+        } else {
+            "sleep 30"
+        };
         let outcome = tools
-            .execute(&call(
-                "exec",
-                json!({ "cmd": "sleep 30", "timeout": 1 }),
-            ))
+            .execute(&call("exec", json!({ "cmd": slow, "timeout": 1 })))
             .await;
         assert!(outcome.is_error);
         assert!(outcome.output.contains("timed out after 1s"));
@@ -1075,6 +1078,8 @@ mod tests {
         assert!(outcome.output.contains("between 1 and 120"));
     }
 
+    // The persistent shell is a POSIX feature; Windows always runs one-shot.
+    #[cfg(unix)]
     #[tokio::test]
     async fn exec_persistent_keeps_state_between_calls() {
         let dir = TestDir::new();
@@ -1097,6 +1102,7 @@ mod tests {
         assert!(outcome.output.contains("gonka-code"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn exec_persistent_captures_exit_code_and_stderr() {
         let dir = TestDir::new();
