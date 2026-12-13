@@ -10,7 +10,7 @@ use tokio::fs;
 /// How much the agent may do before it has to ask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PermissionMode {
-    /// Every `patch_file` and `exec` call needs an approval.
+    /// Every `patch_file`, `create_file` and `exec` call needs an approval.
     #[default]
     Ask,
     /// File edits run unasked; commands still need an approval.
@@ -64,8 +64,8 @@ impl PermissionMode {
     /// destructive filter (which [`decide`] applies on top of this).
     pub fn allows(self, tool: &str) -> bool {
         match self {
-            Self::Yolo => tool == "patch_file" || tool == "exec",
-            Self::AcceptEdits => tool == "patch_file",
+            Self::Yolo => tool == "patch_file" || tool == "create_file" || tool == "exec",
+            Self::AcceptEdits => tool == "patch_file" || tool == "create_file",
             Self::Ask | Self::Auto => false,
         }
     }
@@ -88,7 +88,7 @@ pub enum Decision {
 /// Evaluates a tool call: destructive filter first, then the mode policy.
 /// `read_lines` (and any future read-only tool) is always allowed.
 pub async fn decide(mode: PermissionMode, tool: &str, arguments: &Value) -> Decision {
-    if tool != "patch_file" && tool != "exec" {
+    if tool != "patch_file" && tool != "create_file" && tool != "exec" {
         return Decision::Allow;
     }
     if let Some(reason) = destructive_filter(tool, arguments) {
@@ -126,9 +126,25 @@ fn destructive_filter(tool: &str, arguments: &Value) -> Option<String> {
 /// empty replacement: that is a whole-file delete through the edit tool.
 async fn wipe_check(arguments: &Value) -> Option<String> {
     let path = arguments.get("path")?.as_str()?;
-    let search = arguments.get("search")?.as_str()?;
-    let replace = arguments.get("replace").and_then(Value::as_str)?;
-    if !replace.trim().is_empty() || search.is_empty() {
+    // Collect every (search, replace) pair the call carries: the new
+    // `patches` array, or the legacy single search/replace fields.
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    if let Some(patches) = arguments.get("patches").and_then(Value::as_array) {
+        for patch in patches {
+            if let (Some(search), Some(replace)) = (
+                patch.get("search").and_then(Value::as_str),
+                patch.get("replace").and_then(Value::as_str),
+            ) {
+                pairs.push((search, replace));
+            }
+        }
+    } else if let (Some(search), Some(replace)) = (
+        arguments.get("search").and_then(Value::as_str),
+        arguments.get("replace").and_then(Value::as_str),
+    ) {
+        pairs.push((search, replace));
+    }
+    if pairs.is_empty() || pairs.iter().any(|(_, replace)| !replace.trim().is_empty()) {
         return None;
     }
     let content = match fs::read_to_string(path).await {
@@ -136,7 +152,10 @@ async fn wipe_check(arguments: &Value) -> Option<String> {
         Err(_) => return None, // the tool itself reports the read failure
     };
     let total = content.trim().len();
-    if total > 0 && (search.len() as f64) >= total as f64 * 0.9 {
+    // All-empty replacements summing to nearly the whole file is a wipe
+    // split across patches; the single-patch case is the special case of 1.
+    let removed = pairs.iter().map(|(search, _)| search.len()).sum::<usize>();
+    if total > 0 && (removed as f64) >= total as f64 * 0.9 {
         return Some(format!(
             "refused: patch would delete nearly all of {path} ({total} chars); \
              rewrite the file with targeted patches instead"

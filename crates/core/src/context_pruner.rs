@@ -175,11 +175,11 @@ impl ToolTrace {
                     .unwrap_or_else(|| "?".to_string());
                 format!("[Pruned: {} {path}:{start}-{end}]", self.name)
             }
-            "patch_file" => {
+            "patch_file" | "create_file" => {
                 let path = string_argument(&self.arguments, "path")
                     .map(|value| compact(value, 80))
                     .unwrap_or_else(|| "?".to_string());
-                format!("[Pruned: patch_file {path}]")
+                format!("[Pruned: {} {path}]", self.name)
             }
             "exec" => {
                 let command = string_argument(&self.arguments, "cmd")

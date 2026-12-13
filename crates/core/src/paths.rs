@@ -47,6 +47,11 @@ pub fn workspace_sessions_dir(workspace: &Path) -> PathBuf {
     data_dir().join("sessions").join(workspace_hash(workspace))
 }
 
+/// `<data>/checkpoints/<workspace-hash>` — undo snapshots for this workspace.
+pub fn workspace_checkpoints_dir(workspace: &Path) -> PathBuf {
+    data_dir().join("checkpoints").join(workspace_hash(workspace))
+}
+
 /// Legacy per-workspace session directory, still readable for old sessions.
 pub fn legacy_sessions_dir(workspace: &Path) -> PathBuf {
     workspace.join(".gonka-code").join("sessions")

@@ -21,6 +21,7 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /new        start a fresh session\n\
   /sessions   list and resume saved sessions\n\
   /compact    summarize and compact the conversation\n\
+  /undo       undo the last file edit\n\
   /help       show this help\n\
   /model      connect a provider and choose a model\n\
   /update     check for and install the latest release\n\
@@ -507,6 +508,9 @@ async fn submit_command(
             app.busy = true;
             runtime.agent.command_tx.send(UserCommand::Compact).await?;
         }
+        "/undo" => {
+            runtime.agent.command_tx.send(UserCommand::Undo).await?;
+        }
         other if other.starts_with('/') => {
             app.push_notice("unknown command; type /help");
         }
@@ -823,7 +827,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /undo, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );

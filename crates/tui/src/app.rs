@@ -46,6 +46,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "Resume a saved session"),
     ("/skills", "List discovered workspace skills"),
     ("/compact", "Compact the conversation"),
+    ("/undo", "Undo the last file edit"),
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
@@ -635,6 +636,15 @@ impl App {
                 self.entries.push(ChatEntry::Notice(format!(
                     "sub-agent '{name}' finished: {}",
                     summary.lines().next().unwrap_or_default()
+                )));
+                self.follow_tail = true;
+            }
+            AgentEvent::Undone { paths } => {
+                self.seal_streams();
+                self.busy = false;
+                self.entries.push(ChatEntry::Notice(format!(
+                    "undone: {}",
+                    paths.join(", ")
                 )));
                 self.follow_tail = true;
             }
@@ -2188,6 +2198,7 @@ impl App {
 pub fn approval_preview(request: &ApprovalRequest) -> Vec<String> {
     match request.tool.as_str() {
         "patch_file" => patch_preview(&request.arguments),
+        "create_file" => create_preview(&request.arguments),
         "exec" => exec_preview(&request.arguments),
         _ => serde_json::to_string_pretty(&request.arguments)
             .map(|text| text.lines().map(str::to_string).collect())
@@ -2195,9 +2206,30 @@ pub fn approval_preview(request: &ApprovalRequest) -> Vec<String> {
     }
 }
 
+fn create_preview(arguments: &Value) -> Vec<String> {
+    let path = string_argument(arguments, "path").unwrap_or("?");
+    let mut lines = vec![format!("create_file {path}")];
+    if let Some(content) = string_argument(arguments, "content") {
+        lines.extend(content.lines().map(|line| format!("+ {line}")));
+    }
+    lines
+}
+
 fn patch_preview(arguments: &Value) -> Vec<String> {
     let path = string_argument(arguments, "path").unwrap_or("?");
     let mut lines = vec![format!("patch_file {path}")];
+    if let Some(patches) = arguments.get("patches").and_then(Value::as_array) {
+        if patches.len() > 1 {
+            lines.push(format!("{} patches", patches.len()));
+        }
+        for patch in patches {
+            if let (Some(s), Some(r)) = (string_argument(patch, "search"), string_argument(patch, "replace")) {
+                lines.extend(s.lines().map(|line| format!("- {line}")));
+                lines.extend(r.lines().map(|line| format!("+ {line}")));
+            }
+        }
+        return lines;
+    }
     let search = string_argument(arguments, "search")
         .or_else(|| string_argument(arguments, "old_text"))
         .or_else(|| string_argument(arguments, "old"));
@@ -2673,6 +2705,18 @@ fn render_tool_compact(
                 }
             }
         }
+        "create_file" => {
+            let path = string_argument(&tool.arguments, "path").unwrap_or("?");
+            lines.push(Line::from(Span::styled(
+                format!("› {} create_file {path}{}", tool_mark(tool), tool_time(tool)),
+                line_style(selected, TOOL),
+            )));
+            if let Some(content) = string_argument(&tool.arguments, "content") {
+                let limit = if tool.expanded { 500 } else { 6 };
+                push_diff_block(lines, "", &content, width, indent, false, limit);
+            }
+            push_compact_status(lines, tool, width, indent);
+        }
         "patch_file" => {
             let path = string_argument(&tool.arguments, "path").unwrap_or("?");
             lines.push(Line::from(Span::styled(
@@ -2781,6 +2825,7 @@ fn render_tool(
     match tool.name.as_str() {
         "read" | "read_lines" => render_read_tool(lines, tool, width, color),
         "patch_file" => render_patch_tool(lines, tool, width, color),
+        "create_file" => render_create_tool(lines, tool, width, color),
         "exec" => render_exec_tool(lines, tool, width, color),
         _ => render_generic_tool(lines, tool, width, color),
     }
@@ -2841,6 +2886,18 @@ fn render_patch_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: us
                 }
             }
         }
+    }
+    push_tool_status(lines, tool, width);
+    lines.push(border_line(width, "", '└', '┘', color));
+}
+
+fn render_create_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
+    let path = string_argument(&tool.arguments, "path").unwrap_or("?");
+    let title = format!("{} create_file {path}{}", tool_mark(tool), tool_time(tool));
+    lines.push(border_line(width, &title, '┌', '┐', color));
+    let limit = if tool.expanded { 500 } else { 8 };
+    if let Some(content) = string_argument(&tool.arguments, "content") {
+        push_diff_block(lines, "", &content, width, "", true, limit);
     }
     push_tool_status(lines, tool, width);
     lines.push(border_line(width, "", '└', '┘', color));
@@ -2926,7 +2983,7 @@ fn tool_summary(name: &str, arguments: &Value) -> String {
                 .unwrap_or(start + 199);
             format!("{path}:{start}-{end}")
         }
-        "patch_file" => string_argument(arguments, "path").unwrap_or("?").to_string(),
+        "patch_file" | "create_file" => string_argument(arguments, "path").unwrap_or("?").to_string(),
         "exec" => format!(
             "$ {}",
             string_argument(arguments, "cmd")

@@ -237,6 +237,16 @@ impl Agent {
                     )
                     .await?;
                 }
+                UserCommand::Undo => {
+                    match self.tools.undo_last() {
+                        Ok(paths) => {
+                            emit(&events, AgentEvent::Undone { paths }).await?;
+                        }
+                        Err(error) => {
+                            emit(&events, AgentEvent::Error(error)).await?;
+                        }
+                    }
+                }
                 UserCommand::Approve { .. } => {
                     emit(&events, AgentEvent::Error("no approval pending".into())).await?;
                 }
@@ -1155,6 +1165,7 @@ impl Agent {
                 }
                 Some(UserCommand::Prompt(_))
                 | Some(UserCommand::Compact)
+                | Some(UserCommand::Undo)
                 | Some(UserCommand::Answer { .. }) => {
                     emit(
                         events,
@@ -1224,8 +1235,8 @@ impl Agent {
                 }
                 Some(UserCommand::Prompt(_))
                 | Some(UserCommand::Compact)
+                | Some(UserCommand::Undo)
                 | Some(UserCommand::Approve { .. }) => {
-                    emit(
                         events,
                         AgentEvent::Error("question pending; answer first".into()),
                     )

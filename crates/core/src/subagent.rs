@@ -234,7 +234,7 @@ pub async fn run(
                 },
             )
             .await?;
-            let tool_outcome = if readonly && call.name == "patch_file" {
+            let tool_outcome = if readonly && (call.name == "patch_file" || call.name == "create_file") {
                 ToolOutcome {
                     output: "sub-agent is read-only".into(),
                     is_error: true,
@@ -323,7 +323,7 @@ fn specs(readonly: bool) -> Vec<ToolSpec> {
     if readonly {
         ToolRegistry::specs_for(&["read", "exec"])
     } else {
-        ToolRegistry::specs_for(&["read", "exec", "patch_file"])
+        ToolRegistry::specs_for(&["read", "exec", "patch_file", "create_file"])
     }
 }
 

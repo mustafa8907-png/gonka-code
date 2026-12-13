@@ -51,6 +51,9 @@ pub enum AgentEvent {
     },
     /// A model-written short title for the current session.
     SessionTitled { title: String },
+    /// A `/undo` restored the newest checkpoint. `paths` are the
+    /// workspace-relative files that were restored or removed.
+    Undone { paths: Vec<String> },
     /// A non-fatal status message (for example a retry notice).
     Notice(String),
     /// A non-fatal agent/provider error.
@@ -75,6 +78,8 @@ pub enum UserCommand {
     Prompt(String),
     /// Replace the conversation with a model-generated technical summary.
     Compact,
+    /// Restore the newest on-disk checkpoint of the last file edit.
+    Undo,
     Approve {
         id: String,
         allowed: bool,

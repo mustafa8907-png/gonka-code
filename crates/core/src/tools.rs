@@ -12,6 +12,7 @@ use tokio::{
     time::timeout,
 };
 
+use crate::checkpoint::CheckpointStore;
 use crate::llm::{ToolCall, ToolSpec};
 
 const MAX_READ_LINES: usize = 400;
@@ -120,6 +121,8 @@ pub struct ToolRegistry {
     /// directory and exported variables survive between calls. Shared by
     /// clones (sub-agents) so their persistent commands stay serialized.
     shell: std::sync::Arc<tokio::sync::Mutex<Option<ShellSession>>>,
+    /// On-disk undo backups taken before every successful edit.
+    checkpoints: CheckpointStore,
 }
 
 impl Clone for ToolRegistry {
@@ -130,6 +133,7 @@ impl Clone for ToolRegistry {
             exec_timeout: self.exec_timeout,
             skills_summary: self.skills_summary.clone(),
             shell: std::sync::Arc::clone(&self.shell),
+            checkpoints: self.checkpoints.clone(),
         }
     }
 }
@@ -147,6 +151,7 @@ impl ToolRegistry {
             exec_timeout: EXEC_TIMEOUT,
             skills_summary: None,
             shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            checkpoints: CheckpointStore::for_workspace(&root),
         })
     }
 
@@ -160,6 +165,17 @@ impl ToolRegistry {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Handles a `/undo` command: restores the newest checkpoint and
+    /// returns the workspace-relative paths it touched.
+    pub fn undo_last(&self) -> Result<Vec<String>, String> {
+        self.checkpoints.undo_last()
+    }
+
+    /// Whether an undo snapshot is waiting.
+    pub fn has_checkpoint(&self) -> bool {
+        self.checkpoints.has_checkpoint()
     }
 
     /// Compact schemas: every extra description costs tokens on every model
@@ -217,15 +233,45 @@ Max 400 lines per call; truncated output names the next range."
             },
             ToolSpec {
                 name: "patch_file".into(),
-                description: "Replace exactly one unique exact substring in a file.".into(),
+                description: "Replace one or more unique exact substrings in an existing file. \
+Args: path; patches (array of {search, replace} — each search must match exactly once in the \
+original content; all patches are validated before any write, so a failure leaves the file \
+unchanged); or a single {search, replace} pair. patch_file cannot create files — use create_file.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
+                        "patches": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "search": { "type": "string" },
+                                    "replace": { "type": "string" }
+                                },
+                                "required": ["search", "replace"],
+                                "additionalProperties": false
+                            }
+                        },
                         "search": { "type": "string" },
                         "replace": { "type": "string" }
                     },
-                    "required": ["path", "search", "replace"],
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "create_file".into(),
+                description: "Create a NEW file with the given content. Fails if the file \
+already exists — use patch_file to edit an existing file. Missing parent directories are \
+created. Args: path; content (may be empty).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "content": { "type": "string" }
+                    },
+                    "required": ["path", "content"],
                     "additionalProperties": false
                 }),
             },
@@ -344,6 +390,7 @@ their labeled reports are returned together."
             // older transcripts still execute those calls.
             "read" | "read_lines" => self.read(&arguments).await,
             "patch_file" => self.patch_file(&arguments).await,
+            "create_file" => self.create_file(&arguments).await,
             "exec" => self.exec(&arguments, progress).await,
             // Routed by the agent loop to the client; reaching this means the
             // routing was skipped.
@@ -471,27 +518,90 @@ their labeled reports are returned together."
 
     async fn patch_file(&self, arguments: &Value) -> Result<String, String> {
         let raw_path = required_str(arguments, "path")?;
-        let search = required_str(arguments, "search")?;
-        let replace = required_str(arguments, "replace")?;
-        if search.is_empty() {
-            return Err("search must not be empty".into());
-        }
+        let patches = patch_list(arguments)?;
 
         let path = self.resolve(raw_path).await?;
         let content = fs::read_to_string(&path)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
-        let matches = content.matches(search).count();
-        match matches {
-            0 => return Err(format!("search not found in {raw_path}")),
-            1 => {}
-            count => return Err(format!("search is not unique ({count} matches in {raw_path})")),
+        // Validate every patch against the original content before writing:
+        // `replacen` runs only after all searches are proven unique, so a bad
+        // patch leaves the file byte-for-byte unchanged.
+        for (index,(search,_)) in patches.iter().enumerate() {
+            let matches = content.matches(search).count();
+            match matches {
+                0 => return Err(format!("patch {}: search not found in {raw_path}", index + 1)),
+                1 => {}
+                count => return Err(format!("patch {}: search is not unique ({count} matches in {raw_path})", index + 1)),
+            }
         }
-        let updated = content.replacen(search, replace, 1);
+        let mut updated = content;
+        for (search, replace) in &patches {
+            updated = updated.replacen(search, replace, 1);
+        }
+        self.checkpoint(&[path.clone()]);
         fs::write(&path, updated)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
-        Ok("ok".into())
+        Ok(format!("ok ({n} patch{n_plural} applied to {raw_path})", n = patches.len(), n_plural = if patches.len() == 1 { "" } else { "es" }))
+    }
+
+    async fn create_file(&self, arguments: &Value) -> Result<String, String> {
+        let raw_path = required_str(arguments, "path")?;
+        let content = required_str(arguments, "content")?;
+        let path = self.resolve_for_create(raw_path).await?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|error| format!("{raw_path}: {error}"))?;
+        }
+        self.checkpoint(&[path.clone()]);
+        fs::write(&path, content)
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        Ok(format!("created {raw_path}"))
+    }
+
+    /// Best-effort undo snapshot: backups live outside the workspace, so a
+    /// failure here must never block the edit itself.
+    fn checkpoint(&self, paths: &[PathBuf]) {
+        let _ = self.checkpoints.snapshot_files(paths);
+    }
+
+    /// Resolves a to-be-created path: the parent must canonicalize inside
+    /// the workspace; the final component may not exist yet.
+    async fn resolve_for_create(&self, raw: &str) -> Result<PathBuf, String> {
+        let candidate = Path::new(raw);
+        let candidate = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            self.root.join(candidate)
+        };
+        if candidate.exists() {
+            return Err(format!("file already exists: {raw} (use patch_file to edit it)"));
+        }
+        let mut ancestor = candidate.clone();
+        let mut missing: Vec<std::ffi::OsString> = Vec::new();
+        while !ancestor.exists() {
+            match ancestor.file_name() {
+                Some(name) => missing.push(name.to_os_string()),
+                None => return Err(format!("invalid path: {raw}")),
+            }
+            if !ancestor.pop() {
+                break;
+            }
+        }
+        let canonical = fs::canonicalize(&ancestor)
+            .await
+            .map_err(|error| format!("{raw}: {error}"))?;
+        if !canonical.starts_with(&self.root) {
+            return Err(format!("path outside workspace: {raw}"));
+        }
+        let mut resolved = canonical;
+        for name in missing.iter().rev() {
+            resolved.push(name);
+        }
+        Ok(resolved)
     }
 
     /// Per-call timeout: `timeout` argument (seconds) clamped to 1-120,
@@ -768,6 +878,43 @@ fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> 
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing string argument: {key}"))
+}
+
+/// Normalizes patch input: either the legacy single `{search, replace}` pair
+/// or the multi-patch form `patches: [{search, replace}, ...]`.
+fn patch_list(arguments: &Value) -> Result<Vec<(String, String)>, String> {
+    if let Some(patches) = arguments.get("patches") {
+        let list = patches
+            .as_array()
+            .ok_or_else(|| "patches must be an array".to_string())?;
+        if list.is_empty() {
+            return Err("patches must not be empty".into());
+        }
+        list.iter()
+            .enumerate()
+            .map(|(index, patch)| {
+                let search = patch
+                    .get("search")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("patch {}: missing string argument: search", index + 1))?;
+                if search.is_empty() {
+                    return Err(format!("patch {}: search must not be empty", index + 1));
+                }
+                let replace = patch
+                    .get("replace")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("patch {}: missing string argument: replace", index + 1))?;
+                Ok((search.to_string(), replace.to_string()))
+            })
+            .collect()
+    } else {
+        let search = required_str(arguments, "search")?;
+        let replace = required_str(arguments, "replace")?;
+        if search.is_empty() {
+            return Err("search must not be empty".into());
+        }
+        Ok(vec![(search.to_string(), replace.to_string())])
+    }
 }
 
 /// Approximate size of the joined read output rows, in bytes.

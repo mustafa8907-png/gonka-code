@@ -236,6 +236,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         println!("[compact] summarizing the conversation...");
                     }
+                    "/undo" => {
+                        if command_tx.send(UserCommand::Undo).await.is_err() {
+                            break;
+                        }
+                        println!("[undo] restoring the last file edit...");
+                    }
                     other if other.starts_with('/') => {
                         println!("unknown command; type /help");
                         print!("> ");
@@ -332,6 +338,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                     }
+                    AgentEvent::Undone { paths } => {
+                        end_stream(&mut streamed);
+                        println!("[undo] {}", paths.join(", "));
+                    }
                     AgentEvent::SessionTitled { title } => {
                         end_stream(&mut streamed);
                         println!("[session] {title}");
@@ -414,7 +424,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
              GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /help, /compact, /quit; approvals: y = allow, n = deny"
+         commands: /help, /compact, /undo, /quit; approvals: y = allow, n = deny"
     );
 }
 

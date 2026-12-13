@@ -1,0 +1,285 @@
+//! On-disk undo checkpoints for file edits.
+//!
+//! Before any `patch_file` / `create_file` write succeeds, the current
+//! contents of the touched files are copied into the global data directory
+//! (`<data>/checkpoints/<workspace-hash>/<seq>/`, alongside the sessions).
+//! [`CheckpointStore::undo_last`] restores the newest snapshot: files that
+//! existed are rewritten with their backed-up bytes and files that a
+//! `create_file` just made are deleted. Snapshots are consumed by undo, so
+//! repeated `/undo` calls walk backwards through earlier edits.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde_json::{json, Value};
+
+use crate::paths;
+
+/// One snapshot on disk: a manifest (`manifest.json`) plus one backup file
+/// per path that existed when the snapshot was taken.
+#[derive(Debug, Clone)]
+pub struct CheckpointStore {
+    workspace: PathBuf,
+    dir: PathBuf,
+}
+
+impl CheckpointStore {
+    pub fn for_workspace(workspace: &Path) -> Self {
+        Self {
+            workspace: workspace.to_path_buf(),
+            dir: paths::workspace_checkpoints_dir(workspace),
+        }
+    }
+
+    /// Directory holding every snapshot for this workspace.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Snapshots `paths` (deduplicated) into the next sequence directory.
+    /// Paths that do not exist yet are recorded as absent, so undoing a
+    /// `create_file` deletes the file again.
+    pub fn snapshot_files(&self, paths: &[PathBuf]) -> Result<PathBuf, String> {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut entries: Vec<Value> = Vec::new();
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let relative = self
+                .relative_label(path)
+                .ok_or_else(|| format!("path outside workspace: {}", path.display()))?;
+            let backup_name = entries.len().to_string();
+            entries.push(json!({
+                "path": relative,
+                "existed": path.exists(),
+                "backup": backup_name,
+            }));
+        }
+        if entries.is_empty() {
+            return Err("no files to checkpoint".into());
+        }
+
+        let seq = self.next_sequence()?;
+        let snapshot = self.dir.join(format!("{seq:06}"));
+        let backups = snapshot.join("files");
+        fs::create_dir_all(&backups)
+            .map_err(|error| format!("checkpoint {}: {error}", snapshot.display()))?;
+        for entry in &entries {
+            if entry["existed"].as_bool() == Some(true) {
+                let source = self.workspace.join(entry["path"].as_str().unwrap_or_default());
+                let target = backups.join(entry["backup"].as_str().unwrap_or_default());
+                let bytes = fs::read(&source)
+                    .map_err(|error| format!("checkpoint {}: {error}", source.display()))?;
+                fs::write(&target, bytes)
+                    .map_err(|error| format!("checkpoint {}: {error}", target.display()))?;
+            }
+        }
+        let manifest = json!({ "sequence": seq, "files": entries });
+        fs::write(
+            snapshot.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| format!("checkpoint manifest: {error}"))?;
+        Ok(snapshot)
+    }
+
+    /// Whether any snapshot is waiting to be undone.
+    pub fn has_checkpoint(&self) -> bool {
+        self.latest_snapshot().is_ok()
+    }
+
+    /// Restores the newest snapshot and removes it. Returns the paths that
+    /// were restored or deleted, relative to the workspace when possible.
+    pub fn undo_last(&self) -> Result<Vec<String>, String> {
+        let snapshot = self.latest_snapshot()?;
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(snapshot.join("manifest.json"))
+                .map_err(|error| format!("checkpoint manifest: {error}"))?,
+        )
+        .map_err(|error| format!("checkpoint manifest: {error}"))?;
+        let entries = manifest["files"]
+            .as_array()
+            .ok_or_else(|| "checkpoint manifest has no file list".to_string())?;
+
+        let mut restored: Vec<String> = Vec::new();
+        for entry in entries {
+            let relative = entry["path"]
+                .as_str()
+                .ok_or_else(|| "checkpoint entry without a path".to_string())?;
+            let target = self.workspace.join(relative);
+            self.ensure_inside_workspace(&target)?;
+            if entry["existed"].as_bool() == Some(true) {
+                let backup = snapshot
+                    .join("files")
+                    .join(entry["backup"].as_str().unwrap_or_default());
+                let bytes = fs::read(&backup)
+                    .map_err(|error| format!("checkpoint backup {}: {error}", backup.display()))?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|error| format!("restore {}: {error}", target.display()))?;
+                }
+                fs::write(&target, bytes)
+                    .map_err(|error| format!("restore {}: {error}", target.display()))?;
+            } else if target.exists() {
+                fs::remove_file(&target)
+                    .map_err(|error| format!("restore {}: {error}", target.display()))?;
+            }
+            restored.push(relative.to_string());
+        }
+        let _ = fs::remove_dir_all(&snapshot);
+        Ok(restored)
+    }
+
+    fn latest_snapshot(&self) -> Result<PathBuf, String> {
+        let entries = fs::read_dir(&self.dir)
+            .map_err(|error| format!("checkpoints {}: {error}", self.dir.display()))?;
+        let mut latest: Option<(u64, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(seq) = name.to_str().and_then(|text| text.parse::<u64>().ok()) else {
+                continue;
+            };
+            if entry.path().join("manifest.json").is_file()
+                && latest.as_ref().is_none_or(|(best, _)| seq > *best)
+            {
+                latest = Some((seq, entry.path()));
+            }
+        }
+        latest
+            .map(|(_, path)| path)
+            .ok_or_else(|| "nothing to undo: no checkpoint saved yet".to_string())
+    }
+
+    fn next_sequence(&self) -> Result<u64, String> {
+        match fs::read_dir(&self.dir) {
+            Ok(entries) => Ok(entries
+                .flatten()
+                .filter_map(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|text| text.parse::<u64>().ok())
+                })
+                .max()
+                .map_or(0, |max| max + 1)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(format!("checkpoints {}: {error}", self.dir.display())),
+        }
+    }
+
+    /// Workspace-relative label stored in the manifest.
+    fn relative_label(&self, path: &Path) -> Option<String> {
+        // `path` is normally already canonical (it came from
+        // `ToolRegistry::resolve`); the workspace may not be, so canonicalize
+        // it when it exists and fall back to the raw path otherwise.
+        let root = self
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace.clone());
+        let absolute = if let Ok(canonical) = path.canonicalize() {
+            canonical
+        } else {
+            path.to_path_buf()
+        };
+        absolute
+            .strip_prefix(&root)
+            .ok()
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .filter(|relative| !relative.is_empty())
+    }
+
+    fn ensure_inside_workspace(&self, target: &Path) -> Result<(), String> {
+        let root = self
+            .workspace
+            .canonicalize()
+            .unwrap_or_else(|_| self.workspace.clone());
+        let mut probe = target.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() {
+                break;
+            }
+        }
+        let canonical = probe
+            .canonicalize()
+            .unwrap_or_else(|_| probe.clone());
+        if canonical.starts_with(&root) {
+            Ok(())
+        } else {
+            Err(format!(
+                "checkpoint path outside workspace: {}",
+                target.display()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_workspace() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "gonka-checkpoint-test-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn undo_restores_edited_file_and_removes_created_file() {
+        // Keep snapshots inside the temp workspace tree via GONKA_HOME would
+        // race other tests; instead point the store at a temp dir by hand.
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        let edited = workspace.join("a.txt");
+        let created = workspace.join("nested/new.txt");
+        fs::write(&edited, "before").unwrap();
+
+        store.snapshot_files(&[edited.clone(), created.clone()]).unwrap();
+        fs::write(&edited, "after").unwrap();
+        fs::create_dir_all(created.parent().unwrap()).unwrap();
+        fs::write(&created, "brand new").unwrap();
+
+        let restored = store.undo_last().unwrap();
+        assert_eq!(restored, vec!["a.txt".to_string(), "nested/new.txt".to_string()]);
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "before");
+        assert!(!created.exists());
+        // The snapshot was consumed: a second undo has nothing left.
+        assert!(store.undo_last().is_err());
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn snapshots_stack_in_sequence() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        let file = workspace.join("a.txt");
+        fs::write(&file, "v1").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "v2").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "v3").unwrap();
+
+        store.undo_last().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v2");
+        store.undo_last().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+        let _ = fs::remove_dir_all(&workspace);
+    }
+}
