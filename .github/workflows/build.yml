@@ -93,7 +93,7 @@ jobs:
           key: ${{ runner.os }}-cargo-release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-release-${{ matrix.target }}-
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} --bins
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }} --bins
       - name: Package (unix)
         if: runner.os != 'Windows'
         run: |
