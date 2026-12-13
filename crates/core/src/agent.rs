@@ -31,7 +31,7 @@ outcomes, open TODOs, and constraints. Be concise but technical. Reply with only
 
 /// Default model/tool iterations per user turn. Coding work often needs many
 /// read/patch/exec cycles, so the cap is deliberately generous; a runaway
-/// loop is still bounded and `PITHGRID_MAX_STEPS` can tighten it.
+/// loop is still bounded and `GONKA_MAX_STEPS` can tighten it.
 pub const DEFAULT_MAX_STEPS: usize = 100;
 /// Default number of retries for transient provider failures. Provider
 /// blips are the single largest cause of lost turns, so the budget is
@@ -1815,7 +1815,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "pithgrid-agent-test-{}-{stamp}-{}",
+                "gonka-code-agent-test-{}-{stamp}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));

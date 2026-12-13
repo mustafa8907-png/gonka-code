@@ -1,8 +1,8 @@
 //! Universal per-user data locations.
 //!
 //! Everything persistent lives in one global tree instead of a per-workspace
-//! `.pithgrid/` directory: `$PITHGRID_HOME` wins, then `$XDG_DATA_HOME/pithgrid`,
-//! then `~/.local/share/pithgrid`. Sessions are grouped per workspace by a
+//! `.gonka-code/` directory: `$GONKA_HOME` wins, then `$XDG_DATA_HOME/gonka-code`,
+//! then `~/.local/share/gonka-code`. Sessions are grouped per workspace by a
 //! stable hash of the canonical workspace path, and `provider.json` (model
 //! settings) is shared across workspaces.
 
@@ -12,18 +12,18 @@ use std::{
 
 /// Root of the global data tree (`provider.json`, `sessions/…`).
 pub fn data_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("PITHGRID_HOME") {
+    if let Ok(home) = std::env::var("GONKA_HOME") {
         if !home.trim().is_empty() {
             return PathBuf::from(home);
         }
     }
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("pithgrid");
+            return PathBuf::from(xdg).join("gonka-code");
         }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".local/share/pithgrid")
+    PathBuf::from(home).join(".local/share/gonka-code")
 }
 
 /// FNV-1a: tiny, stable across releases, no dependencies.
@@ -49,7 +49,7 @@ pub fn workspace_sessions_dir(workspace: &Path) -> PathBuf {
 
 /// Legacy per-workspace session directory, still readable for old sessions.
 pub fn legacy_sessions_dir(workspace: &Path) -> PathBuf {
-    workspace.join(".pithgrid").join("sessions")
+    workspace.join(".gonka-code").join("sessions")
 }
 
 /// Global `provider.json` path (model/provider settings).
@@ -59,7 +59,7 @@ pub fn provider_path() -> PathBuf {
 
 /// Legacy per-workspace `provider.json` path, used for one-time migration.
 pub fn legacy_provider_path(workspace: &Path) -> PathBuf {
-    workspace.join(".pithgrid").join("provider.json")
+    workspace.join(".gonka-code").join("provider.json")
 }
 
 #[cfg(test)]
@@ -76,14 +76,14 @@ mod tests {
     }
 
     #[test]
-    fn pithgrid_home_overrides_everything() {
+    fn gonka_code_home_overrides_everything() {
         // SAFETY: tests run single-threaded per process variable; restore after.
-        let previous = std::env::var("PITHGRID_HOME").ok();
-        std::env::set_var("PITHGRID_HOME", "/tmp/pithgrid-home-test");
-        assert_eq!(data_dir(), PathBuf::from("/tmp/pithgrid-home-test"));
+        let previous = std::env::var("GONKA_HOME").ok();
+        std::env::set_var("GONKA_HOME", "/tmp/gonka-code-home-test");
+        assert_eq!(data_dir(), PathBuf::from("/tmp/gonka-code-home-test"));
         match previous {
-            Some(value) => std::env::set_var("PITHGRID_HOME", value),
-            None => std::env::remove_var("PITHGRID_HOME"),
+            Some(value) => std::env::set_var("GONKA_HOME", value),
+            None => std::env::remove_var("GONKA_HOME"),
         }
     }
 }

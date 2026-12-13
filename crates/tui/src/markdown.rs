@@ -12,9 +12,9 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TEXT: Color = Color::Reset;
-const ACCENT: Color = Color::Rgb(52, 211, 153);
-const CODE: Color = Color::Rgb(210, 153, 34);
-const LINK: Color = Color::Rgb(88, 166, 255);
+const ACCENT: Color = Color::White;
+const CODE: Color = Color::Gray;
+const LINK: Color = Color::White;
 const DIM: Color = Color::DarkGray;
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {

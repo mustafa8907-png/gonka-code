@@ -68,15 +68,15 @@ impl OpenAiConfig {
                     .map_err(|_| LlmError::Config("OPENAI_MAX_TOKENS must be an integer".into()))?,
             );
         }
-        if let Ok(value) = env::var("PITHGRID_INCLUDE_USAGE") {
+        if let Ok(value) = env::var("GONKA_INCLUDE_USAGE") {
             config.include_usage = matches!(value.trim(), "1" | "true" | "yes");
         }
         config.prompt_cache_key = env::var("OPENAI_PROMPT_CACHE_KEY")
             .ok()
-            .or_else(|| env::var("PITHGRID_PROMPT_CACHE_KEY").ok())
+            .or_else(|| env::var("GONKA_PROMPT_CACHE_KEY").ok())
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        if let Ok(value) = env::var("PITHGRID_THINKING_EFFORT") {
+        if let Ok(value) = env::var("GONKA_THINKING_EFFORT") {
             config.thinking_effort = ThinkingEffort::from_config(&value)?;
         }
         Ok(config)

@@ -2,7 +2,7 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEventKind};
 use futures_util::StreamExt;
-use pithgrid_core::{
+use gonka_core::{
     Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
     Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
     DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
@@ -16,7 +16,7 @@ use crate::{
     terminal, ui, update,
 };
 
-const HELP: &str = "PithGrid TUI commands:\n\
+const HELP: &str = "Gonka Code TUI commands:\n\
   /about      show version and workspace information\n\
   /new        start a fresh session\n\
   /sessions   list and resume saved sessions\n\
@@ -34,7 +34,7 @@ const HELP: &str = "PithGrid TUI commands:\n\
   Click a tool/thinking block, or press Ctrl+t, to expand it.\n\
   Press Esc once, then Esc again, to stop the active model.\n\
   Approvals: ↑/↓ picks Allow, Allow for this session, Deny or Deny for a reason.\n\
-  Ctrl+C, or Esc on an empty prompt, exits PithGrid.";
+  Ctrl+C, or Esc on an empty prompt, exits Gonka Code.";
 
 #[derive(Debug, Clone, Copy)]
 struct Options {
@@ -121,20 +121,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = AgentConfig::new(&workspace);
     config.mode = options.mode;
-    config.max_steps = env_usize("PITHGRID_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
-    config.llm_retries = env_usize("PITHGRID_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
-    config.retry_delay_ms = env_u64("PITHGRID_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY_MS)?;
+    config.max_steps = env_usize("GONKA_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
+    config.llm_retries = env_usize("GONKA_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
+    config.retry_delay_ms = env_u64("GONKA_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY_MS)?;
     config.prune_after_turns =
-        env_usize("PITHGRID_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
-    config.prune_min_chars = env_usize("PITHGRID_PRUNE_MIN_CHARS", config.prune_min_chars)?;
-    config.repo_map_tokens = env_usize("PITHGRID_REPO_MAP_TOKENS", config.repo_map_tokens)?;
-    let input_price = env_f64("PITHGRID_INPUT_PRICE", 0.0)?;
-    let output_price = env_f64("PITHGRID_OUTPUT_PRICE", 0.0)?;
+        env_usize("GONKA_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
+    config.prune_min_chars = env_usize("GONKA_PRUNE_MIN_CHARS", config.prune_min_chars)?;
+    config.repo_map_tokens = env_usize("GONKA_REPO_MAP_TOKENS", config.repo_map_tokens)?;
+    let input_price = env_f64("GONKA_INPUT_PRICE", 0.0)?;
+    let output_price = env_f64("GONKA_OUTPUT_PRICE", 0.0)?;
     config.pricing = Pricing {
         input_per_million: input_price,
         output_per_million: output_price,
-        cache_read_per_million: env_f64("PITHGRID_CACHE_READ_PRICE", input_price * 0.1)?,
-        cache_write_per_million: env_f64("PITHGRID_CACHE_WRITE_PRICE", input_price * 1.25)?,
+        cache_read_per_million: env_f64("GONKA_CACHE_READ_PRICE", input_price * 0.1)?,
+        cache_write_per_million: env_f64("GONKA_CACHE_WRITE_PRICE", input_price * 1.25)?,
     };
 
     let (session, history, session_notice) = if options.session {
@@ -221,8 +221,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             discovered.summary()
         ));
     }
-    app.push_notice("PithGrid ready. Type / for commands, ? for shortcuts.");
-    app.context_window = env_usize("PITHGRID_CONTEXT_WINDOW", app.context_window)?;
+    app.push_notice("Gonka Code ready. Type / for commands, ? for shortcuts.");
+    app.context_window = env_usize("GONKA_CONTEXT_WINDOW", app.context_window)?;
 
     let startup_update = update_tx.clone();
     tokio::spawn(async move {
@@ -450,7 +450,7 @@ async fn submit_command(
         }
         "/help" => app.push_notice(HELP),
         "/about" => app.push_notice(format!(
-            "PithGrid CLI v{}\nWorkspace: {}\nProvider: {}\nModel: {}\nRepo map: {} tok",
+            "Gonka Code CLI v{}\nWorkspace: {}\nProvider: {}\nModel: {}\nRepo map: {} tok",
             env!("CARGO_PKG_VERSION"),
             runtime.workspace.display(),
             app.provider,
@@ -720,18 +720,18 @@ fn start_update(app: &mut App, runtime: &mut Runtime, update_tx: &mpsc::Sender<U
         let result = async {
             let info = update::check().await?;
             if !info.available() {
-                return Ok::<_, String>(format!("PithGrid {} is up to date", info.current));
+                return Ok::<_, String>(format!("Gonka Code {} is up to date", info.current));
             }
             let _ = tx
                 .send(UpdateEvent::Status(
                     FooterTone::Working,
-                    format!("Downloading and building PithGrid {}", info.latest),
+                    format!("Downloading and building Gonka Code {}", info.latest),
                 ))
                 .await;
             let root = update::install(&info.latest).await?;
             update::schedule_apply(&root)?;
             Ok(format!(
-                "PithGrid {} ready · restart to apply the update",
+                "Gonka Code {} ready · restart to apply the update",
                 info.latest
             ))
         }
@@ -741,17 +741,17 @@ fn start_update(app: &mut App, runtime: &mut Runtime, update_tx: &mpsc::Sender<U
 }
 
 async fn upgrade_from_cli() -> Result<(), Box<dyn std::error::Error>> {
-    println!("Checking crates.io for the latest PithGrid release...");
+    println!("Checking crates.io for the latest Gonka Code release...");
     let info = update::check().await?;
     if !info.available() {
-        println!("PithGrid {} is up to date.", info.current);
+        println!("Gonka Code {} is up to date.", info.current);
         return Ok(());
     }
-    println!("Downloading and building PithGrid {}...", info.latest);
+    println!("Downloading and building Gonka Code {}...", info.latest);
     let root = update::install(&info.latest).await?;
     update::schedule_apply(&root)?;
     println!(
-        "PithGrid {} is ready; the update will be applied as this process exits.",
+        "Gonka Code {} is ready; the update will be applied as this process exits.",
         info.latest
     );
     Ok(())
@@ -794,9 +794,9 @@ fn parse_args() -> Result<Options, String> {
 
 fn print_help() {
     println!(
-        "PithGrid TUI\n\
+        "Gonka Code TUI\n\
          \n\
-         usage: pithgrid [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session] [--upgrade]\n\
+         usage: gonka [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session] [--upgrade]\n\
          \n\
          --upgrade     install the latest release, then exit\n\
          --mode        permission mode: ask (default), accept-edits (edits run\n\
@@ -806,21 +806,22 @@ fn print_help() {
          --resume      load the newest session transcript for this workspace\n\
          --no-session  disable transcript recording\n\
          \n\
-         Without a connected provider PithGrid starts idle; use /model inside\n\
-         the TUI to connect Claude, ChatGPT, Gemini or a local\n\
-         OpenAI-compatible endpoint. The choice is saved in\n\
-         the global data directory and restored on the next launch.\n\
+         Without a connected provider Gonka Code starts idle; use /model inside\n\
+         the TUI to connect a Gonka Network broker, Claude, ChatGPT, Gemini or a\n\
+         local OpenAI-compatible endpoint. The choice is saved in the global\n\
+         data directory and restored on the next launch.\n\
          \n\
-         env: PITHGRID_PROVIDER=openai|anthropic|gemini\n\
+         env: GONKA_PROVIDER=openai|anthropic|gemini|gonka\n\
+              GONKA_BROKER_URL / GONKA_BROKER_API_KEY / GONKA_MODEL\n\
               OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY\n\
               OPENAI_BASE_URL / ANTHROPIC_BASE_URL / GEMINI_BASE_URL\n\
               OPENAI_MODEL / ANTHROPIC_MODEL / GEMINI_MODEL\n\
-              PITHGRID_INPUT_PRICE / PITHGRID_OUTPUT_PRICE (USD per 1M tokens)\n\
-              PITHGRID_CACHE_READ_PRICE / PITHGRID_CACHE_WRITE_PRICE\n\
-              PITHGRID_CONTEXT_WINDOW (tokens, drives the ctx gauge)\n\
-              PITHGRID_PRUNE_AFTER_TURNS, PITHGRID_PRUNE_MIN_CHARS\n\
-              PITHGRID_REPO_MAP_TOKENS (0 disables the repo map)\n\
-              PITHGRID_THINKING_EFFORT=auto|low|medium|high\n\
+              GONKA_INPUT_PRICE / GONKA_OUTPUT_PRICE (USD per 1M tokens)\n\
+              GONKA_CACHE_READ_PRICE / GONKA_CACHE_WRITE_PRICE\n\
+              GONKA_CONTEXT_WINDOW (tokens, drives the ctx gauge)\n\
+              GONKA_PRUNE_AFTER_TURNS, GONKA_PRUNE_MIN_CHARS\n\
+              GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
+              GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
          commands: /about, /new, /sessions, /compact, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\

@@ -18,26 +18,26 @@ use crate::{
         Overlay, PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT,
     },
     input::InputEditor,
-    providers::ProviderKind,
+    providers::{ProviderKind, GONKA_BROKERS},
 };
 
 // The UI paints no background of its own, so text follows the terminal theme;
 // only accents carry fixed colors.
 const DIM: Color = Color::DarkGray;
 const TEXT: Color = Color::Reset;
-const BLUE: Color = Color::Rgb(88, 166, 255);
-const LIGHT_BLUE: Color = Color::Rgb(125, 199, 255);
-const YELLOW: Color = Color::Rgb(210, 153, 34);
-const RED: Color = Color::Rgb(248, 81, 73);
+const BLUE: Color = Color::White;
+const LIGHT_BLUE: Color = Color::White;
+const YELLOW: Color = Color::Gray;
+const RED: Color = Color::White;
 
 /// Chunky geometric P drawn from half blocks, one string per terminal row.
 const LOGO: [&str; 6] = [
-    "██▀▀▀▀█▄",
-    "██▄▄▄▄█▀",
-    "██",
-    "██",
-    "██",
-    "██",
+    "████████",
+    "██▀▀▀▀▀▀",
+    "██  ▄▄▄▄",
+    "██  ██ ██",
+    "██▄▄██ ██",
+    "▀▀▀▀▀▀▀▀",
 ];
 
 const TIPS: [&str; 4] = [
@@ -305,8 +305,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, status: &crate::app::FooterS
     let color = match status.tone {
         FooterTone::Info => DIM,
         FooterTone::Working => ACCENT,
-        FooterTone::Success => Color::Green,
-        FooterTone::Error => Color::Red,
+        FooterTone::Success => Color::White,
+        FooterTone::Error => Color::White,
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -495,6 +495,9 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         let percent_x = if matches!(overlay.as_ref(), Some(Overlay::Sessions(_))) { 90 } else { 76 };
         let inner_lines = match overlay.as_ref() {
             Some(Overlay::Models(ModelModal::Providers { .. })) => 16,
+            Some(Overlay::Models(ModelModal::Brokers { .. })) => {
+                GONKA_BROKERS.len() as u16 + 7
+            }
             Some(Overlay::Models(ModelModal::ProviderName { .. })) => 8,
             Some(Overlay::Models(ModelModal::BaseUrl { .. })) => 8,
             Some(Overlay::Models(ModelModal::ApiKey { error, .. })) => if error.is_some() { 9 } else { 8 },
@@ -526,6 +529,9 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         }
         Some(Overlay::Models(ModelModal::Providers { selected })) => {
             render_provider_picker(frame, inner, app, *selected)
+        }
+        Some(Overlay::Models(ModelModal::Brokers { selected })) => {
+            render_broker_picker(frame, inner, app, *selected)
         }
         Some(Overlay::Models(ModelModal::ProviderName { kind, input })) => {
             render_form(frame, inner, &format!("{} provider name", kind.label()), input, false, None);
@@ -598,6 +604,7 @@ fn render_provider_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, sele
         "OpenAI ChatGPT API",
         "Google Gemini API",
         "Custom OpenAI-compatible endpoint",
+        "Gonka Network inference brokers",
     ];
     let lines: Vec<Line<'_>> = ProviderKind::ALL
         .iter()
@@ -619,6 +626,47 @@ fn render_provider_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, sele
     frame.render_widget(Paragraph::new(lines), chunks[3]);
     push_list_targets(app, chunks[3], 0, ProviderKind::ALL.len(), ClickAction::Provider);
     render_footer_line(frame, chunks[4], "↑/↓ select · Enter continue · Esc close");
+}
+
+fn render_broker_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    render_title(frame, chunks[0], "Select Model");
+    frame.render_widget(
+        Paragraph::new(
+            "Choose a Gonka Network broker, then paste its API key. Brokers are independent operators: check their pricing and models before going live.",
+        )
+        .style(Style::default().fg(DIM))
+        .wrap(Wrap { trim: true }),
+        chunks[1],
+    );
+    let lines: Vec<Line<'_>> = GONKA_BROKERS
+        .iter()
+        .enumerate()
+        .map(|(index, broker)| {
+            let active = index == selected;
+            Line::from(vec![
+                Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("{:<18}", broker.label),
+                    Style::default()
+                        .fg(if active { ACCENT } else { TEXT })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(broker.base_url, Style::default().fg(DIM)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), chunks[2]);
+    push_list_targets(app, chunks[2], 0, GONKA_BROKERS.len(), ClickAction::Broker);
+    render_footer_line(frame, chunks[3], "↑/↓ select · Enter continue · Esc back");
 }
 
 fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay: &Overlay) {
@@ -837,7 +885,7 @@ fn session_age(id: &str) -> String {
 }
 
 fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
-    use pithgrid_core::ThinkingEffort;
+    use gonka_core::ThinkingEffort;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
@@ -1320,7 +1368,7 @@ mod tests {
         app.push_notice("ready");
         draw_once(&mut terminal, &mut app);
         let text = buffer_text(&terminal);
-        assert!(text.contains("PithGrid CLI"), "branding missing");
+        assert!(text.contains("Gonka Code CLI"), "branding missing");
         assert!(text.contains("Tips for getting started"), "tips box missing");
         assert!(text.contains("? for shortcuts"), "hint row missing");
         assert!(text.contains("Ask Shift+Tab to Accept Edits"), "permission row missing");
@@ -1331,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn logo_draws_in_brand_green() {
+    fn logo_draws_in_monochrome() {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new("mock", "mock", 0, None);
@@ -1403,7 +1451,7 @@ mod tests {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new("mock", "mock", 0, None);
-        app.cost = Some(pithgrid_core::CostUpdate {
+        app.cost = Some(gonka_core::CostUpdate {
             input_tokens: 100_000,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,

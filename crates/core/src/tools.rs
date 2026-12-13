@@ -21,7 +21,7 @@ const DEFAULT_READ_WINDOW: usize = 200;
 const READ_OUTPUT_CHAR_BUDGET: usize = 6_000;
 /// End marker printed by the persistent shell after each command; the rest
 /// of the line is the command's exit code.
-const SHELL_SENTINEL: &str = "__PITHGRID_DONE_";
+const SHELL_SENTINEL: &str = "__GONKA_DONE_";
 const MAX_OUTPUT_CHARS: usize = 8_000;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -880,7 +880,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "pithgrid-test-{}-{stamp}-{}",
+                "gonka-code-test-{}-{stamp}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
@@ -1084,7 +1084,7 @@ mod tests {
         let outcome = tools
             .execute(&call(
                 "exec",
-                json!({ "cmd": "cd sub && export MARKER=pithgrid", "persistent": true }),
+                json!({ "cmd": "cd sub && export MARKER=gonka-code", "persistent": true }),
             ))
             .await;
         assert!(!outcome.is_error, "{}", outcome.output);
@@ -1094,7 +1094,7 @@ mod tests {
             .await;
         assert!(!outcome.is_error, "{}", outcome.output);
         assert!(outcome.output.contains("/sub"));
-        assert!(outcome.output.contains("pithgrid"));
+        assert!(outcome.output.contains("gonka-code"));
     }
 
     #[tokio::test]
@@ -1175,10 +1175,10 @@ mod tests {
         let dir = TestDir::new();
         let tools = ToolRegistry::new(dir.path()).unwrap();
         let outcome = tools
-            .execute(&call("exec", json!({ "cmd": "echo pithgrid" })))
+            .execute(&call("exec", json!({ "cmd": "echo gonka-code" })))
             .await;
         assert!(!outcome.is_error);
-        assert!(outcome.output.contains("pithgrid"));
+        assert!(outcome.output.contains("gonka-code"));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::{env, fs, io::Write, path::Path, sync::Arc, time::Duration};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-use pithgrid_core::{
+use gonka_core::{
     AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, OpenAiConfig,
     OpenAiProvider, ThinkingEffort,
 };
@@ -21,14 +21,18 @@ pub enum ProviderKind {
     Gemini,
     #[serde(rename = "openai-compatible")]
     OpenAiCompat,
+    /// A Gonka Network broker picked from GONKA_BROKERS.
+    #[serde(rename = "gonka")]
+    Gonka,
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Claude,
         Self::ChatGpt,
         Self::Gemini,
         Self::OpenAiCompat,
+        Self::Gonka,
     ];
 
     pub fn label(self) -> &'static str {
@@ -37,6 +41,7 @@ impl ProviderKind {
             Self::ChatGpt => "ChatGPT",
             Self::Gemini => "Gemini",
             Self::OpenAiCompat => "OpenAI-compatible",
+            Self::Gonka => "Gonka brokers",
         }
     }
 
@@ -46,6 +51,8 @@ impl ProviderKind {
             Self::ChatGpt => "https://api.openai.com/v1",
             Self::Gemini => "https://generativelanguage.googleapis.com",
             Self::OpenAiCompat => "http://localhost:11434/v1",
+            // Chosen from GONKA_BROKERS in the broker picker.
+            Self::Gonka => GONKA_BROKERS[0].base_url,
         }
     }
 
@@ -55,6 +62,7 @@ impl ProviderKind {
             Self::ChatGpt => "gpt-4o-mini",
             Self::Gemini => "gemini-2.5-flash",
             Self::OpenAiCompat => "local-model",
+            Self::Gonka => GONKA_BROKERS[0].default_model,
         }
     }
 
@@ -62,6 +70,76 @@ impl ProviderKind {
         matches!(self, Self::OpenAiCompat)
     }
 }
+
+/// A Gonka Network inference broker: an OpenAI-compatible endpoint that
+/// routes requests to decentralized GPU hosts. Brokers issue their own API
+/// keys and set their own prices, models and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GonkaBroker {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+}
+
+/// Brokers listed in the Gonka developer directory, with the OpenAI-compatible
+/// base URL each one documents.
+pub const GONKA_BROKERS: [GonkaBroker; 9] = [
+    GonkaBroker {
+        id: "joingonka",
+        label: "JoinGonka",
+        base_url: "https://gate.joingonka.ai/v1",
+        default_model: "zai-org/GLM-5.3-Flash",
+    },
+    GonkaBroker {
+        id: "gonka-api",
+        label: "Gonka API",
+        base_url: "https://api.gonka-api.org/v1",
+        default_model: "MiniMaxAI/MiniMax-M2.7",
+    },
+    GonkaBroker {
+        id: "dahl",
+        label: "Dahl Inference",
+        base_url: "https://inference.dahl.global/v1",
+        default_model: "MiniMaxAI/MiniMax-M2.7",
+    },
+    GonkaBroker {
+        id: "gonka-broker",
+        label: "Gonka Broker",
+        base_url: "https://proxy.gonkabroker.com/v1",
+        default_model: "MiniMaxAI/MiniMax-M2.7",
+    },
+    GonkaBroker {
+        id: "gonkagate",
+        label: "GonkaGate",
+        base_url: "https://api.gonkagate.com/v1",
+        default_model: "deepseek-ai/deepseek-v4-flash-0731",
+    },
+    GonkaBroker {
+        id: "gonkarouter",
+        label: "GonkaRouter",
+        base_url: "https://api.gonkarouter.io/v1",
+        default_model: "zai-org/GLM-5.3-Flash",
+    },
+    GonkaBroker {
+        id: "gonka-gg",
+        label: "Gonka.gg",
+        base_url: "https://api.proxy.gonka.gg/v1",
+        default_model: "MiniMaxAI/MiniMax-M2.7",
+    },
+    GonkaBroker {
+        id: "gonka24",
+        label: "Gonka24",
+        base_url: "https://api.gonka24.com/v1",
+        default_model: "MiniMaxAI/MiniMax-M2.7",
+    },
+    GonkaBroker {
+        id: "mingles",
+        label: "Mingles Router",
+        base_url: "https://router.mingles.ai/v1",
+        default_model: "MiniMaxAI/MiniMax-M2.7",
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
@@ -75,7 +153,10 @@ pub struct Connection {
 
 impl Connection {
     pub fn from_env() -> Option<Self> {
-        let requested = env::var("PITHGRID_PROVIDER").unwrap_or_else(|_| "openai".into());
+        if let Some(connection) = Self::from_gonka_env() {
+            return Some(connection);
+        }
+        let requested = env::var("GONKA_PROVIDER").unwrap_or_else(|_| "openai".into());
         let kind = match requested.trim().to_ascii_lowercase().as_str() {
             "anthropic" | "claude" => ProviderKind::Claude,
             "gemini" | "google" => ProviderKind::Gemini,
@@ -98,6 +179,12 @@ impl Connection {
                 "GEMINI_MODEL",
                 Some("GOOGLE_API_KEY"),
             ),
+            ProviderKind::Gonka => (
+                "GONKA_BROKER_API_KEY",
+                "GONKA_BROKER_URL",
+                "GONKA_MODEL",
+                None,
+            ),
         };
         let api_key = env::var(key_var)
             .ok()
@@ -118,7 +205,7 @@ impl Connection {
         {
             return None;
         }
-        let thinking_effort = env::var("PITHGRID_THINKING_EFFORT")
+        let thinking_effort = env::var("GONKA_THINKING_EFFORT")
             .ok()
             .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
         Some(Self {
@@ -131,13 +218,37 @@ impl Connection {
         })
     }
 
+    /// Official Gonka quickstart variables: GONKA_BROKER_URL,
+    /// GONKA_BROKER_API_KEY and GONKA_MODEL.
+    fn from_gonka_env() -> Option<Self> {
+        let base_url = env::var("GONKA_BROKER_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())?;
+        let api_key = env::var("GONKA_BROKER_API_KEY").unwrap_or_default();
+        let model = env::var("GONKA_MODEL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| ProviderKind::Gonka.default_model().to_string());
+        let thinking_effort = env::var("GONKA_THINKING_EFFORT")
+            .ok()
+            .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
+        Some(Self {
+            kind: ProviderKind::Gonka,
+            name: "Gonka broker".to_string(),
+            api_key,
+            base_url,
+            model,
+            thinking_effort,
+        })
+    }
+
     /// Loads the global provider settings, migrating a legacy per-workspace
-    /// `.pithgrid/provider.json` into the global tree on first sight.
+    /// `.gonka-code/provider.json` into the global tree on first sight.
     pub fn load_global(workspace: &Path) -> Option<Self> {
-        if let Some(connection) = Self::load_file(&pithgrid_core::paths::provider_path()) {
+        if let Some(connection) = Self::load_file(&gonka_core::paths::provider_path()) {
             return Some(connection);
         }
-        let legacy = Self::load_file(&pithgrid_core::paths::legacy_provider_path(workspace))?;
+        let legacy = Self::load_file(&gonka_core::paths::legacy_provider_path(workspace))?;
         // Copy forward so later launches (and other workspaces) see it too.
         let _ = legacy.save_global();
         Some(legacy)
@@ -145,7 +256,7 @@ impl Connection {
 
     /// Saves to the global provider settings file.
     pub fn save_global(&self) -> Result<(), String> {
-        self.save_to(&pithgrid_core::paths::provider_path())
+        self.save_to(&gonka_core::paths::provider_path())
     }
 
     fn load_file(path: &Path) -> Option<Self> {
@@ -156,13 +267,13 @@ impl Connection {
     /// Legacy per-workspace layout; kept for tests and manual inspection.
     #[cfg(test)]
     pub fn load(workspace: &Path) -> Option<Self> {
-        Self::load_file(&workspace.join(".pithgrid/provider.json"))
+        Self::load_file(&workspace.join(".gonka-code/provider.json"))
     }
 
     /// Legacy per-workspace layout; kept for tests and manual inspection.
     #[cfg(test)]
     pub fn save(&self, workspace: &Path) -> Result<(), String> {
-        let directory = workspace.join(".pithgrid");
+        let directory = workspace.join(".gonka-code");
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         self.save_to(&directory.join("provider.json"))
     }
@@ -201,7 +312,7 @@ impl Connection {
                     base.truncate(index);
                 }
             }
-            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat | ProviderKind::Gonka => {
                 if let Some(value) = base.strip_suffix("/chat/completions") {
                     base = value.to_string();
                 } else if let Some(value) = base.strip_suffix("/models") {
@@ -233,7 +344,7 @@ impl Connection {
                     .map(|provider| Arc::new(provider) as Arc<dyn LlmProvider>)
                     .map_err(|error| error.to_string())
             }
-            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat | ProviderKind::Gonka => {
                 let config = OpenAiConfig {
                     base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
@@ -278,7 +389,9 @@ impl Connection {
                     format!("{base}/v1beta/models")
                 }
             }
-            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => format!("{base}/models"),
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat | ProviderKind::Gonka => {
+                format!("{base}/models")
+            }
         }
     }
 
@@ -286,7 +399,7 @@ impl Connection {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .timeout(Duration::from_secs(20))
-            .user_agent(format!("pithgrid/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("gonka-code/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| error.to_string())?;
         let mut request = client
@@ -301,7 +414,7 @@ impl Connection {
             ProviderKind::Gemini => {
                 request = request.header("x-goog-api-key", self.api_key.trim());
             }
-            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat => {
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat | ProviderKind::Gonka => {
                 if !self.api_key.trim().is_empty() {
                     request = request.bearer_auth(self.api_key.trim());
                 }
@@ -373,7 +486,7 @@ fn parse_model_list(kind: ProviderKind, value: &Value) -> Vec<String> {
                     .collect()
             })
             .unwrap_or_default(),
-        ProviderKind::OpenAiCompat => value
+        ProviderKind::OpenAiCompat | ProviderKind::Gonka => value
             .get("data")
             .and_then(Value::as_array)
             .map(|models| {
@@ -439,6 +552,19 @@ mod tests {
     }
 
     #[test]
+    fn gonka_broker_directory_uses_versioned_base_urls() {
+        assert_eq!(GONKA_BROKERS.len(), 9);
+        for broker in GONKA_BROKERS {
+            assert!(broker.base_url.starts_with("https://"), "{broker:?}");
+            assert!(broker.base_url.ends_with("/v1"), "{broker:?}");
+            assert!(!broker.default_model.is_empty());
+        }
+        let names: Vec<&str> = GONKA_BROKERS.iter().map(|broker| broker.label).collect();
+        assert!(names.contains(&"JoinGonka"));
+        assert!(names.contains(&"GonkaRouter"));
+    }
+
+    #[test]
     fn normalizes_openai_compatible_base_urls() {
         let connection = local_connection("http://localhost:11434");
         assert_eq!(connection.models_url(), "http://localhost:11434/v1/models");
@@ -449,7 +575,7 @@ mod tests {
     #[test]
     fn global_load_migrates_legacy_provider_json() {
         let workspace = std::env::temp_dir().join(format!(
-            "pithgrid-provider-migrate-{}-{}",
+            "gonka-code-provider-migrate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -468,9 +594,9 @@ mod tests {
         connection.save(&workspace).unwrap();
 
         let global_root = workspace.join("global-data");
-        std::env::set_var("PITHGRID_HOME", &global_root);
+        std::env::set_var("GONKA_HOME", &global_root);
         let loaded = Connection::load_global(&workspace);
-        std::env::remove_var("PITHGRID_HOME");
+        std::env::remove_var("GONKA_HOME");
 
         assert_eq!(loaded, Some(connection));
         assert!(global_root.join("provider.json").exists());
@@ -525,7 +651,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let workspace = env::temp_dir().join(format!(
-            "pithgrid-provider-test-{}-{unique}",
+            "gonka-code-provider-test-{}-{unique}",
             std::process::id()
         ));
         fs::create_dir_all(&workspace).unwrap();
@@ -541,7 +667,7 @@ mod tests {
         assert_eq!(Connection::load(&workspace), Some(connection));
         #[cfg(unix)]
         {
-            let mode = fs::metadata(workspace.join(".pithgrid/provider.json"))
+            let mode = fs::metadata(workspace.join(".gonka-code/provider.json"))
                 .unwrap()
                 .permissions()
                 .mode();

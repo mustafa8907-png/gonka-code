@@ -30,7 +30,7 @@ pub enum SessionRecord {
     },
 }
 
-/// A single `.pithgrid/sessions/<id>.jsonl` transcript.
+/// A single `.gonka-code/sessions/<id>.jsonl` transcript.
 #[derive(Debug, Clone)]
 pub struct Session {
     id: String,
@@ -152,13 +152,13 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Uses `<workspace>/.pithgrid/sessions` (legacy layout, also used by tests).
+    /// Uses `<workspace>/.gonka-code/sessions` (legacy layout, also used by tests).
     pub fn new(workspace: impl AsRef<Path>) -> Self {
-        Self::from_dir(workspace.as_ref().join(".pithgrid").join("sessions"))
+        Self::from_dir(workspace.as_ref().join(".gonka-code").join("sessions"))
     }
 
     /// Uses the universal data tree: `<data>/sessions/<workspace-hash>` with the
-    /// legacy `<workspace>/.pithgrid/sessions` merged into listings.
+    /// legacy `<workspace>/.gonka-code/sessions` merged into listings.
     pub fn for_workspace(workspace: impl AsRef<Path>) -> Self {
         let workspace = workspace.as_ref();
         Self {
@@ -298,7 +298,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "pithgrid-session-test-{}-{stamp}-{}",
+                "gonka-code-session-test-{}-{stamp}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn legacy_sessions_are_merged_into_listings() {
         let dir = TestDir::new();
-        let legacy = dir.0.join(".pithgrid").join("sessions");
+        let legacy = dir.0.join(".gonka-code").join("sessions");
         let old = SessionManager::from_dir(&legacy).create();
         old.append_message(&ChatMessage::user("old")).unwrap();
         let manager = SessionManager {

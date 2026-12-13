@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use pithgrid_core::{
+use gonka_core::{
     Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode, Pricing, SessionManager,
     UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
 };
@@ -37,28 +37,28 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let workspace = env::current_dir()?;
-    let provider: Arc<dyn LlmProvider> = pithgrid_core::providers::from_env()?;
+    let provider: Arc<dyn LlmProvider> = gonka_core::providers::from_env()?;
 
     let mut config = AgentConfig::new(&workspace);
     config.mode = options.mode;
-    config.max_steps = env_usize("PITHGRID_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
-    config.llm_retries = env_usize("PITHGRID_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
-    config.retry_delay_ms = env_u64("PITHGRID_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY_MS)?;
+    config.max_steps = env_usize("GONKA_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
+    config.llm_retries = env_usize("GONKA_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
+    config.retry_delay_ms = env_u64("GONKA_RETRY_DELAY_MS", DEFAULT_RETRY_DELAY_MS)?;
     config.prune_after_turns = env_usize(
-        "PITHGRID_PRUNE_AFTER_TURNS",
+        "GONKA_PRUNE_AFTER_TURNS",
         config.prune_after_turns,
     )?
     .max(1);
     config.prune_min_chars =
-        env_usize("PITHGRID_PRUNE_MIN_CHARS", config.prune_min_chars)?;
-    config.repo_map_tokens = env_usize("PITHGRID_REPO_MAP_TOKENS", config.repo_map_tokens)?;
-    let input_price = env_f64("PITHGRID_INPUT_PRICE", 0.0)?;
-    let output_price = env_f64("PITHGRID_OUTPUT_PRICE", 0.0)?;
+        env_usize("GONKA_PRUNE_MIN_CHARS", config.prune_min_chars)?;
+    config.repo_map_tokens = env_usize("GONKA_REPO_MAP_TOKENS", config.repo_map_tokens)?;
+    let input_price = env_f64("GONKA_INPUT_PRICE", 0.0)?;
+    let output_price = env_f64("GONKA_OUTPUT_PRICE", 0.0)?;
     config.pricing = Pricing {
         input_per_million: input_price,
         output_per_million: output_price,
-        cache_read_per_million: env_f64("PITHGRID_CACHE_READ_PRICE", input_price * 0.1)?,
-        cache_write_per_million: env_f64("PITHGRID_CACHE_WRITE_PRICE", input_price * 1.25)?,
+        cache_read_per_million: env_f64("GONKA_CACHE_READ_PRICE", input_price * 0.1)?,
+        cache_write_per_million: env_f64("GONKA_CACHE_WRITE_PRICE", input_price * 1.25)?,
     };
 
     let (session, history) = if options.session {
@@ -101,7 +101,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "PithGrid | provider={} model={} | workspace={}",
+        "Gonka Code | provider={} model={} | workspace={}",
         provider.name(),
         provider.model(),
         workspace.display()
@@ -392,9 +392,9 @@ fn parse_args() -> Result<Options, String> {
 
 fn print_help() {
     println!(
-        "PithGrid stdin/stdout CLI\n\
+        "Gonka Code stdin/stdout CLI\n\
          \n\
-         usage: pithgrid-cli [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session]\n\
+         usage: gonka-cli [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session]\n\
          \n\
          --mode        permission mode: ask (default), accept-edits (edits run\n\
                        unasked, commands are approved), auto (approver agent,\n\
@@ -403,16 +403,16 @@ fn print_help() {
          --resume      load the newest session transcript for this workspace\n\
          --no-session  disable transcript recording\n\
          \n\
-         env: PITHGRID_PROVIDER=openai|anthropic|gemini\n\
+         env: GONKA_PROVIDER=openai|anthropic|gemini\n\
               OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_MAX_TOKENS,\n\
               OPENAI_PROMPT_CACHE_KEY\n\
               ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL, ANTHROPIC_MAX_TOKENS\n\
               GEMINI_API_KEY (or GOOGLE_API_KEY), GEMINI_MODEL, GEMINI_MAX_TOKENS\n\
-              PITHGRID_INPUT_PRICE / PITHGRID_OUTPUT_PRICE (USD per 1M tokens)\n\
-              PITHGRID_CACHE_READ_PRICE / PITHGRID_CACHE_WRITE_PRICE\n\
-              PITHGRID_PRUNE_AFTER_TURNS, PITHGRID_PRUNE_MIN_CHARS\n\
-              PITHGRID_REPO_MAP_TOKENS (0 disables the repo map)\n\
-             PITHGRID_THINKING_EFFORT=auto|low|medium|high\n\
+              GONKA_INPUT_PRICE / GONKA_OUTPUT_PRICE (USD per 1M tokens)\n\
+              GONKA_CACHE_READ_PRICE / GONKA_CACHE_WRITE_PRICE\n\
+              GONKA_PRUNE_AFTER_TURNS, GONKA_PRUNE_MIN_CHARS\n\
+              GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
+             GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
          commands: /help, /compact, /quit; approvals: y = allow, n = deny"
     );

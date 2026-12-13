@@ -1,5 +1,5 @@
-//! PithGrid terminal client. The modules stay private; [`entry`] is the
-//! executable body shared by the `pithgrid` and `pith` binaries.
+//! Gonka Code terminal client. The modules stay private; [`entry`] is the
+//! executable body shared by the `gonka`, `gonkacode` and `gonkac` binaries.
 
 mod app;
 mod cli;

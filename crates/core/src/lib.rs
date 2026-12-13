@@ -1,4 +1,4 @@
-//! UI-independent PithGrid agent core.
+//! UI-independent Gonka Code agent core.
 //!
 //! The core talks to clients only through `AgentEvent` / `UserCommand`
 //! values over Tokio MPSC channels.

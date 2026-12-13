@@ -1,16 +1,16 @@
 [package]
-name = "pithgrid-cli"
-description = "Minimal stdin/stdout client for pithgrid-core"
+name = "gonka-cli"
+description = "Minimal stdin/stdout client for gonka-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "pithgrid-cli"
+name = "gonka-cli"
 path = "src/main.rs"
 
 [dependencies]
-pithgrid-core = { path = "../core" }
+gonka-core = { path = "../core" }
 serde_json.workspace = true
 tokio.workspace = true

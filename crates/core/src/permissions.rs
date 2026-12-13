@@ -343,7 +343,7 @@ mod tests {
             Decision::Allow
         );
         assert_eq!(
-            decide(PermissionMode::Yolo, "exec", &exec("rm -rf /tmp/pithgrid-scratch")).await,
+            decide(PermissionMode::Yolo, "exec", &exec("rm -rf /tmp/gonka-code-scratch")).await,
             Decision::Allow
         );
         assert_eq!(
@@ -354,7 +354,7 @@ mod tests {
 
     #[tokio::test]
     async fn whole_file_wipe_is_rejected() {
-        let dir = std::env::temp_dir().join("pithgrid-perms-test");
+        let dir = std::env::temp_dir().join("gonka-code-perms-test");
         fs::create_dir_all(&dir).await.unwrap();
         let body = "x\n".repeat(300);
         fs::write(dir.join("big.txt"), &body).await.unwrap();

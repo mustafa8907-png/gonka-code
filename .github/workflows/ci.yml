@@ -39,21 +39,21 @@ jobs:
         run: cargo build --workspace --bins --release --locked
       - name: Check command-line help
         run: |
-          ./target/release/pithgrid --help
-          ./target/release/pith --help >/dev/null
+          ./target/release/gonka --help
+          ./target/release/gonkacode --help >/dev/null
       - name: Smoke test inside Tmux
         shell: bash
         run: |
-          tmux new-session -d -s pithgrid-ci 'cd "$GITHUB_WORKSPACE" && PITHGRID_PROVIDER=mock ./target/release/pithgrid --no-session'
+          tmux new-session -d -s gonka-code-ci 'cd "$GITHUB_WORKSPACE" && GONKA_PROVIDER=mock ./target/release/gonka --no-session'
           sleep 1
-          tmux capture-pane -p -t pithgrid-ci | tee tmux-output.txt
+          tmux capture-pane -p -t gonka-code-ci | tee tmux-output.txt
           grep -q "Tmux detected" tmux-output.txt
-          tmux send-keys -t pithgrid-ci PPage NPage
+          tmux send-keys -t gonka-code-ci PPage NPage
           sleep 1
-          tmux has-session -t pithgrid-ci
-          tmux send-keys -t pithgrid-ci C-c
+          tmux has-session -t gonka-code-ci
+          tmux send-keys -t gonka-code-ci C-c
           sleep 1
-          tmux kill-session -t pithgrid-ci || true
+          tmux kill-session -t gonka-code-ci || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -82,5 +82,5 @@ jobs:
         run: cargo build --workspace --bins --release --locked
       - name: Check command-line help
         run: |
-          .\target\release\pithgrid.exe --help
-          .\target\release\pith.exe --help | Out-Null
+          .\target\release\gonka.exe --help
+          .\target\release\gonkacode.exe --help | Out-Null

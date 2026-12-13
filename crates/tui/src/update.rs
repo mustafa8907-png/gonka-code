@@ -10,8 +10,8 @@ use reqwest::Client;
 use semver::Version;
 use serde::Deserialize;
 
-const PACKAGE: &str = "pithgrid";
-const CRATES_API: &str = "https://crates.io/api/v1/crates/pithgrid";
+const PACKAGE: &str = "gonka-code";
+const CRATES_API: &str = "https://crates.io/api/v1/crates/gonka-code";
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -67,7 +67,7 @@ pub async fn install(latest: &Version) -> Result<PathBuf, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_nanos();
-    let root = env::temp_dir().join(format!("pithgrid-update-{}-{unique}", std::process::id()));
+    let root = env::temp_dir().join(format!("gonka-code-update-{}-{unique}", std::process::id()));
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = tokio::process::Command::new(cargo)
@@ -137,7 +137,7 @@ pub fn maybe_apply_from_args() -> bool {
     };
     let current = PathBuf::from(&args[4]);
     if let Err(error) = apply(&root, pid, &current) {
-        eprintln!("pithgrid update could not be applied: {error}");
+        eprintln!("gonka-code update could not be applied: {error}");
         std::process::exit(1);
     }
     true
@@ -148,7 +148,7 @@ fn apply(root: &Path, pid: u32, current: &Path) -> Result<(), String> {
     let directory = current
         .parent()
         .ok_or_else(|| "cannot locate the installed binary directory".to_string())?;
-    for name in ["pithgrid", "pith"] {
+    for name in ["gonka", "gonkacode", "gonkac"] {
         let source = root.join("bin").join(executable(name));
         if !source.is_file() {
             continue;
@@ -164,7 +164,7 @@ fn apply(root: &Path, pid: u32, current: &Path) -> Result<(), String> {
 /// itself, and both Unix ("text file busy") and Windows ("access denied")
 /// refuse to open a running executable for writing, so a direct `fs::copy`
 /// onto the live binary always fails. Stage the new file next to the target,
-/// move the running one to a `.pithgrid-old` backup, then rename the staged
+/// move the running one to a `.gonka-code-old` backup, then rename the staged
 /// file into place; renames stay legal while the old image is still loaded.
 fn replace_binary(source: &Path, target: &Path) -> Result<(), String> {
     let name = target
@@ -172,8 +172,8 @@ fn replace_binary(source: &Path, target: &Path) -> Result<(), String> {
         .ok_or_else(|| "cannot locate the installed binary".to_string())?
         .to_string_lossy()
         .into_owned();
-    let staged = target.with_file_name(format!("{name}.pithgrid-new"));
-    let backup = target.with_file_name(format!("{name}.pithgrid-old"));
+    let staged = target.with_file_name(format!("{name}.gonka-code-new"));
+    let backup = target.with_file_name(format!("{name}.gonka-code-old"));
     let _ = fs::remove_file(&staged);
     let _ = fs::remove_file(&backup);
     fs::copy(source, &staged).map_err(|error| error.to_string())?;
@@ -235,7 +235,7 @@ fn executable(name: &str) -> String {
     }
 }
 
-/// Removes `*.pithgrid-old` backups left beside this executable by a previous
+/// Removes `*.gonka-code-old` backups left beside this executable by a previous
 /// update. The backup of the binary that performed the swap cannot be deleted
 /// while that helper still runs, so the first later start cleans it up.
 fn sweep_stale_backups() {
@@ -245,7 +245,7 @@ fn sweep_stale_backups() {
     let Some(name) = current.file_name() else {
         return;
     };
-    let backup = current.with_file_name(format!("{}.pithgrid-old", name.to_string_lossy()));
+    let backup = current.with_file_name(format!("{}.gonka-code-old", name.to_string_lossy()));
     let _ = fs::remove_file(backup);
 }
 
@@ -278,11 +278,11 @@ mod tests {
             .unwrap()
             .as_nanos();
         let directory = env::temp_dir().join(format!(
-            "pithgrid-replace-test-{}-{unique}",
+            "gonka-code-replace-test-{}-{unique}",
             std::process::id()
         ));
         fs::create_dir_all(&directory).unwrap();
-        let target = directory.join(executable("pithgrid"));
+        let target = directory.join(executable("gonka-code"));
         let source = directory.join("new.bin");
         fs::write(&target, b"old binary").unwrap();
         fs::write(&source, b"new binary").unwrap();
@@ -294,7 +294,7 @@ mod tests {
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".pithgrid-new") || name.ends_with(".pithgrid-old"))
+            .filter(|name| name.ends_with(".gonka-code-new") || name.ends_with(".gonka-code-old"))
             .collect();
         assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
         // A second replacement in place (the backup already gone) still works.

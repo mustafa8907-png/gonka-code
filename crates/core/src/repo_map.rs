@@ -564,7 +564,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "pithgrid-repo-map-{}-{stamp}-{}",
+                "gonka-code-repo-map-{}-{stamp}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             ));

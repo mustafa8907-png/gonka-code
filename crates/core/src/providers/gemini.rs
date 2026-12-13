@@ -78,7 +78,7 @@ impl GeminiConfig {
                 .parse()
                 .map_err(|_| LlmError::Config("GEMINI_TEMPERATURE must be a number".into()))?;
         }
-        if let Ok(value) = env::var("PITHGRID_THINKING_EFFORT") {
+        if let Ok(value) = env::var("GONKA_THINKING_EFFORT") {
             config.thinking_effort = ThinkingEffort::from_config(&value)?;
         }
         Ok(config)

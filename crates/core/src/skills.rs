@@ -215,7 +215,7 @@ mod tests {
     #[tokio::test]
     async fn discovers_instruction_files_and_skills() {
         let dir = std::env::temp_dir().join(format!(
-            "pithgrid-skills-{}-{}",
+            "gonka-code-skills-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -1,3 +1,3 @@
 fn main() {
-    pithgrid_tui::entry();
+    gonka_tui::entry();
 }

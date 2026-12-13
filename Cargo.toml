@@ -1,34 +1,38 @@
 [package]
-name = "pithgrid"
-description = "Terminal coding agent with multi-provider support and an inline TUI"
+name = "gonka-code"
+description = "Terminal coding agent for the Gonka decentralized GPU network"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 readme = "README.md"
-keywords = ["ai", "agent", "terminal", "tui"]
+keywords = ["ai", "agent", "terminal", "tui", "gonka"]
 categories = ["command-line-utilities", "development-tools"]
 
 # The package lives at the workspace root so `cargo install --path .` works
-# from the project folder. `pithgrid` is the primary binary; `pith` is an alias
-# over the same implementation.
+# from the project folder. The binaries share one implementation and launch
+# the same TUI: `gonka`, `gonkacode` and `gonkac`.
 [lib]
-name = "pithgrid_tui"
+name = "gonka_tui"
 path = "crates/tui/src/lib.rs"
 
 [[bin]]
-name = "pithgrid"
+name = "gonka"
 path = "crates/tui/src/main.rs"
 
 [[bin]]
-name = "pith"
-path = "crates/tui/src/pith.rs"
+name = "gonkacode"
+path = "crates/tui/src/gonkacode.rs"
+
+[[bin]]
+name = "gonkac"
+path = "crates/tui/src/gonkac.rs"
 
 [dependencies]
 crossterm.workspace = true
 ctrlc = "3"
 futures-util.workspace = true
-pithgrid-core = { path = "crates/core", version = "0.2.4" }
+gonka-core = { path = "crates/core", version = "0.2.4" }
 ratatui.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

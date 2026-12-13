@@ -333,6 +333,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "gonka-cli"
+version = "0.2.4"
+dependencies = [
+ "gonka-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gonka-code"
+version = "0.2.4"
+dependencies = [
+ "crossterm",
+ "ctrlc",
+ "futures-util",
+ "gonka-core",
+ "ratatui",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "tokio",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "gonka-core"
+version = "0.2.4"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -798,46 +838,6 @@ name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
-
-[[package]]
-name = "pithgrid"
-version = "0.2.4"
-dependencies = [
- "crossterm",
- "ctrlc",
- "futures-util",
- "pithgrid-core",
- "ratatui",
- "reqwest",
- "rustls",
- "semver",
- "serde",
- "serde_json",
- "tokio",
- "unicode-width 0.2.0",
-]
-
-[[package]]
-name = "pithgrid-cli"
-version = "0.2.4"
-dependencies = [
- "pithgrid-core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pithgrid-core"
-version = "0.2.4"
-dependencies = [
- "futures-util",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
 
 [[package]]
 name = "potential_utf"

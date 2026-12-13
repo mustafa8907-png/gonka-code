@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use pithgrid_core::{
+use gonka_core::{
     AgentEvent, ChatMessage, CostUpdate, PermissionMode, Role, SessionSummary, ThinkingEffort,
     ToolCall,
 };
@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     input::InputEditor,
-    providers::{Connection, ProviderKind},
+    providers::{Connection, ProviderKind, GONKA_BROKERS},
 };
 
 // The UI paints no background of its own: neutral text follows the terminal
@@ -23,22 +23,22 @@ use crate::{
 const BORDER: Color = Color::DarkGray;
 const DIM: Color = Color::DarkGray;
 const TEXT: Color = Color::Reset;
-const USER: Color = Color::Rgb(88, 166, 255);
-/// PithGrid brand green.
-pub const ACCENT: Color = Color::Rgb(52, 211, 153);
+const USER: Color = Color::White;
+/// Gonka Code is monochrome: white on the terminal's black background.
+pub const ACCENT: Color = Color::White;
 const ASSISTANT: Color = ACCENT;
-const TOOL: Color = Color::Rgb(88, 166, 255);
-const THINKING: Color = Color::Rgb(188, 140, 255);
-const WARNING: Color = Color::Rgb(210, 153, 34);
-const ERROR: Color = Color::Rgb(248, 81, 73);
+const TOOL: Color = Color::White;
+const THINKING: Color = Color::Gray;
+const WARNING: Color = Color::Gray;
+const ERROR: Color = Color::White;
 /// Bullet in front of informational and warning lines.
-pub const NOTICE: Color = Color::Rgb(235, 128, 52);
+pub const NOTICE: Color = Color::White;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 
-pub const PRODUCT_NAME: &str = "PithGrid";
+pub const PRODUCT_NAME: &str = "Gonka Code";
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/about", "Show version and workspace information"),
@@ -49,11 +49,11 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
-    ("/update", "Check for and install the latest PithGrid release"),
+    ("/update", "Check for and install the latest Gonka Code release"),
     ("/thinking", "Select thinking effort"),
     ("/effort", "Select thinking effort"),
-    ("/quit", "Exit PithGrid"),
-    ("/q", "Exit PithGrid"),
+    ("/quit", "Exit Gonka Code"),
+    ("/q", "Exit Gonka Code"),
 ];
 
 /// Rows of the `?` shortcuts popup.
@@ -66,7 +66,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Click Ctrl+t", "Expand a tool or thinking block"),
     ("Esc Esc", "Stop the model while it is working"),
     ("↑ ↓ Enter", "Pick an approval: allow, allow session, deny, deny with reason"),
-    ("Esc Ctrl+C", "Leave PithGrid; Esc backs out one screen at a time"),
+    ("Esc Ctrl+C", "Leave Gonka Code; Esc backs out one screen at a time"),
 ];
 
 /// How much the agent may do before it has to ask. The canonical definition
@@ -132,6 +132,7 @@ pub enum ClickAction {
     ToggleBlock(String),
     Command(&'static str),
     Provider(usize),
+    Broker(usize),
     Model(usize),
     Session(usize),
     Thinking(usize),
@@ -172,6 +173,8 @@ pub struct ThinkingModal {
 #[derive(Debug, Clone)]
 pub enum ModelModal {
     Providers { selected: usize },
+    /// Broker list shown after picking the "Gonka brokers" provider row.
+    Brokers { selected: usize },
     ProviderName {
         kind: ProviderKind,
         input: InputEditor,
@@ -836,7 +839,7 @@ impl App {
                 self.cycle_block(1);
                 Action::None
             }
-            // Esc backs out one step at a time: a draft first, then PithGrid.
+            // Esc backs out one step at a time: a draft first, then Gonka Code.
             KeyCode::Esc => {
                 if self.input.is_empty() {
                     Action::Quit
@@ -1170,6 +1173,14 @@ impl App {
                 }
                 self.activate_overlay(KeyCode::Enter)
             }
+            ClickAction::Broker(index) => {
+                if let Some(Overlay::Models(ModelModal::Brokers { selected })) =
+                    &mut self.overlay
+                {
+                    *selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
             ClickAction::Model(index) => {
                 if let Some(Overlay::Models(ModelModal::Models {
                     selected,
@@ -1328,16 +1339,16 @@ impl App {
         }
     }
 
-    /// Accent color for the current permission mode.
+    /// Accent color for the current permission mode (monochrome theme).
     pub fn permission_color(&self) -> Color {
         if self.auto_approve_session {
-            return Color::Rgb(63, 185, 80);
+            return Color::White;
         }
         match self.permission_mode {
-            PermissionMode::Ask => Color::Rgb(88, 166, 255),
-            PermissionMode::AcceptEdits => Color::Rgb(63, 185, 80),
-            PermissionMode::Auto => Color::Rgb(210, 153, 34),
-            PermissionMode::Yolo => Color::Rgb(255, 107, 107),
+            PermissionMode::Ask => Color::Gray,
+            PermissionMode::AcceptEdits => Color::White,
+            PermissionMode::Auto => Color::Gray,
+            PermissionMode::Yolo => Color::White,
         }
     }
 
@@ -1704,6 +1715,12 @@ impl App {
                     }
                     KeyCode::Enter => {
                         let kind = ProviderKind::ALL[selected];
+                        if kind == ProviderKind::Gonka {
+                            return (
+                                Some(Overlay::Models(ModelModal::Brokers { selected: 0 })),
+                                Action::None,
+                            );
+                        }
                         if kind.needs_base_url() {
                             return (
                                 Some(Overlay::Models(ModelModal::ProviderName {
@@ -1729,6 +1746,40 @@ impl App {
                 }
                 (
                     Some(Overlay::Models(ModelModal::Providers { selected })),
+                    Action::None,
+                )
+            }
+            ModelModal::Brokers { mut selected } => {
+                match code {
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        selected = (selected + 1).min(GONKA_BROKERS.len() - 1);
+                    }
+                    KeyCode::Enter => {
+                        let broker = GONKA_BROKERS[selected];
+                        return (
+                            Some(Overlay::Models(ModelModal::ApiKey {
+                                kind: ProviderKind::Gonka,
+                                name: broker.label.to_string(),
+                                base_url: broker.base_url.to_string(),
+                                input: InputEditor::default(),
+                                error: None,
+                            })),
+                            Action::None,
+                        );
+                    }
+                    KeyCode::Esc => {
+                        return (
+                            Some(Overlay::Models(ModelModal::Providers {
+                                selected: ProviderKind::ALL.len() - 1,
+                            })),
+                            Action::None,
+                        );
+                    }
+                    _ => {}
+                }
+                (
+                    Some(Overlay::Models(ModelModal::Brokers { selected })),
                     Action::None,
                 )
             }
@@ -1846,6 +1897,11 @@ impl App {
                                     name,
                                     input: InputEditor::from_text(base_url),
                                 })),
+                                Action::None,
+                            )
+                        } else if kind == ProviderKind::Gonka {
+                            (
+                                Some(Overlay::Models(ModelModal::Brokers { selected: 0 })),
                                 Action::None,
                             )
                         } else {
@@ -2191,9 +2247,9 @@ pub fn effort_label(effort: Option<ThinkingEffort>) -> &'static str {
 pub fn effort_color(effort: Option<ThinkingEffort>) -> Color {
     match effort {
         None => Color::DarkGray,
-        Some(ThinkingEffort::Low) => Color::Rgb(88, 166, 255),
-        Some(ThinkingEffort::Medium) => Color::Rgb(210, 153, 34),
-        Some(ThinkingEffort::High) => Color::Rgb(188, 140, 255),
+        Some(ThinkingEffort::Low) => Color::Gray,
+        Some(ThinkingEffort::Medium) => Color::White,
+        Some(ThinkingEffort::High) => Color::White,
     }
 }
 
@@ -2206,10 +2262,10 @@ pub fn next_effort(effort: Option<ThinkingEffort>) -> Option<ThinkingEffort> {
     }
 }
 
-/// Base color of the pondering chip: soft light blue, mixed with white by the
-/// sweeping crest of the wave animation.
-const PONDERING_BASE: (u8, u8, u8) = (125, 200, 255);
-const THINKING_RGB: (u8, u8, u8) = (188, 140, 255);
+/// Base color of the pondering chip: mid gray, mixed with white by the
+/// sweeping crest of the wave animation (monochrome theme).
+const PONDERING_BASE: (u8, u8, u8) = (96, 96, 96);
+const THINKING_RGB: (u8, u8, u8) = (200, 200, 200);
 /// How many ticks the pondering → thinking color handover takes.
 const THINKING_FADE_TICKS: f32 = 15.0;
 
@@ -2718,7 +2774,7 @@ fn render_tool(
     focused: Option<&str>,
 ) {
     let color = if focused == Some(tool.id.as_str()) {
-        Color::Rgb(121, 192, 255)
+        Color::White
     } else {
         TOOL
     };
@@ -3294,6 +3350,30 @@ mod tests {
         assert!(matches!(
             app.overlay,
             Some(Overlay::Models(ModelModal::ApiKey { ref name, .. })) if name == "Local"
+        ));
+    }
+
+    #[test]
+    fn gonka_broker_picker_prefills_join_gonka() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_models();
+        for _ in 0..4 {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Brokers { selected: 0 }))
+        ));
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::ApiKey {
+                kind: ProviderKind::Gonka,
+                ref name,
+                ref base_url,
+                ..
+            })) if name == "JoinGonka" && base_url == "https://gate.joingonka.ai/v1"
         ));
     }
 
