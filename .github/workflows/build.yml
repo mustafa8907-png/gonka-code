@@ -1,0 +1,130 @@
+name: Build
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ca-certificates tmux
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+      - name: Build debug binaries for the smoke test
+        run: cargo build --workspace --bins --locked
+      - name: Smoke test inside Tmux
+        shell: bash
+        run: |
+          tmux new-session -d -s gonka-smoke 'cd "$GITHUB_WORKSPACE" && GONKA_PROVIDER=mock ./target/debug/gonka --no-session'
+          sleep 1
+          tmux capture-pane -p -t gonka-smoke | tee tmux-output.txt
+          grep -q "Tmux detected" tmux-output.txt
+          tmux send-keys -t gonka-smoke PPage NPage
+          sleep 1
+          tmux has-session -t gonka-smoke
+          tmux send-keys -t gonka-smoke C-c
+          sleep 1
+          tmux kill-session -t gonka-smoke || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ubuntu-smoke-output
+          path: tmux-output.txt
+          if-no-files-found: ignore
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-${{ matrix.target }}-
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} --bins
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/gonka-code
+          bin="target/${{ matrix.target }}/release"
+          cp "$bin/gonka" "$bin/gonkacode" "$bin/gonkac" "$bin/gonka-cli" dist/gonka-code/
+          cp README.md LICENSE dist/gonka-code/
+          cd dist
+          tar -czf "gonka-code-${{ matrix.target }}.tar.gz" gonka-code
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/gonka-code | Out-Null
+          $bin = "target/${{ matrix.target }}/release"
+          Copy-Item "$bin/gonka.exe","$bin/gonkacode.exe","$bin/gonkac.exe","$bin/gonka-cli.exe" dist/gonka-code/
+          Copy-Item README.md,LICENSE dist/gonka-code/
+          Compress-Archive -Path dist/gonka-code -DestinationPath "dist/gonka-code-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gonka-code-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gonka-code-*
+          path: artifacts
+          merge-multiple: true
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" artifacts/* --title "Gonka Code $GITHUB_REF_NAME" --generate-notes

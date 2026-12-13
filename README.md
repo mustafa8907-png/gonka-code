@@ -71,6 +71,19 @@ crates/cli/    gonka-cli: thin stdin/stdout client
 crates/tui/    gonka-code package: terminal app (binaries: gonka, gonkacode, gonkac)
 ```
 
+## Builds and releases
+
+All builds run on GitHub Actions (`.github/workflows/build.yml`):
+
+- Tests run on Ubuntu, including a Tmux smoke test of the TUI.
+- Release binaries for Linux (x86_64), Windows (x86_64) and macOS (arm64) are built for every push to `master` and can be downloaded from the workflow's artifacts.
+- Pushing a `v*` tag (for example `v0.3.0`) publishes a GitHub Release with all three archives attached:
+
+```bash
+git tag v0.3.0
+git push origin v0.3.0
+```
+
 ## License
 
 MIT
