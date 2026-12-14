@@ -23,6 +23,11 @@ use crate::paths;
 /// snapshots can pick the same sequence directory and clobber each other.
 static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Newest snapshots kept per workspace. Every edit copies whole files, so
+/// without a cap the data directory grows forever; 50 undo steps is deeper
+/// than anyone walks back in practice.
+const MAX_SNAPSHOTS: usize = 50;
+
 /// One snapshot on disk: a manifest (`manifest.json`) plus one backup file
 /// per path that existed when the snapshot was taken.
 #[derive(Debug, Clone)]
@@ -92,7 +97,31 @@ impl CheckpointStore {
             serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?,
         )
         .map_err(|error| format!("checkpoint manifest: {error}"))?;
+        // Best effort: a cleanup failure must not fail the edit that just
+        // succeeded, and the next snapshot retries it.
+        self.prune_snapshots(MAX_SNAPSHOTS);
         Ok(snapshot)
+    }
+
+    /// Keeps only the newest `keep` snapshots, deleting older sequence
+    /// directories. Called with [`MAX_SNAPSHOTS`] after each successful
+    /// snapshot; tests call it with a smaller bound.
+    fn prune_snapshots(&self, keep: usize) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut sequences: Vec<(u64, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let sequence = entry.file_name().to_str()?.parse::<u64>().ok()?;
+                Some((sequence, entry.path()))
+            })
+            .collect();
+        sequences.sort_by_key(|(sequence, _)| *sequence);
+        let remove = sequences.len().saturating_sub(keep);
+        for (_, path) in sequences.into_iter().take(remove) {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 
     /// Whether any snapshot is waiting to be undone.
@@ -275,6 +304,35 @@ mod tests {
         assert!(!created.exists());
         // The snapshot was consumed: a second undo has nothing left.
         assert!(store.undo_last().is_err());
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn pruning_keeps_only_the_newest_snapshots() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        let file = workspace.join("a.txt");
+        fs::write(&file, "v1").unwrap();
+        for _ in 0..4 {
+            store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        }
+        let count = || {
+            fs::read_dir(store.dir())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .count()
+        };
+        assert_eq!(count(), 4);
+        store.prune_snapshots(2);
+        assert_eq!(count(), 2);
+        // The two newest survive, so undo still walks back in order.
+        fs::write(&file, "v2").unwrap();
+        store.undo_last().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
         let _ = fs::remove_dir_all(&workspace);
     }
 

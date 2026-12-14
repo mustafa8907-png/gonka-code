@@ -639,6 +639,15 @@ their labeled reports are returned together."
                 "\n(truncated; next: read {raw_path} start {})",
                 start + emitted
             ));
+        } else if emitted == 0 && filtered > 0 {
+            // A range made entirely of comment lines would otherwise look like
+            // an empty file, and the model would re-request the same range.
+            output.push_str(
+                "\n(all lines in this range are comments; include_comment: true shows them)",
+            );
+            if end < total {
+                output.push_str(&format!("\n(next: read {raw_path} start {})", end + 1));
+            }
         }
         if !rows.is_empty() {
             output.push('\n');
@@ -656,49 +665,21 @@ their labeled reports are returned together."
         }
     }
 
-    /// Workspace-relative path with `/` separators, as shown to the model.
-    fn relative(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    }
-
     async fn grep(&self, arguments: &Value) -> Result<String, String> {
-        let pattern = required_str(arguments, "pattern")?;
+        let pattern = required_str(arguments, "pattern")?.to_string();
         let root = self.search_root(arguments).await?;
-        let include = arguments.get("include").and_then(Value::as_str);
-        let mut files = Vec::new();
-        if root.is_file() {
-            files.push(root);
-        } else {
-            collect_files(&root, &mut files);
-        }
-        let mut output = String::new();
-        for file in files {
-            if let Some(include) = include {
-                let name = file
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or_default();
-                if !segment_match(include, name) {
-                    continue;
-                }
-            }
-            let Ok(content) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            for (index, line) in content.lines().enumerate() {
-                if line.contains(pattern) {
-                    output.push_str(&format!(
-                        "{}:{}: {}\n",
-                        self.relative(&file),
-                        index + 1,
-                        line.trim()
-                    ));
-                }
-            }
-        }
+        let include = arguments
+            .get("include")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let pattern_for_task = pattern.clone();
+        // Walking and reading files is blocking IO; keep it off the async
+        // runtime so a large tree cannot stall the TUI.
+        let output = tokio::task::spawn_blocking(move || {
+            grep_blocking(&root, &pattern_for_task, include.as_deref())
+        })
+        .await
+        .map_err(|error| format!("grep task failed: {error}"))??;
         if output.is_empty() {
             return Ok(format!("no matches for `{pattern}`"));
         }
@@ -706,24 +687,18 @@ their labeled reports are returned together."
     }
 
     async fn glob(&self, arguments: &Value) -> Result<String, String> {
-        let pattern = required_str(arguments, "pattern")?;
+        let pattern = required_str(arguments, "pattern")?.to_string();
         let root = self.search_root(arguments).await?;
-        let mut files = Vec::new();
-        if root.is_file() {
-            files.push(root);
-        } else {
-            collect_files(&root, &mut files);
-        }
-        let mut matched: Vec<String> = files
-            .iter()
-            .map(|file| self.relative(file))
-            .filter(|relative| glob_match(pattern, relative))
-            .collect();
-        matched.sort();
-        if matched.is_empty() {
+        let pattern_for_task = pattern.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            glob_blocking(&root, &pattern_for_task)
+        })
+        .await
+        .map_err(|error| format!("glob task failed: {error}"))??;
+        if output.is_empty() {
             return Ok(format!("no files match `{pattern}`"));
         }
-        Ok(matched.join("\n"))
+        Ok(output)
     }
 
     async fn patch_file(&self, arguments: &Value) -> Result<String, String> {
@@ -735,11 +710,21 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
         let updated = apply_patches(&content, &patches, raw_path)?;
-        self.checkpoint(&[path.clone()]);
+        let warning = self.checkpoint(&[path.clone()]);
         fs::write(&path, updated)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
-        Ok(format!("ok ({n} patch{n_plural} applied to {raw_path})", n = patches.len(), n_plural = if patches.len() == 1 { "" } else { "es" }))
+        let mut message = format!(
+            "ok ({n} patch{n_plural} applied to {raw_path})",
+            n = patches.len(),
+            n_plural = if patches.len() == 1 { "" } else { "es" }
+        );
+        if let Some(warning) = warning {
+            message.push_str(&format!(
+                "\nwarning: {warning}; this edit cannot be undone"
+            ));
+        }
+        Ok(message)
     }
 
     async fn create_file(&self, arguments: &Value) -> Result<String, String> {
@@ -751,11 +736,17 @@ their labeled reports are returned together."
                 .await
                 .map_err(|error| format!("{raw_path}: {error}"))?;
         }
-        self.checkpoint(&[path.clone()]);
+        let warning = self.checkpoint(&[path.clone()]);
         fs::write(&path, content)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
-        Ok(format!("created {raw_path}"))
+        let mut message = format!("created {raw_path}");
+        if let Some(warning) = warning {
+            message.push_str(&format!(
+                "\nwarning: {warning}; this file cannot be removed by undo"
+            ));
+        }
+        Ok(message)
     }
 
     /// Unified diff of what a `patch_file`/`create_file` call would change,
@@ -903,9 +894,14 @@ their labeled reports are returned together."
     }
 
     /// Best-effort undo snapshot: backups live outside the workspace, so a
-    /// failure here must never block the edit itself.
-    fn checkpoint(&self, paths: &[PathBuf]) {
-        let _ = self.checkpoints.snapshot_files(paths);
+    /// failure here must never block the edit itself. The returned warning is
+    /// surfaced in the tool result; otherwise the model (and the user) would
+    /// believe an undo point exists when it does not.
+    fn checkpoint(&self, paths: &[PathBuf]) -> Option<String> {
+        self.checkpoints
+            .snapshot_files(paths)
+            .err()
+            .map(|error| format!("undo snapshot failed: {error}"))
     }
 
     /// Resolves a to-be-created path. Relative paths are rooted at the
@@ -1200,6 +1196,12 @@ their labeled reports are returned together."
         })
     }
 
+    /// Resolves a path the model named. Paths outside the workspace are
+    /// deliberately allowed (agent tooling often needs fixtures, configs or a
+    /// sibling checkout); approvals still gate writes (`patch_file`,
+    /// `create_file`) and `exec`, while read-only tools stay unapproved.
+    /// Keep this intent explicit so the missing containment check is not
+    /// "fixed" back in by accident.
     async fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = Path::new(raw);
         let candidate = if candidate.is_absolute() {
@@ -1211,6 +1213,72 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("{raw}: {error}"))
     }
+}
+
+/// Blocking half of `grep`: walking and reading files runs on a blocking
+/// thread so the async runtime (and the TUI) stays responsive.
+fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>) -> Result<String, String> {
+    let mut files = Vec::new();
+    if root.is_file() {
+        files.push(root.to_path_buf());
+    } else {
+        collect_files(root, &mut files);
+    }
+    let mut output = String::new();
+    for file in files {
+        if let Some(include) = include {
+            let name = file
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default();
+            if !segment_match(include, name) {
+                continue;
+            }
+        }
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for (index, line) in content.lines().enumerate() {
+            if line.contains(pattern) {
+                output.push_str(&format!(
+                    "{}:{}: {}\n",
+                    relative_to(root, &file),
+                    index + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// Blocking half of `glob`, for the same reason as [`grep_blocking`].
+fn glob_blocking(root: &Path, pattern: &str) -> Result<String, String> {
+    let mut files = Vec::new();
+    if root.is_file() {
+        files.push(root.to_path_buf());
+    } else {
+        collect_files(root, &mut files);
+    }
+    let mut matched: Vec<String> = files
+        .iter()
+        .map(|file| relative_to(root, file))
+        .filter(|relative| glob_match(pattern, relative))
+        .collect();
+    matched.sort();
+    Ok(matched.join("\n"))
+}
+
+/// Workspace-relative path with `/` separators, as shown to the model.
+/// Falls back to the file name when `path` is the search root itself.
+fn relative_to(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let relative = if relative.as_os_str().is_empty() {
+        path.file_name().map(Path::new).unwrap_or(path)
+    } else {
+        relative
+    };
+    relative.to_string_lossy().replace('\\', "/")
 }
 
 /// Files under `dir` in deterministic order, skipping hidden and build
