@@ -1,4 +1,4 @@
-use std::{env, fs, io::Write, path::Path, sync::Arc, time::Duration};
+use std::{env, fs, io::Write, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -141,6 +141,33 @@ pub const GONKA_BROKERS: [GonkaBroker; 9] = [
     },
 ];
 
+/// Inserts or replaces the profile with the same broker identity
+/// (kind + name + base URL); model, key and effort ride along on replace.
+fn upsert_profile(profiles: &mut Vec<Connection>, profile: Connection) {
+    if let Some(existing) = profiles.iter_mut().find(|candidate| candidate.same_profile(&profile)) {
+        *existing = profile;
+    } else {
+        profiles.push(profile);
+    }
+}
+
+/// Writes `payload` to `path` with owner-only permissions where supported.
+fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).map_err(|error| error.to_string())?;
+    file.write_all(payload).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub kind: ProviderKind,
@@ -254,9 +281,47 @@ impl Connection {
         Some(legacy)
     }
 
-    /// Saves to the global provider settings file.
+    /// Saves to the global provider settings file. Also upserts this
+    /// connection into the multi-broker profile list (best effort: a
+    /// profiles failure must not fail the main save).
     pub fn save_global(&self) -> Result<(), String> {
-        self.save_to(&gonka_core::paths::provider_path())
+        self.save_to(&gonka_core::paths::provider_path())?;
+        let _ = self.save_profile_global();
+        Ok(())
+    }
+
+    fn same_profile(&self, other: &Connection) -> bool {
+        self.kind == other.kind && self.name == other.name && self.base_url == other.base_url
+    }
+
+    fn profiles_path() -> PathBuf {
+        gonka_core::paths::provider_path().with_file_name("profiles.json")
+    }
+
+    /// All saved broker/provider profiles, in first-saved order.
+    pub fn profiles_global() -> Vec<Self> {
+        let json = fs::read_to_string(Self::profiles_path()).unwrap_or_default();
+        serde_json::from_str(&json).unwrap_or_default()
+    }
+
+    pub fn save_profiles_global(profiles: &[Self]) -> Result<(), String> {
+        let payload = serde_json::to_vec_pretty(profiles).map_err(|error| error.to_string())?;
+        write_private_file(&Self::profiles_path(), &payload)
+    }
+
+    /// Inserts or replaces this connection in the profile list.
+    pub fn save_profile_global(&self) -> Result<(), String> {
+        let mut profiles = Self::profiles_global();
+        upsert_profile(&mut profiles, self.clone());
+        Self::save_profiles_global(&profiles)
+    }
+
+    /// Removes this connection's profile (same broker identity), leaving
+    /// the active single-connection file untouched.
+    pub fn remove_profile_global(&self) -> Result<(), String> {
+        let mut profiles = Self::profiles_global();
+        profiles.retain(|candidate| !candidate.same_profile(self));
+        Self::save_profiles_global(&profiles)
     }
 
     /// Removes the saved provider settings, both the global file and any
@@ -287,22 +352,8 @@ impl Connection {
     }
 
     fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
         let payload = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(path).map_err(|error| error.to_string())?;
-        file.write_all(&payload)
-            .map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        write_private_file(path, &payload)
     }
 
     fn normalized_base_url(&self) -> String {
@@ -565,6 +616,24 @@ mod tests {
             model: "local-model".into(),
             thinking_effort: None,
         }
+    }
+
+    #[test]
+    fn profile_upsert_replaces_same_broker_and_keeps_others() {
+        let connection = |name: &str, model: &str| Connection {
+            kind: ProviderKind::Gonka,
+            name: name.into(),
+            api_key: "k".into(),
+            base_url: format!("https://{name}.example/v1"),
+            model: model.into(),
+            thinking_effort: None,
+        };
+        let mut profiles = vec![connection("Dahl", "m1"), connection("JoinGonka", "m2")];
+        upsert_profile(&mut profiles, connection("Dahl", "m3"));
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].model, "m3");
+        upsert_profile(&mut profiles, connection("Mingles", "m4"));
+        assert_eq!(profiles.len(), 3);
     }
 
     #[test]

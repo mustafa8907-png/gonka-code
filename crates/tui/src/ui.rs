@@ -15,12 +15,12 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     app::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
-        provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
+        catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
         Overlay,
         PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ACCENT, OUR_TEXT,
     },
     input::InputEditor,
-    providers::{ProviderKind, GONKA_BROKERS},
+    providers::{Connection, ProviderKind, GONKA_BROKERS},
 };
 
 // The UI paints no background of its own, so text follows the terminal theme;
@@ -650,7 +650,8 @@ fn render_mention_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
 
 fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let overlay = app.overlay.clone();
-    let model_picker = matches!(overlay, Some(Overlay::Models(ModelModal::Models { manual: false, .. })));
+    let model_picker = matches!(overlay, Some(Overlay::Models(ModelModal::Models { manual: false, .. })))
+        || matches!(overlay, Some(Overlay::Models(ModelModal::Catalogue { .. })));
     let modal = if model_picker {
         Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) }
     } else {
@@ -671,12 +672,16 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Models(ModelModal::Brokers { .. })) => {
                 1 + 2 + 1 + GONKA_BROKERS.len() as u16 + 1
             }
+            Some(Overlay::Models(ModelModal::Profiles { profiles, .. })) => {
+                1 + 1 + 1 + 5 + (profiles.len() as u16 + 2) + 1
+            }
             Some(Overlay::Models(ModelModal::ProviderName { .. }))
             | Some(Overlay::Models(ModelModal::BaseUrl { .. }))
             | Some(Overlay::Models(ModelModal::Models { manual: true, .. })) => 1 + 1 + 3 + 1 + 1,
             Some(Overlay::Models(ModelModal::ApiKey { .. })) => 1 + 1 + 3 + 1 + 1 + 1,
             Some(Overlay::Models(ModelModal::Loading { .. })) => 2,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => 5,
+            Some(Overlay::Models(ModelModal::Catalogue { .. })) => 5,
             Some(Overlay::Sessions(modal)) => 1 + 1 + modal.entries.len().max(1) as u16 * 2 + 1,
             Some(Overlay::Git(modal)) => 1 + git_modal_line_count(modal) as u16 + 1,
             Some(Overlay::Checkpoints(modal)) => {
@@ -704,6 +709,14 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => {
             if let Some(overlay) = overlay.as_ref() {
                 render_model_picker(frame, inner, app, overlay);
+            }
+        }
+        Some(Overlay::Models(ModelModal::Profiles { profiles, selected, query })) => {
+            render_profiles_picker(frame, inner, app, profiles, *selected, query.as_deref())
+        }
+        Some(Overlay::Models(ModelModal::Catalogue { .. })) => {
+            if let Some(overlay) = overlay.as_ref() {
+                render_catalogue_picker(frame, inner, app, overlay);
             }
         }
         Some(Overlay::Models(ModelModal::Providers { selected, query })) => {
@@ -771,6 +784,173 @@ fn render_shortcuts(frame: &mut Frame<'_>, area: Rect) {
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
     render_footer_line(frame, chunks[2], "Esc close");
+}
+
+fn render_profiles_picker(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut App,
+    profiles: &[Connection],
+    selected: usize,
+    query: Option<&str>,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(5),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    render_title(frame, chunks[0], "Select Model");
+    render_tabs(frame, chunks[1], &["Connected", "Available", "Custom"], 0);
+    render_search_line(frame, chunks[2], query, "press / then type to filter profiles");
+    render_overview(frame, chunks[3], app);
+    let rows = profile_rows(profiles, query);
+    let lines: Vec<Line<'_>> = rows
+        .iter()
+        .enumerate()
+        .map(|(position, row)| {
+            let active = position == selected;
+            let marker = Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT));
+            let bold = |text: String| {
+                Span::styled(
+                    text,
+                    Style::default()
+                        .fg(if active { ACCENT } else { TEXT })
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+            match row {
+                ProfileRow::Profile(index) => {
+                    let profile = &profiles[*index];
+                    let mut spans = vec![
+                        marker,
+                        bold(format!("{:<22}", profile.name)),
+                        Span::styled(
+                            format!("{} · {}", profile.model, profile.base_url),
+                            Style::default().fg(DIM),
+                        ),
+                    ];
+                    if profile.name == app.provider && profile.model == app.model {
+                        spans.push(Span::styled(" current", Style::default().fg(ACCENT)));
+                    }
+                    Line::from(spans)
+                }
+                ProfileRow::Catalogue => Line::from(vec![
+                    marker,
+                    bold("Browse catalogue".to_string()),
+                    Span::styled("models across your saved brokers", Style::default().fg(DIM)),
+                ]),
+                ProfileRow::NewProvider => Line::from(vec![
+                    marker,
+                    bold("+ Connect a new provider".to_string()),
+                    Span::styled("add another broker or provider", Style::default().fg(DIM)),
+                ]),
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), chunks[4]);
+    push_list_targets(app, chunks[4], 0, rows.len(), ClickAction::Profile);
+    let footer = if query.is_some() {
+        "type to filter · ↑/↓ select · Enter continue · Esc clear search"
+    } else {
+        "↑/↓ select · Enter continue · / search · d delete profile · Esc close"
+    };
+    render_footer_line(frame, chunks[5], footer);
+}
+
+fn render_catalogue_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay: &Overlay) {
+    let Overlay::Models(ModelModal::Catalogue { entries, selected, query, loading, error, brokers }) = overlay else {
+        return;
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+    let filtered = catalogue_filter(entries, query.as_deref());
+    render_title(
+        frame,
+        chunks[0],
+        &if *loading {
+            format!("Model Catalogue — fetching from {brokers} broker(s)")
+        } else {
+            format!(
+                "Model Catalogue — {} of {} models · {brokers} broker(s)",
+                filtered.len(),
+                entries.len()
+            )
+        },
+    );
+    render_search_line(frame, chunks[1], query.as_deref(), "press / then type to filter models");
+    if *loading {
+        frame.render_widget(
+            Paragraph::new(format!("Fetching models from your brokers {}", app.spinner()))
+                .style(Style::default().fg(DIM))
+                .alignment(Alignment::Center),
+            chunks[2],
+        );
+        render_footer_line(frame, chunks[3], "Esc back");
+        return;
+    }
+    let list_height = chunks[2].height as usize;
+    let start = (*selected)
+        .saturating_sub(list_height.saturating_sub(1) / 2)
+        .min(filtered.len().saturating_sub(list_height));
+    let lines: Vec<Line<'_>> = if entries.is_empty() {
+        vec![Line::from(Span::styled(
+            "No models returned by your saved brokers yet.",
+            Style::default().fg(DIM),
+        ))]
+    } else if filtered.is_empty() {
+        vec![Line::from(Span::styled(
+            format!("No models match \"{}\"", query.as_deref().unwrap_or_default()),
+            Style::default().fg(DIM),
+        ))]
+    } else {
+        filtered
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(list_height.max(1))
+            .map(|(position, &index)| {
+                let entry = &entries[index];
+                let active = position == *selected;
+                let mut spans = vec![
+                    Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                    Span::styled(
+                        entry.model.as_str(),
+                        Style::default()
+                            .fg(if active { ACCENT } else { TEXT })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" · {}", entry.connection.name),
+                        Style::default().fg(DIM),
+                    ),
+                ];
+                if entry.connection.name == app.provider && entry.model == app.model {
+                    spans.push(Span::styled(" current", Style::default().fg(ACCENT)));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), chunks[2]);
+    push_list_targets(app, chunks[2], start, filtered.len(), ClickAction::Catalogue);
+    let base = if query.is_some() {
+        "type to filter · ↑/↓ select · Enter connect via broker · Esc clear search"
+    } else {
+        "↑/↓ select · Enter connect via broker · / search · Esc back"
+    };
+    let footer = match error {
+        Some(error) => format!("{base}  ·  {error}"),
+        None => base.to_string(),
+    };
+    render_footer_line(frame, chunks[3], &footer);
 }
 
 fn render_provider_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize, query: Option<&str>) {
@@ -1846,6 +2026,37 @@ mod tests {
             app.overlay,
             Some(Overlay::Models(ModelModal::Providers { .. }))
         ));
+    }
+
+    #[test]
+    fn catalogue_picker_renders_broker_labels() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock", 0, None);
+        let connection = |name: &str| crate::providers::Connection {
+            kind: ProviderKind::Gonka,
+            name: name.into(),
+            api_key: "k".into(),
+            base_url: format!("https://{name}.example/v1"),
+            model: "m".into(),
+            thinking_effort: None,
+        };
+        app.overlay = Some(Overlay::Models(ModelModal::Catalogue {
+            entries: vec![
+                crate::app::CatalogueEntry { connection: connection("Dahl"), model: "MiniMax-M2".into() },
+                crate::app::CatalogueEntry { connection: connection("JoinGonka"), model: "GLM-5".into() },
+            ],
+            selected: 0,
+            query: None,
+            loading: false,
+            error: None,
+            brokers: 2,
+        }));
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Model Catalogue"), "catalogue title missing:\n{text}");
+        assert!(text.contains("MiniMax-M2") && text.contains("GLM-5"), "models missing:\n{text}");
+        assert!(text.contains("Dahl") && text.contains("JoinGonka"), "broker labels missing:\n{text}");
     }
 
     #[test]

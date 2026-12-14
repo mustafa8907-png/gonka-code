@@ -13,7 +13,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
 use crate::{
-    app::{Action, App, FooterTone, GitModal},
+    app::{Action, App, CatalogueEntry, FooterTone, GitModal},
     providers::Connection,
     terminal, ui, update,
 };
@@ -107,7 +107,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // A saved provider.json wins over ambient environment variables: the
     // user's explicit /model choice must survive launches where the shell
     // exports a default API key.
-    let mut connection = Connection::load_global(&workspace).or_else(|| Connection::from_env());
+    let saved_connection = Connection::load_global(&workspace);
+    if let Some(saved) = &saved_connection {
+        // Migrate the single saved connection into the profile list once.
+        let _ = saved.save_profile_global();
+    }
+    let mut connection = saved_connection.or_else(|| Connection::from_env());
     let mut connection_notice: Option<String> = None;
     let provider: Arc<dyn LlmProvider> = match &connection {
         Some(current) => match current.provider() {
@@ -247,6 +252,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = startup_update.send(UpdateEvent::Start).await;
     });
     let (fetch_tx, mut fetch_rx) = mpsc::channel::<Result<Vec<String>, String>>(1);
+    let (catalogue_tx, mut catalogue_rx) =
+        mpsc::channel::<(Vec<CatalogueEntry>, Vec<String>)>(1);
     terminal::install_panic_hook();
     // Fullscreen viewport: stay in this terminal, start at the top, and use the
     // whole TUI area without opening an external terminal or alternate screen.
@@ -279,14 +286,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         let action = app.handle_key(key.code, key.modifiers);
-                        if handle_action(action, &mut app, &mut runtime, &fetch_tx, &update_tx).await? {
+                        if handle_action(action, &mut app, &mut runtime, &fetch_tx, &catalogue_tx, &update_tx).await? {
                             break;
                         }
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
                             let action = app.handle_mouse_click(mouse.column, mouse.row);
-                            if handle_action(action, &mut app, &mut runtime, &fetch_tx, &update_tx).await? {
+                            if handle_action(action, &mut app, &mut runtime, &fetch_tx, &catalogue_tx, &update_tx).await? {
                                 break;
                             }
                         }
@@ -340,6 +347,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            catalogue_result = catalogue_rx.recv() => {
+                if let Some((entries, errors)) = catalogue_result {
+                    app.finish_catalogue_fetch(entries, errors);
+                }
+            }
             fetch_result = fetch_rx.recv() => {
                 if let Some(result) = fetch_result {
                     if let Err(error) = &result {
@@ -384,6 +396,7 @@ async fn handle_action(
     app: &mut App,
     runtime: &mut Runtime,
     fetch_tx: &mpsc::Sender<Result<Vec<String>, String>>,
+    catalogue_tx: &mpsc::Sender<(Vec<CatalogueEntry>, Vec<String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match action {
@@ -465,6 +478,41 @@ async fn handle_action(
         }
         Action::ResumeSession(id) => {
             resume_session(app, runtime, &id).await?;
+        }
+        Action::FetchCatalogue(connections) => {
+            let tx = catalogue_tx.clone();
+            tokio::spawn(async move {
+                let mut entries: Vec<CatalogueEntry> = Vec::new();
+                let mut errors: Vec<String> = Vec::new();
+                for connection in &connections {
+                    match connection.fetch_models().await {
+                        Ok(models) => {
+                            entries.extend(models.into_iter().map(|model| CatalogueEntry {
+                                connection: connection.clone(),
+                                model,
+                            }));
+                        }
+                        Err(error) => errors.push(format!("{}: {error}", connection.name)),
+                    }
+                }
+                let _ = tx.send((entries, errors)).await;
+            });
+        }
+        Action::DeleteProfile(connection) => {
+            let is_active = runtime.connection.as_ref().is_some_and(|active| {
+                active.kind == connection.kind
+                    && active.name == connection.name
+                    && active.base_url == connection.base_url
+            });
+            match connection.remove_profile_global() {
+                Ok(()) => app.push_notice(format!("deleted profile {}", connection.name)),
+                Err(error) => app.push_notice(format!("could not delete profile: {error}")),
+            }
+            if is_active {
+                disconnect_provider(app, runtime).await?;
+            } else {
+                app.open_models();
+            }
         }
         Action::RenameSession { id, title } => {
             let manager = SessionManager::for_workspace(&runtime.workspace);

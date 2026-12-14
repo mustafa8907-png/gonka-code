@@ -176,6 +176,8 @@ pub enum ClickAction {
     Checkpoint(usize),
     ToggleTodos,
     Mention(usize),
+    Profile(usize),
+    Catalogue(usize),
     Thinking(usize),
     Approval { choice: usize },
     CloseOverlay,
@@ -220,6 +222,14 @@ pub struct ThinkingModal {
     pub selected: usize,
 }
 
+/// One row of the cross-broker catalogue: a model offered by a saved
+/// broker profile, ready to connect with one Enter.
+#[derive(Debug, Clone)]
+pub struct CatalogueEntry {
+    pub connection: Connection,
+    pub model: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum ModelModal {
     Providers { selected: usize, query: Option<String> },
@@ -252,6 +262,22 @@ pub enum ModelModal {
         manual_input: InputEditor,
         query: Option<String>,
         error: Option<String>,
+    },
+    /// Saved broker/provider profiles plus catalogue and add-new rows.
+    Profiles {
+        profiles: Vec<Connection>,
+        selected: usize,
+        query: Option<String>,
+    },
+    /// Every model across the saved broker profiles, for comparison and
+    /// one-Enter connect. `loading` until the CLI fetch reports back.
+    Catalogue {
+        entries: Vec<CatalogueEntry>,
+        selected: usize,
+        query: Option<String>,
+        loading: bool,
+        error: Option<String>,
+        brokers: usize,
     },
 }
 
@@ -300,6 +326,8 @@ pub enum Action {
     Answer { id: String, text: String },
     Scroll(i32),
     FetchModels(Connection),
+    FetchCatalogue(Vec<Connection>),
+    DeleteProfile(Connection),
     ConnectProvider(Connection),
     DisconnectProvider,
     ResumeSession(String),
@@ -466,6 +494,66 @@ pub fn git_modal_line_count(modal: &GitModal) -> usize {
         + 1
         + 1
         + modal.recent.len().max(1)
+}
+
+/// One display row of the Profiles picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileRow {
+    Profile(usize),
+    Catalogue,
+    NewProvider,
+}
+
+/// Original profile indices matching the active search text.
+pub fn profile_filter(profiles: &[Connection], query: Option<&str>) -> Vec<usize> {
+    profiles
+        .iter()
+        .enumerate()
+        .filter(|(_, profile)| {
+            query_matches(
+                query,
+                &[
+                    profile.name.as_str(),
+                    profile.model.as_str(),
+                    profile.base_url.as_str(),
+                    profile.kind.label(),
+                ],
+            )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Display rows for the Profiles picker: matching profiles, then (with no
+/// active search) the catalogue and add-new pseudo rows.
+pub fn profile_rows(profiles: &[Connection], query: Option<&str>) -> Vec<ProfileRow> {
+    let mut rows: Vec<ProfileRow> = profile_filter(profiles, query)
+        .into_iter()
+        .map(ProfileRow::Profile)
+        .collect();
+    let searching = query.map(str::trim).is_some_and(|query| !query.is_empty());
+    if !searching {
+        if !profiles.is_empty() {
+            rows.push(ProfileRow::Catalogue);
+        }
+        rows.push(ProfileRow::NewProvider);
+    }
+    rows
+}
+
+/// Positions of catalogue entries matching the active search text.
+pub fn catalogue_filter(entries: &[CatalogueEntry], query: Option<&str>) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            query_matches(
+                query,
+                &[entry.model.as_str(), entry.connection.name.as_str()],
+            )
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn collect_workspace_files(root: &Path) -> Vec<String> {
@@ -1442,7 +1530,12 @@ impl App {
     }
 
     pub fn open_models(&mut self) {
-        self.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }));
+        let profiles = Connection::profiles_global();
+        self.overlay = Some(Overlay::Models(if profiles.is_empty() {
+            ModelModal::Providers { selected: 0, query: None }
+        } else {
+            ModelModal::Profiles { profiles, selected: 0, query: None }
+        }));
     }
 
     pub fn open_welcome(&mut self) {
@@ -1518,6 +1611,30 @@ impl App {
         }
     }
 
+    pub fn finish_catalogue_fetch(&mut self, entries: Vec<CatalogueEntry>, errors: Vec<String>) {
+        let Some(Overlay::Models(ModelModal::Catalogue {
+            entries: target,
+            selected,
+            loading,
+            error,
+            ..
+        })) = &mut self.overlay
+        else {
+            return;
+        };
+        if !*loading {
+            return;
+        }
+        *target = entries;
+        *selected = 0;
+        *loading = false;
+        *error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        };
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         if let Some(overlay) = &mut self.overlay {
             match overlay {
@@ -1547,6 +1664,18 @@ impl App {
                         manual_input.insert(character);
                     }
                     *error = None;
+                }
+                Overlay::Models(ModelModal::Profiles { query: Some(query), selected, .. }) => {
+                    for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        query.push(character);
+                    }
+                    *selected = 0;
+                }
+                Overlay::Models(ModelModal::Catalogue { query: Some(query), selected, .. }) => {
+                    for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                        query.push(character);
+                    }
+                    *selected = 0;
                 }
                 _ => {}
             }
@@ -1653,6 +1782,18 @@ impl App {
                 self.apply_mention(index);
                 Action::None
             }
+            ClickAction::Profile(index) => {
+                if let Some(Overlay::Models(ModelModal::Profiles { selected, .. })) = &mut self.overlay {
+                    *selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
+            ClickAction::Catalogue(index) => {
+                if let Some(Overlay::Models(ModelModal::Catalogue { selected, .. })) = &mut self.overlay {
+                    *selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
             ClickAction::Checkpoint(index) => {
                 if let Some(Overlay::Checkpoints(modal)) = &mut self.overlay {
                     modal.selected = index;
@@ -1755,6 +1896,12 @@ impl App {
             }
             Overlay::Models(ModelModal::Models { models, selected, query, manual: false, .. }) => {
                 step(selected, model_filter(models, query.as_deref()).len());
+            }
+            Overlay::Models(ModelModal::Profiles { profiles, selected, query }) => {
+                step(selected, profile_rows(profiles, query.as_deref()).len());
+            }
+            Overlay::Models(ModelModal::Catalogue { entries, selected, query, .. }) => {
+                step(selected, catalogue_filter(entries, query.as_deref()).len());
             }
             Overlay::Sessions(modal) => {
                 if modal.rename_input.is_none() {
@@ -2474,6 +2621,167 @@ impl App {
                 }
                 (
                     Some(Overlay::Models(ModelModal::Brokers { selected, query })),
+                    Action::None,
+                )
+            }
+            ModelModal::Profiles { profiles, mut selected, mut query } => {
+                if code == KeyCode::Esc && query.is_some() {
+                    query = None;
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Profiles { profiles, selected, query })),
+                        Action::None,
+                    );
+                }
+                if Self::filter_key(&mut query, code, modifiers) {
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Profiles { profiles, selected, query })),
+                        Action::None,
+                    );
+                }
+                let rows = profile_rows(&profiles, query.as_deref());
+                match code {
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        selected = (selected + 1).min(rows.len().saturating_sub(1));
+                    }
+                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                        if let Some(ProfileRow::Profile(index)) = rows.get(selected).copied() {
+                            return (None, Action::DeleteProfile(profiles[index].clone()));
+                        }
+                    }
+                    KeyCode::Enter => {
+                        match rows.get(selected).copied() {
+                            Some(ProfileRow::Profile(index)) => {
+                                let connection = profiles[index].clone();
+                                return (
+                                    Some(Overlay::Models(ModelModal::Loading {
+                                        connection: connection.clone(),
+                                    })),
+                                    Action::FetchModels(connection),
+                                );
+                            }
+                            Some(ProfileRow::Catalogue) => {
+                                return (
+                                    Some(Overlay::Models(ModelModal::Catalogue {
+                                        entries: Vec::new(),
+                                        selected: 0,
+                                        query: None,
+                                        loading: true,
+                                        error: None,
+                                        brokers: profiles.len(),
+                                    })),
+                                    Action::FetchCatalogue(profiles),
+                                );
+                            }
+                            Some(ProfileRow::NewProvider) => {
+                                return (
+                                    Some(Overlay::Models(ModelModal::Providers {
+                                        selected: 0,
+                                        query: None,
+                                    })),
+                                    Action::None,
+                                );
+                            }
+                            None => {}
+                        }
+                    }
+                    KeyCode::Esc => return (None, Action::None),
+                    _ => {}
+                }
+                (
+                    Some(Overlay::Models(ModelModal::Profiles { profiles, selected, query })),
+                    Action::None,
+                )
+            }
+            ModelModal::Catalogue { entries, mut selected, mut query, loading, error, brokers } => {
+                if loading {
+                    return match code {
+                        KeyCode::Esc => (
+                            Some(Overlay::Models(ModelModal::Profiles {
+                                profiles: Connection::profiles_global(),
+                                selected: 0,
+                                query: None,
+                            })),
+                            Action::None,
+                        ),
+                        _ => (
+                            Some(Overlay::Models(ModelModal::Catalogue {
+                                entries,
+                                selected,
+                                query,
+                                loading,
+                                error,
+                                brokers,
+                            })),
+                            Action::None,
+                        ),
+                    };
+                }
+                if code == KeyCode::Esc && query.is_some() {
+                    query = None;
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Catalogue {
+                            entries,
+                            selected,
+                            query,
+                            loading,
+                            error,
+                            brokers,
+                        })),
+                        Action::None,
+                    );
+                }
+                if Self::filter_key(&mut query, code, modifiers) {
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Catalogue {
+                            entries,
+                            selected,
+                            query,
+                            loading,
+                            error,
+                            brokers,
+                        })),
+                        Action::None,
+                    );
+                }
+                let filtered = catalogue_filter(&entries, query.as_deref());
+                match code {
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        selected = (selected + 1).min(filtered.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(&index) = filtered.get(selected) {
+                            let mut connection = entries[index].connection.clone();
+                            connection.model = entries[index].model.clone();
+                            return (None, Action::ConnectProvider(connection));
+                        }
+                    }
+                    KeyCode::Esc => {
+                        return (
+                            Some(Overlay::Models(ModelModal::Profiles {
+                                profiles: Connection::profiles_global(),
+                                selected: 0,
+                                query: None,
+                            })),
+                            Action::None,
+                        );
+                    }
+                    _ => {}
+                }
+                (
+                    Some(Overlay::Models(ModelModal::Catalogue {
+                        entries,
+                        selected,
+                        query,
+                        loading,
+                        error,
+                        brokers,
+                    })),
                     Action::None,
                 )
             }
@@ -4116,6 +4424,65 @@ mod tests {
         app.handle_event(AgentEvent::TodosUpdated { lines: Vec::new() });
         assert!(app.todo_lines.is_empty());
         assert!(!app.todos_open);
+    }
+
+    #[test]
+    fn profile_rows_and_catalogue_flow() {
+        let connection = |name: &str, model: &str| Connection {
+            kind: ProviderKind::Gonka,
+            name: name.into(),
+            api_key: "k".into(),
+            base_url: format!("https://{name}.example/v1"),
+            model: model.into(),
+            thinking_effort: None,
+        };
+        let profiles = vec![connection("Dahl", "MiniMax-M2"), connection("JoinGonka", "GLM-5")];
+        assert_eq!(
+            profile_rows(&profiles, None),
+            vec![
+                ProfileRow::Profile(0),
+                ProfileRow::Profile(1),
+                ProfileRow::Catalogue,
+                ProfileRow::NewProvider,
+            ]
+        );
+        assert_eq!(profile_rows(&profiles, Some("dahl")), vec![ProfileRow::Profile(0)]);
+
+        let mut app = App::new("mock", "mock", 0, None);
+        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+            profiles: profiles.clone(),
+            selected: 0,
+            query: None,
+        }));
+        let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(action, Action::FetchModels(ref connection) if connection.name == "Dahl"));
+
+        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+            profiles: profiles.clone(),
+            selected: 2,
+            query: None,
+        }));
+        let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(action, Action::FetchCatalogue(ref list) if list.len() == 2));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Catalogue { loading: true, .. }))
+        ));
+
+        app.finish_catalogue_fetch(
+            vec![
+                CatalogueEntry { connection: profiles[0].clone(), model: "MiniMax-M2".into() },
+                CatalogueEntry { connection: profiles[1].clone(), model: "GLM-5".into() },
+            ],
+            Vec::new(),
+        );
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            action,
+            Action::ConnectProvider(ref connection)
+                if connection.name == "JoinGonka" && connection.model == "GLM-5"
+        ));
     }
 
     #[test]
