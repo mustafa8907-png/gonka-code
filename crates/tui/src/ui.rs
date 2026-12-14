@@ -493,24 +493,30 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) }
     } else {
         let percent_x = if matches!(overlay.as_ref(), Some(Overlay::Sessions(_))) { 90 } else { 76 };
+        // Each modal sizes to its content (title + body + footer) instead of a
+        // fixed tiny box, then `centered_rect` clamps it to the terminal with a
+        // small margin so large content is never squeezed into a small modal.
         let inner_lines = match overlay.as_ref() {
-            Some(Overlay::Models(ModelModal::Providers { .. })) => 16,
-            Some(Overlay::Models(ModelModal::Brokers { .. })) => {
-                GONKA_BROKERS.len() as u16 + 7
+            Some(Overlay::Models(ModelModal::Providers { .. })) => {
+                1 + 1 + 5 + ProviderKind::ALL.len() as u16 + 1
             }
-            Some(Overlay::Models(ModelModal::ProviderName { .. })) => 8,
-            Some(Overlay::Models(ModelModal::BaseUrl { .. })) => 8,
-            Some(Overlay::Models(ModelModal::ApiKey { error, .. })) => if error.is_some() { 9 } else { 8 },
-            Some(Overlay::Models(ModelModal::Loading { .. })) => 8,
+            Some(Overlay::Models(ModelModal::Brokers { .. })) => {
+                1 + 2 + GONKA_BROKERS.len() as u16 + 1
+            }
+            Some(Overlay::Models(ModelModal::ProviderName { .. }))
+            | Some(Overlay::Models(ModelModal::BaseUrl { .. }))
+            | Some(Overlay::Models(ModelModal::Models { manual: true, .. })) => 1 + 1 + 3 + 1 + 1,
+            Some(Overlay::Models(ModelModal::ApiKey { .. })) => 1 + 1 + 3 + 1 + 1 + 1,
+            Some(Overlay::Models(ModelModal::Loading { .. })) => 2,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => 5,
-            Some(Overlay::Models(ModelModal::Models { manual: true, error, .. })) => if error.is_some() { 9 } else { 8 },
-            Some(Overlay::Sessions(modal)) => modal.entries.len().min(30).max(1) as u16 * 2 + 4,
-            Some(Overlay::Thinking(_)) => 10,
-            Some(Overlay::Shortcuts) => SHORTCUTS.len() as u16 + 4,
-            Some(Overlay::Inspector(_)) => app.render_inspector(60).len().min(18).max(1) as u16 + 4,
+            Some(Overlay::Sessions(modal)) => 1 + modal.entries.len().max(1) as u16 * 2 + 1,
+            Some(Overlay::Thinking(_)) => 1 + 4 + 1,
+            Some(Overlay::Shortcuts) => 1 + SHORTCUTS.len() as u16 + 1,
+            Some(Overlay::Inspector(_)) => 1 + app.render_inspector(60).len().max(1) as u16 + 1,
             None => 5,
         };
-        centered_rect(area, percent_x, inner_lines)
+        // +3 for the top border and the vertical padding inside the modal block.
+        centered_rect(area, percent_x, inner_lines + 3)
     };
     app.modal_area = modal;
     frame.render_widget(Clear, modal);
@@ -1166,7 +1172,22 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, request: &crate::app::Ques
     }
     lines.push("type an answer or a number · Enter sends · Esc stops".into());
 
-    let modal = centered_rect(area, 76, lines.len() as u16 + 3);
+    // Account for wrapping: a long question or option occupies more than one
+    // inner row, so size the modal to the wrapped height instead of clipping it.
+    let modal_width = ((area.width as u32 * 76 / 100) as u16).min(area.width).max(10);
+    let inner_width = modal_width.saturating_sub(4).max(1) as usize;
+    let wrapped_lines: usize = lines
+        .iter()
+        .map(|line| {
+            let width = line.width();
+            if width == 0 {
+                1
+            } else {
+                width.div_ceil(inner_width)
+            }
+        })
+        .sum();
+    let modal = centered_rect(area, 76, wrapped_lines as u16 + 4);
     app.modal_area = modal;
     frame.render_widget(Clear, modal);
     let block = Block::default()
@@ -1192,8 +1213,11 @@ fn render_question(frame: &mut Frame<'_>, area: Rect, request: &crate::app::Ques
     );
 }
 
-fn centered_rect(area: Rect, percent_x: u16, height: u16) -> Rect {    let width = ((area.width as u32 * percent_x as u32 / 100) as u16).min(area.width).max(10);
-    let height = height.min(area.height).max(3);
+fn centered_rect(area: Rect, percent_x: u16, height: u16) -> Rect {
+    let width = ((area.width as u32 * percent_x as u32 / 100) as u16).min(area.width).max(10);
+    // Leave a one-line margin top and bottom so a full-height modal still shows
+    // a sliver of the transcript behind it.
+    let height = height.min(area.height.saturating_sub(2)).max(3);
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .flex(Flex::Center)
