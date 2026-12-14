@@ -265,6 +265,7 @@ impl Agent {
                             &mut auto,
                             &mut session,
                             &mut queued,
+                            &instructions,
                         )
                         .await?;
                     if outcome == TurnOutcome::Quit {
@@ -537,8 +538,13 @@ impl Agent {
         auto: &mut AutoCompact,
         session: &mut Option<Session>,
         queued: &mut VecDeque<UserCommand>,
+        instructions: &str,
     ) -> Result<TurnOutcome, AgentError> {
         let mut recoveries = 0usize;
+        // Set after a successful file edit; the repo map is rebuilt once before
+        // the next request instead of on every tool call, so the system prefix
+        // stays cacheable between edits and the walk stays off the async thread.
+        let mut repo_map_dirty = false;
         'steps: for _ in 0..self.config.max_steps {
             if auto.due(self.config.context_window) {
                 emit(
@@ -572,6 +578,16 @@ impl Agent {
                     CompactOutcome::Quit => return Ok(TurnOutcome::Quit),
                     CompactOutcome::Failed => auto.retry(),
                 }
+            }
+            if repo_map_dirty {
+                refresh_system_repo_map(
+                    messages,
+                    &self.config.workspace,
+                    self.config.repo_map_tokens,
+                    instructions,
+                )
+                .await;
+                repo_map_dirty = false;
             }
             pruner.prune(messages);
             let mode = self.current_mode();
@@ -1072,6 +1088,14 @@ impl Agent {
                     session,
                     ChatMessage::tool(call.id.clone(), outcome.output),
                 );
+                if !outcome.is_error
+                    && matches!(call.name.as_str(), "patch_file" | "create_file")
+                {
+                    // A file that was just created or edited must be visible in
+                    // the map the model reads on the next request; defer the
+                    // rebuild so it runs once per step, not once per tool call.
+                    repo_map_dirty = true;
+                }
                 if cancelled {
                     interrupt_remaining(
                         messages,
@@ -1295,12 +1319,14 @@ impl Agent {
         commands: &mut Receiver<UserCommand>,
         events: &Sender<AgentEvent>,
     ) -> Result<Approval, AgentError> {
+        let diff = self.tools.preview_diff(&call.name, arguments).await;
         emit(
             events,
             AgentEvent::ApprovalRequired {
                 id: call.id.clone(),
                 tool: call.name.clone(),
                 arguments: arguments.clone(),
+                diff,
             },
         )
         .await?;
@@ -1752,6 +1778,87 @@ fn push_message(
 ) {
     record_message(session, &message);
     messages.push(message);
+}
+
+/// Rebuilds the repo map and rewrites the system message in place, so files
+/// created or edited during the session show up in the map the model reads.
+/// The walk runs on a blocking thread; on a join failure the existing system
+/// message is left untouched rather than dropping the map.
+async fn refresh_system_repo_map(
+    messages: &mut [ChatMessage],
+    workspace: &std::path::Path,
+    repo_map_tokens: usize,
+    instructions: &str,
+) {
+    let workspace_owned = workspace.to_path_buf();
+    let Ok(repo_map_text) = tokio::task::spawn_blocking(move || {
+        RepoMap::build(&workspace_owned, repo_map_tokens)
+            .text()
+            .to_owned()
+    })
+    .await
+    else {
+        return;
+    };
+    let Some(system) = messages
+        .iter_mut()
+        .find(|message| message.role == Role::System)
+    else {
+        return;
+    };
+    system.content = Some(system_message_with_repo_map(
+        workspace,
+        &repo_map_text,
+        instructions,
+    ));
+}
+
+/// Best-effort context window (in tokens) for a model name. Families are
+/// matched on the last path segment, so vendor-prefixed ids
+/// (`deepseek-ai/deepseek-v4-flash`, `models/gemini-2.5-flash`) and dated
+/// snapshots resolve like their base model. Unknown models fall back to
+/// [`DEFAULT_CONTEXT_WINDOW`]; `GONKA_CONTEXT_WINDOW` overrides the result.
+pub fn context_window_for_model(model: &str) -> usize {
+    let name = model.trim().to_ascii_lowercase();
+    let name = name.rsplit('/').next().unwrap_or(&name);
+    if name.starts_with("gpt-4.1") {
+        return 1_047_576;
+    }
+    if name.starts_with("gpt-5") {
+        return 400_000;
+    }
+    if name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4") {
+        return 200_000;
+    }
+    if name.starts_with("gpt-3.5") {
+        return 16_385;
+    }
+    if name.starts_with("gpt-4") {
+        return 128_000;
+    }
+    if name.starts_with("claude") {
+        return 200_000;
+    }
+    if name.starts_with("gemini-1.5-pro") {
+        return 2_097_152;
+    }
+    if name.starts_with("gemini") {
+        return 1_048_576;
+    }
+    if name.starts_with("deepseek")
+        || name.starts_with("qwen")
+        || name.starts_with("llama")
+        || name.starts_with("kimi")
+        || name.starts_with("moonshot")
+        || name.starts_with("glm")
+        || name.starts_with("grok")
+    {
+        return 128_000;
+    }
+    if name.starts_with("mistral") || name.starts_with("mixtral") {
+        return 32_768;
+    }
+    DEFAULT_CONTEXT_WINDOW
 }
 
 fn cost_update(usage: Usage, pricing: Pricing, session_usd: &mut f64) -> CostUpdate {

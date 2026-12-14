@@ -65,7 +65,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let approval = app.pending_approval.clone();
     let approval_height = approval
         .as_ref()
-        .map(|request| approval_panel_height(request, app))
+        .map(|request| approval_panel_height(request, app, area.height))
         .unwrap_or(0);
     let mut constraints = vec![Constraint::Length(if compact { 1 } else { 6 })];
     constraints.push(Constraint::Min(1)); // transcript
@@ -1027,14 +1027,15 @@ const APPROVAL_CHOICES_COMPACT: [&str; 4] = [
     "Reason",
 ];
 
-fn approval_panel_height(request: &crate::app::ApprovalRequest, app: &App) -> u16 {
+fn approval_panel_height(request: &crate::app::ApprovalRequest, app: &App, area_height: u16) -> u16 {
     if app.approval_reason.is_some() {
         return 4;
     }
+    // Show the diff, but never more than half the screen: the transcript has
+    // to stay readable while the user decides.
     let preview = approval_preview(request);
-    // Show enough of the diff to review the replacement (the old 1-2 lines
-    // only exposed the search half of a patch).
-    preview.len().clamp(1, 8) as u16 + 6
+    let room = (area_height / 2).saturating_sub(6).max(1) as usize;
+    preview.len().clamp(1, room.min(24)) as u16 + 6
 }
 
 /// Inline approval panel shown directly above the composer. It deliberately
@@ -1096,8 +1097,12 @@ fn render_approval_inline(
     let preview = approval_preview(request);
     let preview_height = area.height.saturating_sub(6) as usize;
     for (index, line) in preview.iter().take(preview_height).enumerate() {
-        let style = if line.starts_with('+') {
-            Style::default().fg(ACCENT)
+        let style = if index < 2 && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            Style::default().fg(DIM)
+        } else if line.starts_with("@@") {
+            Style::default().fg(BLUE)
+        } else if line.starts_with('+') {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else if line.starts_with('-') {
             Style::default().fg(RED)
         } else if line.starts_with('$') {

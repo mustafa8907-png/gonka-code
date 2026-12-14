@@ -334,9 +334,14 @@ pub async fn run_detached(
 
 fn specs(readonly: bool) -> Vec<ToolSpec> {
     if readonly {
-        ToolRegistry::specs_for(&["read", "grep", "glob", "exec", "todo"])
+        ToolRegistry::specs_for(&[
+            "read", "grep", "glob", "git_status", "git_diff", "git_log", "exec", "todo",
+        ])
     } else {
-        ToolRegistry::specs_for(&["read", "grep", "glob", "exec", "patch_file", "create_file", "todo"])
+        ToolRegistry::specs_for(&[
+            "read", "grep", "glob", "git_status", "git_diff", "git_log", "exec", "patch_file",
+            "create_file", "todo",
+        ])
     }
 }
 

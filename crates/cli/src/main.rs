@@ -5,8 +5,9 @@ use std::{
 };
 
 use gonka_core::{
-    Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode, Pricing, SessionManager,
-    UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
+    context_window_for_model, Agent, AgentConfig, AgentEvent, LlmProvider, PermissionMode,
+    Pricing, SessionManager, UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
+    DEFAULT_RETRY_DELAY_MS,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -52,7 +53,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     config.prune_min_chars =
         env_usize("GONKA_PRUNE_MIN_CHARS", config.prune_min_chars)?;
     config.repo_map_tokens = env_usize("GONKA_REPO_MAP_TOKENS", config.repo_map_tokens)?;
-    config.context_window = env_usize("GONKA_CONTEXT_WINDOW", config.context_window)?;
+    config.context_window = env_usize(
+        "GONKA_CONTEXT_WINDOW",
+        context_window_for_model(provider.model()),
+    )?;
     let input_price = env_f64("GONKA_INPUT_PRICE", 0.0)?;
     let output_price = env_f64("GONKA_OUTPUT_PRICE", 0.0)?;
     config.pricing = Pricing {
@@ -333,9 +337,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             cost.session_usd
                         );
                     }
-                    AgentEvent::ApprovalRequired { id, tool, arguments } => {
+                    AgentEvent::ApprovalRequired {
+                        id,
+                        tool,
+                        arguments,
+                        diff,
+                    } => {
                         end_stream(&mut streamed);
                         println!("[approval] {tool} {}", compact_json(&arguments));
+                        if let Some(diff) = diff {
+                            println!("{diff}");
+                        }
                         print!("allow? [y/N] ");
                         io::stdout().flush()?;
                         pending_approval = Some(id);

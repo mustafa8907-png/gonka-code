@@ -31,6 +31,9 @@ pub enum AgentEvent {
         id: String,
         tool: String,
         arguments: Value,
+        /// Unified diff of the change a `patch_file`/`create_file` call would
+        /// make, so clients can show the real edit instead of raw arguments.
+        diff: Option<String>,
     },
     /// The agent asked the user a question and needs `UserCommand::Answer`
     /// with this id. `options` may be empty for a free-text answer.

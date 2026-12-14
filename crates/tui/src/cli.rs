@@ -3,9 +3,10 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEventKind};
 use futures_util::StreamExt;
 use gonka_core::{
-    Agent, AgentConfig, AgentError, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing,
-    RepoMap, Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider,
-    UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
+    context_window_for_model, Agent, AgentConfig, AgentError, AgentEvent, ChatMessage,
+    LlmProvider, PermissionMode, Pricing, RepoMap, Session, SessionManager, SkillRegistry,
+    ThinkingEffort, UnconfiguredProvider, UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
+    DEFAULT_RETRY_DELAY_MS,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
@@ -131,7 +132,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env_usize("GONKA_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
     config.prune_min_chars = env_usize("GONKA_PRUNE_MIN_CHARS", config.prune_min_chars)?;
     config.repo_map_tokens = env_usize("GONKA_REPO_MAP_TOKENS", config.repo_map_tokens)?;
-    config.context_window = env_usize("GONKA_CONTEXT_WINDOW", config.context_window)?;
+    config.context_window = env_usize(
+        "GONKA_CONTEXT_WINDOW",
+        context_window_for_model(provider.model()),
+    )?;
     let input_price = env_f64("GONKA_INPUT_PRICE", 0.0)?;
     let output_price = env_f64("GONKA_OUTPUT_PRICE", 0.0)?;
     config.pricing = Pricing {
@@ -699,6 +703,13 @@ async fn restart_agent(
     // A respawn (new session, resume, provider/model switch) must keep the
     // permission mode the user currently sees in the UI.
     runtime.config.mode = app.permission_mode;
+    // A model switch changes the window the context percentage is measured
+    // against, so both the agent and the footer follow the new model.
+    runtime.config.context_window = env_usize(
+        "GONKA_CONTEXT_WINDOW",
+        context_window_for_model(&provider_model),
+    )?;
+    app.context_window = runtime.config.context_window;
     runtime.agent = spawn_agent(
         &runtime.config,
         provider,

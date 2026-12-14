@@ -302,6 +302,42 @@ Max 400 lines per call; truncated output names the next range."
                 }),
             },
             ToolSpec {
+                name: "git_status".into(),
+                description: "Show the working tree status: current branch plus staged, unstaged and untracked changes. No args. Read-only, so it runs without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "git_diff".into(),
+                description: "Show the unified diff of pending changes. Args: path (file or directory, default whole repo); staged (default false — true shows the index against HEAD). Read-only, so it runs without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "staged": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "git_log".into(),
+                description: "Show recent commits as '<hash> <date> <author> <subject>'. Args: limit (1-50, default 10); path (only commits touching it). Read-only, so it runs without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer" },
+                        "path": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
                 name: "patch_file".into(),
                 description: "Replace one or more unique exact substrings in an existing file. \
 Args: path; patches (array of {search, replace} — each search must match exactly once in the \
@@ -477,6 +513,9 @@ their labeled reports are returned together."
             "read" | "read_lines" => self.read(&arguments).await,
             "grep" => self.grep(&arguments).await,
             "glob" => self.glob(&arguments).await,
+            "git_status" => self.git_status().await,
+            "git_diff" => self.git_diff(&arguments).await,
+            "git_log" => self.git_log(&arguments).await,
             "patch_file" => self.patch_file(&arguments).await,
             "create_file" => self.create_file(&arguments).await,
             "exec" => self.exec(&arguments, progress).await,
@@ -692,36 +731,7 @@ their labeled reports are returned together."
         let content = fs::read_to_string(&path)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
-        // Resolve every patch to a span in the *original* content, then apply
-        // the replacements from the end. Applying them sequentially with
-        // `replacen` would let an earlier replacement feed a later search and
-        // silently edit the wrong occurrence (e.g. a→b then b→c on "a b").
-        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
-        for (index, (search, replace)) in patches.iter().enumerate() {
-            let matches = content.matches(search).count();
-            match matches {
-                0 => return Err(format!("patch {}: search not found in {raw_path}", index + 1)),
-                1 => {}
-                count => return Err(format!("patch {}: search is not unique ({count} matches in {raw_path})", index + 1)),
-            }
-            let Some(start) = content.find(search) else {
-                return Err(format!("patch {}: search not found in {raw_path}", index + 1));
-            };
-            spans.push((start, start + search.len(), replace.as_str()));
-        }
-        spans.sort_by_key(|(start, _, _)| *start);
-        for pair in spans.windows(2) {
-            if pair[1].0 < pair[0].1 {
-                return Err(format!(
-                    "patches overlap in {raw_path} at byte {}; merge them into one patch",
-                    pair[1].0
-                ));
-            }
-        }
-        let mut updated = content;
-        for (start, end, replace) in spans.into_iter().rev() {
-            updated.replace_range(start..end, replace);
-        }
+        let updated = apply_patches(&content, &patches, raw_path)?;
         self.checkpoint(&[path.clone()]);
         fs::write(&path, updated)
             .await
@@ -743,6 +753,112 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
         Ok(format!("created {raw_path}"))
+    }
+
+    /// Unified diff of what a `patch_file`/`create_file` call would change,
+    /// computed before anything is written. `None` when the call is not a file
+    /// edit or cannot be previewed (an invalid patch, an existing create_file
+    /// target, ...), so clients can fall back to showing the raw arguments.
+    pub async fn preview_diff(&self, name: &str, arguments: &Value) -> Option<String> {
+        match name {
+            "patch_file" => {
+                let raw_path = required_str(arguments, "path").ok()?;
+                let patches = patch_list(arguments).ok()?;
+                let path = self.resolve(raw_path).await.ok()?;
+                let content = fs::read_to_string(&path).await.ok()?;
+                let updated = apply_patches(&content, &patches, raw_path).ok()?;
+                Some(crate::diff::unified(raw_path, &content, &updated))
+            }
+            "create_file" => {
+                let raw_path = required_str(arguments, "path").ok()?;
+                let content = required_str(arguments, "content").ok()?;
+                self.resolve_for_create(raw_path).await.ok()?;
+                if content.is_empty() {
+                    return Some(format!("--- /dev/null\n+++ b/{raw_path}\n(new empty file)"));
+                }
+                Some(crate::diff::unified(raw_path, "", content))
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs a read-only `git` command in the workspace. Arguments are passed as
+    /// argv and never through a shell, so nothing the model supplies can be
+    /// interpreted as a command.
+    async fn git(&self, args: &[&str]) -> Result<String, String> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|error| format!("git: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("git {}: {}", args.join(" "), stderr.trim()));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn git_status(&self) -> Result<String, String> {
+        let output = self.git(&["status", "--short", "--branch"]).await?;
+        Ok(if output.trim().is_empty() {
+            "clean working tree".into()
+        } else {
+            output
+        })
+    }
+
+    async fn git_diff(&self, arguments: &Value) -> Result<String, String> {
+        let staged = arguments
+            .get("staged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let path = arguments.get("path").and_then(Value::as_str);
+        // `--no-ext-diff` / `--no-textconv` keep an unapproved `git diff` from
+        // running external diff drivers or textconv filters named in git config.
+        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+        if staged {
+            args.push("--staged");
+        }
+        if let Some(path) = path {
+            args.push("--");
+            args.push(path);
+        }
+        let output = self.git(&args).await?;
+        Ok(if output.trim().is_empty() {
+            "no changes".into()
+        } else {
+            output
+        })
+    }
+
+    async fn git_log(&self, arguments: &Value) -> Result<String, String> {
+        let limit = arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(10)
+            .clamp(1, 50)
+            .to_string();
+        let path = arguments.get("path").and_then(Value::as_str);
+        let mut args = vec![
+            "log",
+            "--no-color",
+            "--date=short",
+            "--pretty=format:%h %ad %an %s",
+            "-n",
+            limit.as_str(),
+        ];
+        if let Some(path) = path {
+            args.push("--");
+            args.push(path);
+        }
+        let output = self.git(&args).await?;
+        Ok(if output.trim().is_empty() {
+            "no commits".into()
+        } else {
+            output
+        })
     }
 
     fn todo(&self, arguments: &Value) -> Result<String, String> {
@@ -1218,6 +1334,47 @@ fn patch_list(arguments: &Value) -> Result<Vec<(String, String)>, String> {
         }
         Ok(vec![(search.to_string(), replace.to_string())])
     }
+}
+
+/// Applies every patch to the original content and returns the updated text.
+/// All patches are validated before anything is produced, so a failure leaves
+/// the file untouched.
+fn apply_patches(
+    content: &str,
+    patches: &[(String, String)],
+    raw_path: &str,
+) -> Result<String, String> {
+    // Resolve every patch to a span in the *original* content, then apply
+    // the replacements from the end. Applying them sequentially with
+    // `replacen` would let an earlier replacement feed a later search and
+    // silently edit the wrong occurrence (e.g. a→b then b→c on "a b").
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    for (index, (search, replace)) in patches.iter().enumerate() {
+        let matches = content.matches(search).count();
+        match matches {
+            0 => return Err(format!("patch {}: search not found in {raw_path}", index + 1)),
+            1 => {}
+            count => return Err(format!("patch {}: search is not unique ({count} matches in {raw_path})", index + 1)),
+        }
+        let Some(start) = content.find(search) else {
+            return Err(format!("patch {}: search not found in {raw_path}", index + 1));
+        };
+        spans.push((start, start + search.len(), replace.as_str()));
+    }
+    spans.sort_by_key(|(start, _, _)| *start);
+    for pair in spans.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(format!(
+                "patches overlap in {raw_path} at byte {}; merge them into one patch",
+                pair[1].0
+            ));
+        }
+    }
+    let mut updated = content.to_string();
+    for (start, end, replace) in spans.into_iter().rev() {
+        updated.replace_range(start..end, replace);
+    }
+    Ok(updated)
 }
 
 /// Approximate size of the joined read output rows, in bytes.

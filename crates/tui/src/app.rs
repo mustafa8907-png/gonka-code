@@ -81,6 +81,9 @@ pub struct ApprovalRequest {
     pub id: String,
     pub tool: String,
     pub arguments: Value,
+    /// Unified diff of the edit, computed by the core for `patch_file` and
+    /// `create_file`; `None` for every other tool.
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,9 +294,6 @@ pub struct App {
     slash_selected: usize,
     slash_dismissed: bool,
     focused_block: Option<String>,
-    /// Animation frame at which the first thinking delta arrived; drives the
-    /// slow pondering-color → thinking-color transition.
-    thinking_started_frame: Option<u64>,
 }
 
 impl App {
@@ -339,7 +339,6 @@ impl App {
             tmux: false,
             stop_armed: false,
             stop_deadline: None,
-            thinking_started_frame: None,
             slash_selected: 0,
             slash_dismissed: false,
             focused_block: None,
@@ -545,9 +544,6 @@ impl App {
                         streaming: true,
                         expanded: false,
                     });
-                    if self.thinking_started_frame.is_none() {
-                        self.thinking_started_frame = Some(self.animation_frame);
-                    }
                     self.focused_block = Some(id);
                     self.inspector_scroll = 0;
                 }
@@ -600,12 +596,18 @@ impl App {
                 id,
                 tool,
                 arguments,
+                diff,
             } => {
                 self.seal_streams();
                 self.busy = true;
                 self.approval_selected = 0;
                 self.approval_reason = None;
-                self.pending_approval = Some(ApprovalRequest { id, tool, arguments });
+                self.pending_approval = Some(ApprovalRequest {
+                    id,
+                    tool,
+                    arguments,
+                    diff,
+                });
             }
             AgentEvent::QuestionRequired {
                 id,
@@ -1549,13 +1551,12 @@ impl App {
                     let mut spans = Vec::new();
                     spans.push(Span::styled("› ", Style::default().fg(BORDER)));
                     if *streaming {
-                        // Animated: the pondering light blue slowly eases into
-                        // the thinking purple while a white crest sweeps across.
-                        let base = self.thinking_wave_base();
+                        // Animated: a black↔white gradient band scrolls across
+                        // the whole label — the moving, spreading gradient.
                         let title = "Thinking";
                         for (index, character) in title.chars().enumerate() {
                             let mut style =
-                                wave_style(index, title.len(), self.animation_frame, base);
+                                wave_style(index, title.len(), self.animation_frame);
                             if selected {
                                 style = style.add_modifier(Modifier::UNDERLINED);
                             }
@@ -1641,7 +1642,7 @@ impl App {
             for (index, character) in title.chars().enumerate() {
                 spans.push(Span::styled(
                     character.to_string(),
-                    wave_style(index, title.len(), self.animation_frame, PONDERING_BASE),
+                    wave_style(index, title.len(), self.animation_frame),
                 ));
             }
             spans.push(Span::styled(
@@ -2269,6 +2270,13 @@ impl App {
 }
 
 pub fn approval_preview(request: &ApprovalRequest) -> Vec<String> {
+    // A real diff from the core beats the argument dump: it shows context,
+    // line numbers and exactly what the edit will change.
+    if let Some(diff) = request.diff.as_deref() {
+        if !diff.trim().is_empty() {
+            return diff.lines().map(str::to_string).collect();
+        }
+    }
     match request.tool.as_str() {
         "patch_file" => patch_preview(&request.arguments),
         "create_file" => create_preview(&request.arguments),
@@ -2367,44 +2375,25 @@ pub fn next_effort(effort: Option<ThinkingEffort>) -> Option<ThinkingEffort> {
     }
 }
 
-/// Base color of the pondering chip: mid gray, mixed with white by the
-/// sweeping crest of the wave animation (monochrome theme).
-const PONDERING_BASE: (u8, u8, u8) = (96, 96, 96);
-const THINKING_RGB: (u8, u8, u8) = (200, 200, 200);
-/// How many ticks the pondering → thinking color handover takes.
-const THINKING_FADE_TICKS: f32 = 15.0;
+/// Dark end of the Pondering/Thinking gradient; the crest eases toward white,
+/// so the label reads as a black↔white gradient.
+const WAVE_DARK: u8 = 28;
 
-fn mix_rgb(first: (u8, u8, u8), second: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
-    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
-    (mix(first.0, second.0), mix(first.1, second.1), mix(first.2, second.2))
-}
-
-impl App {
-    /// Base wave color while thinking streams: starts as the pondering light
-    /// blue and eases into the thinking purple over `THINKING_FADE_TICKS`.
-    fn thinking_wave_base(&self) -> (u8, u8, u8) {
-        let Some(started) = self.thinking_started_frame else {
-            return THINKING_RGB;
-        };
-        let elapsed = self.animation_frame.saturating_sub(started) as f32;
-        let t = (elapsed / THINKING_FADE_TICKS).min(1.0);
-        mix_rgb(PONDERING_BASE, THINKING_RGB, t)
-    }
-}
-
-/// A white crest sweeps across the label over `base` — the spreading gradient
-/// used by the Pondering/Thinking chips.
-fn wave_style(index: usize, count: usize, frame: u64, base: (u8, u8, u8)) -> Style {
+/// A black↔white gradient band scrolls across the label — the moving, spreading
+/// gradient shared by the Pondering and Thinking chips. Brightness follows a
+/// smooth cosine over the label width, so the whole word reads as one
+/// continuous gradient rather than a single moving dot.
+fn wave_style(index: usize, count: usize, frame: u64) -> Style {
     let count = count.max(1) as f32;
     let position = index as f32 / count;
-    // The crest travels beyond the end before wrapping, giving a heartbeat
-    // pause between sweeps.
-    let phase = (frame as f32 * 0.07).rem_euclid(1.6);
-    let distance = (position - phase).abs();
-    let crest = (1.0 - distance / 0.35).clamp(0.0, 1.0);
-    let (r, g, b) = mix_rgb(base, (255, 255, 255), crest * 0.9);
+    // Scroll speed in label-widths per tick; wrapped so the band slides
+    // without a jump when it reaches the end of the label.
+    let phase = (frame as f32 * 0.035).rem_euclid(1.0);
+    // 0 at the trough, 1 at the crest; one full period across the label.
+    let wave = 0.5 - 0.5 * (std::f32::consts::TAU * (position - phase)).cos();
+    let level = (WAVE_DARK as f32 + (255.0 - WAVE_DARK as f32) * wave).round() as u8;
     Style::default()
-        .fg(Color::Rgb(r, g, b))
+        .fg(Color::Rgb(level, level, level))
         .add_modifier(Modifier::BOLD)
 }
 
@@ -3563,6 +3552,7 @@ mod tests {
             id: "call-1".into(),
             tool: "exec".into(),
             arguments: json!({"cmd": "pwd"}),
+            diff: None,
         });
         assert_eq!(
             app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE),
@@ -3583,6 +3573,7 @@ mod tests {
             id: "call-1".into(),
             tool: "exec".into(),
             arguments: json!({"cmd": "ls"}),
+            diff: None,
         });
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
@@ -3615,6 +3606,7 @@ mod tests {
             id: "call-1".into(),
             tool: "exec".into(),
             arguments: json!({"cmd": "ls"}),
+            diff: None,
         });
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(app.approval_selected, 1);
@@ -3821,6 +3813,7 @@ mod tests {
             id: "1".into(),
             tool: "patch_file".into(),
             arguments: json!({"path": "a.txt", "search": "old", "replace": "new"}),
+            diff: None,
         };
         assert_eq!(
             approval_preview(&patch),
@@ -3830,6 +3823,7 @@ mod tests {
             id: "2".into(),
             tool: "exec".into(),
             arguments: json!({"cmd": "cargo test"}),
+            diff: None,
         };
         assert_eq!(approval_preview(&exec), vec!["$ cargo test"]);
     }
@@ -3871,6 +3865,7 @@ mod tests {
             id: "call-1".into(),
             tool: "exec".into(),
             arguments: json!({"cmd": "ls"}),
+            diff: None,
         });
         assert_eq!(
             app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
