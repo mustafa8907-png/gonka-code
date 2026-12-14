@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use gonka_core::{
-    AgentEvent, ChatMessage, CostUpdate, PermissionMode, Role, SessionSummary, ThinkingEffort,
+    AgentEvent, ChatMessage, CheckpointInfo, CostUpdate, PermissionMode, Role, SessionSummary,
+    ThinkingEffort,
     ToolCall,
 };
 use ratatui::{
@@ -65,6 +66,9 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/undo", "Undo the last file edit"),
     ("/plan", "Switch to read-only plan mode"),
     ("/todos", "Show the working task list"),
+    ("/git", "Show branch, changes, diff stat and recent commits"),
+    ("/diff", "Show the working tree diff summary"),
+    ("/checkpoints", "List edit checkpoints and rewind to one"),
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
@@ -83,6 +87,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("?", "Show this list"),
     ("Shift+Tab", "Switch permission mode (Ask / Plan / Accept Edits / Auto / YOLO)"),
     ("PgUp PgDn", "Scroll the transcript, or use the mouse wheel"),
+    ("/ or Ctrl+F", "Search providers, brokers and models in picker lists"),
+    ("r / d in Sessions", "Rename / delete the selected session"),
+    ("Enter in Checkpoints", "Rewind files to the selected checkpoint"),
     ("Click Ctrl+t", "Expand a tool or thinking block"),
     ("Esc Esc", "Stop the model while it is working"),
     ("↑ ↓ Enter", "Pick an approval: allow, allow session, deny, deny with reason"),
@@ -159,6 +166,7 @@ pub enum ClickAction {
     Welcome(usize),
     Model(usize),
     Session(usize),
+    Checkpoint(usize),
     Thinking(usize),
     Approval { choice: usize },
     CloseOverlay,
@@ -185,6 +193,8 @@ pub enum Overlay {
     Sessions(SessionsModal),
     Thinking(ThinkingModal),
     Inspector(String),
+    Git(GitModal),
+    Checkpoints(CheckpointsModal),
     /// Key reference opened with `?`.
     Shortcuts,
     /// Startup onboarding shown when no provider is connected yet.
@@ -203,9 +213,9 @@ pub struct ThinkingModal {
 
 #[derive(Debug, Clone)]
 pub enum ModelModal {
-    Providers { selected: usize },
+    Providers { selected: usize, query: Option<String> },
     /// Broker list shown after picking the "Gonka brokers" provider row.
-    Brokers { selected: usize },
+    Brokers { selected: usize, query: Option<String> },
     ProviderName {
         kind: ProviderKind,
         input: InputEditor,
@@ -231,6 +241,7 @@ pub enum ModelModal {
         selected: usize,
         manual: bool,
         manual_input: InputEditor,
+        query: Option<String>,
         error: Option<String>,
     },
 }
@@ -238,6 +249,29 @@ pub enum ModelModal {
 #[derive(Debug, Clone)]
 pub struct SessionsModal {
     pub entries: Vec<SessionSummary>,
+    pub selected: usize,
+    /// Rename editor for the selected session, when active.
+    pub rename_input: Option<InputEditor>,
+    /// First press of Delete/d arms this; Enter confirms the removal.
+    pub delete_armed: bool,
+}
+
+/// Rich /git panel: branch, porcelain changes, diff stat and recent commits,
+/// fetched by the CLI layer when the command runs.
+#[derive(Debug, Clone)]
+pub struct GitModal {
+    pub branch: String,
+    pub upstream: String,
+    pub changes: Vec<String>,
+    pub diff_stat: Vec<String>,
+    pub recent: Vec<String>,
+    pub scroll: u16,
+}
+
+/// /checkpoints picker rows, newest first.
+#[derive(Debug, Clone)]
+pub struct CheckpointsModal {
+    pub entries: Vec<CheckpointInfo>,
     pub selected: usize,
 }
 
@@ -258,6 +292,9 @@ pub enum Action {
     ConnectProvider(Connection),
     DisconnectProvider,
     ResumeSession(String),
+    RenameSession { id: String, title: String },
+    DeleteSession(String),
+    RestoreCheckpoint(u64),
     SetThinking(Option<ThinkingEffort>),
     SetPermissionMode(PermissionMode),
     ShowTodos,
@@ -320,6 +357,78 @@ pub struct App {
     slash_selected: usize,
     slash_dismissed: bool,
     focused_block: Option<String>,
+}
+
+/// One-line descriptions for the provider rows, aligned with
+/// `ProviderKind::ALL` and reused by the picker filter.
+pub const PROVIDER_DESCRIPTIONS: [&str; 5] = [
+    "Anthropic Claude API",
+    "OpenAI ChatGPT API",
+    "Google Gemini API",
+    "Custom OpenAI-compatible endpoint",
+    "Gonka Network inference brokers",
+];
+
+fn query_matches(query: Option<&str>, haystacks: &[&str]) -> bool {
+    let Some(query) = query.map(str::trim).filter(|query| !query.is_empty()) else {
+        return true;
+    };
+    let query = query.to_ascii_lowercase();
+    haystacks
+        .iter()
+        .any(|haystack| haystack.to_ascii_lowercase().contains(&query))
+}
+
+/// Original indices of providers matching the active search text.
+pub fn provider_filter(query: Option<&str>) -> Vec<usize> {
+    ProviderKind::ALL
+        .iter()
+        .enumerate()
+        .filter(|(index, kind)| {
+            query_matches(
+                query,
+                &[kind.label(), PROVIDER_DESCRIPTIONS[*index]],
+            )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Original indices of Gonka brokers matching the active search text.
+pub fn broker_filter(query: Option<&str>) -> Vec<usize> {
+    GONKA_BROKERS
+        .iter()
+        .enumerate()
+        .filter(|(_, broker)| {
+            query_matches(query, &[broker.label, broker.id, broker.base_url])
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Positions of models matching the active search text.
+pub fn model_filter(models: &[String], query: Option<&str>) -> Vec<usize> {
+    models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| query_matches(query, &[model.as_str()]))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Line count of the rendered /git panel, for scroll clamping.
+pub fn git_modal_line_count(modal: &GitModal) -> usize {
+    let upstream = if modal.upstream.is_empty() { 0 } else { 1 };
+    1 + upstream
+        + 1
+        + 1
+        + modal.changes.len().max(1)
+        + 1
+        + 1
+        + modal.diff_stat.len().max(1)
+        + 1
+        + 1
+        + modal.recent.len().max(1)
 }
 
 impl App {
@@ -1130,7 +1239,7 @@ impl App {
     }
 
     pub fn open_models(&mut self) {
-        self.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0 }));
+        self.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }));
     }
 
     pub fn open_welcome(&mut self) {
@@ -1155,6 +1264,19 @@ impl App {
         self.overlay = Some(Overlay::Sessions(SessionsModal {
             entries,
             selected: 0,
+            rename_input: None,
+            delete_armed: false,
+        }));
+    }
+
+    pub fn open_git(&mut self, modal: GitModal) {
+        self.overlay = Some(Overlay::Git(modal));
+    }
+
+    pub fn open_checkpoints(&mut self, entries: Vec<CheckpointInfo>) {
+        self.overlay = Some(Overlay::Checkpoints(CheckpointsModal {
+            entries,
+            selected: 0,
         }));
     }
 
@@ -1174,6 +1296,7 @@ impl App {
                     selected: 0,
                     manual: false,
                     manual_input: InputEditor::default(),
+                    query: None,
                     error: None,
                 }));
             }
@@ -1184,6 +1307,7 @@ impl App {
                     selected: 0,
                     manual: false,
                     manual_input: InputEditor::default(),
+                    query: None,
                     error: Some(error),
                 }));
             }
@@ -1276,7 +1400,7 @@ impl App {
             }
             ClickAction::Command(command) => Action::Submit(command.to_string()),
             ClickAction::Provider(index) => {
-                if let Some(Overlay::Models(ModelModal::Providers { selected })) =
+                if let Some(Overlay::Models(ModelModal::Providers { selected, .. })) =
                     &mut self.overlay
                 {
                     *selected = index;
@@ -1284,7 +1408,7 @@ impl App {
                 self.activate_overlay(KeyCode::Enter)
             }
             ClickAction::Broker(index) => {
-                if let Some(Overlay::Models(ModelModal::Brokers { selected })) =
+                if let Some(Overlay::Models(ModelModal::Brokers { selected, .. })) =
                     &mut self.overlay
                 {
                     *selected = index;
@@ -1310,6 +1434,12 @@ impl App {
             }
             ClickAction::Session(index) => {
                 if let Some(Overlay::Sessions(modal)) = &mut self.overlay {
+                    modal.selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
+            ClickAction::Checkpoint(index) => {
+                if let Some(Overlay::Checkpoints(modal)) = &mut self.overlay {
                     modal.selected = index;
                 }
                 self.activate_overlay(KeyCode::Enter)
@@ -1402,13 +1532,21 @@ impl App {
             }
         };
         match overlay {
-            Overlay::Models(ModelModal::Providers { selected }) => {
-                step(selected, ProviderKind::ALL.len());
+            Overlay::Models(ModelModal::Providers { selected, query }) => {
+                step(selected, provider_filter(query.as_deref()).len());
             }
-            Overlay::Models(ModelModal::Models { models, selected, manual: false, .. }) => {
-                step(selected, models.len());
+            Overlay::Models(ModelModal::Brokers { selected, query }) => {
+                step(selected, broker_filter(query.as_deref()).len());
             }
-            Overlay::Sessions(modal) => step(&mut modal.selected, modal.entries.len()),
+            Overlay::Models(ModelModal::Models { models, selected, query, manual: false, .. }) => {
+                step(selected, model_filter(models, query.as_deref()).len());
+            }
+            Overlay::Sessions(modal) => {
+                if modal.rename_input.is_none() {
+                    step(&mut modal.selected, modal.entries.len());
+                }
+            }
+            Overlay::Checkpoints(modal) => step(&mut modal.selected, modal.entries.len()),
             Overlay::Thinking(modal) => step(&mut modal.selected, 4),
             Overlay::Welcome(modal) => step(&mut modal.selected, 3),
             _ => {}
@@ -1761,11 +1899,11 @@ impl App {
                     KeyCode::Enter => {
                         return match modal.selected {
                             0 => (
-                                Some(Overlay::Models(ModelModal::Brokers { selected: 0 })),
+                                Some(Overlay::Models(ModelModal::Brokers { selected: 0, query: None })),
                                 Action::None,
                             ),
                             1 => (
-                                Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                                Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None })),
                                 Action::None,
                             ),
                             _ => (None, Action::None),
@@ -1789,6 +1927,38 @@ impl App {
                 _ => (Some(Overlay::Inspector(id)), Action::None),
             },
             Overlay::Sessions(mut modal) => {
+                if let Some(mut input) = modal.rename_input.take() {
+                    if code == KeyCode::Esc {
+                        return (Some(Overlay::Sessions(modal)), Action::None);
+                    }
+                    if code == KeyCode::Enter {
+                        let title = input.text().trim().to_string();
+                        if title.is_empty() {
+                            modal.rename_input = Some(input);
+                            return (Some(Overlay::Sessions(modal)), Action::None);
+                        }
+                        if let Some(id) = modal.entries.get(modal.selected).map(|entry| entry.id.clone()) {
+                            return (None, Action::RenameSession { id, title });
+                        }
+                        return (None, Action::None);
+                    }
+                    Self::edit_form_input(&mut input, code, modifiers);
+                    modal.rename_input = Some(input);
+                    return (Some(Overlay::Sessions(modal)), Action::None);
+                }
+                if modal.delete_armed {
+                    match code {
+                        KeyCode::Enter => {
+                            if let Some(id) = modal.entries.get(modal.selected).map(|entry| entry.id.clone()) {
+                                return (None, Action::DeleteSession(id));
+                            }
+                            return (None, Action::None);
+                        }
+                        KeyCode::Esc => modal.delete_armed = false,
+                        _ => {}
+                    }
+                    return (Some(Overlay::Sessions(modal)), Action::None);
+                }
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
                     KeyCode::Down => {
@@ -1799,10 +1969,50 @@ impl App {
                             return (None, Action::ResumeSession(id));
                         }
                     }
+                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                        if !modal.entries.is_empty() {
+                            modal.delete_armed = true;
+                        }
+                    }
+                    KeyCode::Char('r' | 'R') => {
+                        if let Some(entry) = modal.entries.get(modal.selected) {
+                            let title = entry.title.clone().unwrap_or_default();
+                            modal.rename_input = Some(InputEditor::from_text(title));
+                        }
+                    }
                     KeyCode::Esc => return (None, Action::None),
                     _ => {}
                 }
                 (Some(Overlay::Sessions(modal)), Action::None)
+            }
+            Overlay::Git(mut modal) => {
+                let total = git_modal_line_count(&modal) as u16;
+                let last = total.saturating_sub(1);
+                match code {
+                    KeyCode::Esc => return (None, Action::None),
+                    KeyCode::Up => modal.scroll = modal.scroll.saturating_sub(1),
+                    KeyCode::Down => modal.scroll = (modal.scroll + 1).min(last),
+                    KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(10),
+                    KeyCode::PageDown => modal.scroll = (modal.scroll + 10).min(last),
+                    _ => {}
+                }
+                (Some(Overlay::Git(modal)), Action::None)
+            }
+            Overlay::Checkpoints(mut modal) => {
+                match code {
+                    KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        modal.selected = (modal.selected + 1).min(modal.entries.len().saturating_sub(1));
+                    }
+                    KeyCode::Enter => {
+                        if let Some(entry) = modal.entries.get(modal.selected) {
+                            return (None, Action::RestoreCheckpoint(entry.sequence));
+                        }
+                    }
+                    KeyCode::Esc => return (None, Action::None),
+                    _ => {}
+                }
+                (Some(Overlay::Checkpoints(modal)), Action::None)
             }
             Overlay::Thinking(mut modal) => {
                 match code {
@@ -1823,6 +2033,51 @@ impl App {
                 (Some(Overlay::Thinking(modal)), Action::None)
             }
             Overlay::Models(modal) => self.handle_model_modal(modal, code, modifiers),
+        }
+    }
+
+    /// Search-bar editing for picker lists: `/` or Ctrl+F starts filtering,
+    /// typed characters and Backspace edit the query, and every other key
+    /// falls through to the list shortcuts. Returns true when the key was
+    /// consumed as search input. While filtering is active, plain letters
+    /// belong to the query (so `m` can search for "minimax"); Esc (handled
+    /// by callers) exits filtering before it closes the modal.
+    fn filter_key(query: &mut Option<String>, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        if modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('f' | 'F'))
+        {
+            if query.is_none() {
+                *query = Some(String::new());
+            }
+            return true;
+        }
+        match query {
+            None => {
+                if matches!(code, KeyCode::Char('/')) {
+                    *query = Some(String::new());
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(text) => {
+                if modifiers.contains(KeyModifiers::CONTROL)
+                    || modifiers.contains(KeyModifiers::ALT)
+                {
+                    return true;
+                }
+                match code {
+                    KeyCode::Char(character) => {
+                        text.push(character);
+                        true
+                    }
+                    KeyCode::Backspace => {
+                        text.pop();
+                        true
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -1871,20 +2126,42 @@ impl App {
         modifiers: KeyModifiers,
     ) -> (Option<Overlay>, Action) {
         match modal {
-            ModelModal::Providers { mut selected } => {
+            ModelModal::Providers { mut selected, mut query } => {
+                if code == KeyCode::Esc && query.is_some() {
+                    query = None;
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Providers { selected, query })),
+                        Action::None,
+                    );
+                }
+                if Self::filter_key(&mut query, code, modifiers) {
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Providers { selected, query })),
+                        Action::None,
+                    );
+                }
+                let filtered = provider_filter(query.as_deref());
                 match code {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => {
-                        selected = (selected + 1).min(ProviderKind::ALL.len() - 1);
+                        selected = (selected + 1).min(filtered.len().saturating_sub(1));
                     }
                     KeyCode::Char('d' | 'D') | KeyCode::Delete => {
                         return (None, Action::DisconnectProvider);
                     }
                     KeyCode::Enter => {
-                        let kind = ProviderKind::ALL[selected];
+                        let Some(&kind_index) = filtered.get(selected) else {
+                            return (
+                                Some(Overlay::Models(ModelModal::Providers { selected, query })),
+                                Action::None,
+                            );
+                        };
+                        let kind = ProviderKind::ALL[kind_index];
                         if kind == ProviderKind::Gonka {
                             return (
-                                Some(Overlay::Models(ModelModal::Brokers { selected: 0 })),
+                                Some(Overlay::Models(ModelModal::Brokers { selected: 0, query: None })),
                                 Action::None,
                             );
                         }
@@ -1912,18 +2189,40 @@ impl App {
                     _ => {}
                 }
                 (
-                    Some(Overlay::Models(ModelModal::Providers { selected })),
+                    Some(Overlay::Models(ModelModal::Providers { selected, query })),
                     Action::None,
                 )
             }
-            ModelModal::Brokers { mut selected } => {
+            ModelModal::Brokers { mut selected, mut query } => {
+                if code == KeyCode::Esc && query.is_some() {
+                    query = None;
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Brokers { selected, query })),
+                        Action::None,
+                    );
+                }
+                if Self::filter_key(&mut query, code, modifiers) {
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Brokers { selected, query })),
+                        Action::None,
+                    );
+                }
+                let filtered = broker_filter(query.as_deref());
                 match code {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => {
-                        selected = (selected + 1).min(GONKA_BROKERS.len() - 1);
+                        selected = (selected + 1).min(filtered.len().saturating_sub(1));
                     }
                     KeyCode::Enter => {
-                        let broker = GONKA_BROKERS[selected];
+                        let Some(&broker_index) = filtered.get(selected) else {
+                            return (
+                                Some(Overlay::Models(ModelModal::Brokers { selected, query })),
+                                Action::None,
+                            );
+                        };
+                        let broker = GONKA_BROKERS[broker_index];
                         return (
                             Some(Overlay::Models(ModelModal::ApiKey {
                                 kind: ProviderKind::Gonka,
@@ -1939,6 +2238,7 @@ impl App {
                         return (
                             Some(Overlay::Models(ModelModal::Providers {
                                 selected: ProviderKind::ALL.len() - 1,
+                                query: None,
                             })),
                             Action::None,
                         );
@@ -1946,7 +2246,7 @@ impl App {
                     _ => {}
                 }
                 (
-                    Some(Overlay::Models(ModelModal::Brokers { selected })),
+                    Some(Overlay::Models(ModelModal::Brokers { selected, query })),
                     Action::None,
                 )
             }
@@ -1970,7 +2270,7 @@ impl App {
                         )
                     }
                     KeyCode::Esc => (
-                        Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                        Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None })),
                         Action::None,
                     ),
                     _ => (Some(Overlay::Models(ModelModal::ProviderName { kind, input })), Action::None),
@@ -2068,12 +2368,12 @@ impl App {
                             )
                         } else if kind == ProviderKind::Gonka {
                             (
-                                Some(Overlay::Models(ModelModal::Brokers { selected: 0 })),
+                                Some(Overlay::Models(ModelModal::Brokers { selected: 0, query: None })),
                                 Action::None,
                             )
                         } else {
                             (
-                                Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                                Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None })),
                                 Action::None,
                             )
                         }
@@ -2092,7 +2392,7 @@ impl App {
             }
             ModelModal::Loading { connection } => match code {
                 KeyCode::Esc => (
-                    Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                    Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None })),
                     Action::None,
                 ),
                 _ => (Some(Overlay::Models(ModelModal::Loading { connection })), Action::None),
@@ -2103,6 +2403,7 @@ impl App {
                 mut selected,
                 manual,
                 mut manual_input,
+                mut query,
                 error,
             } => {
                 if manual {
@@ -2114,6 +2415,7 @@ impl App {
                                 selected,
                                 manual: true,
                                 manual_input,
+                                query,
                                 error: None,
                             })),
                             Action::None,
@@ -2144,6 +2446,7 @@ impl App {
                                 selected,
                                 manual: false,
                                 manual_input: InputEditor::default(),
+                                query,
                                 error: None,
                             })),
                             Action::None,
@@ -2155,20 +2458,53 @@ impl App {
                                 selected,
                                 manual: true,
                                 manual_input,
+                                query,
                                 error: None,
                             })),
                             Action::None,
                         ),
                     };
                 }
+                if code == KeyCode::Esc && query.is_some() {
+                    query = None;
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Models {
+                            connection,
+                            models,
+                            selected,
+                            manual: false,
+                            manual_input,
+                            query,
+                            error,
+                        })),
+                        Action::None,
+                    );
+                }
+                if Self::filter_key(&mut query, code, modifiers) {
+                    selected = 0;
+                    return (
+                        Some(Overlay::Models(ModelModal::Models {
+                            connection,
+                            models,
+                            selected,
+                            manual: false,
+                            manual_input,
+                            query,
+                            error,
+                        })),
+                        Action::None,
+                    );
+                }
+                let filtered = model_filter(&models, query.as_deref());
                 match code {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => {
-                        selected = (selected + 1).min(models.len().saturating_sub(1));
+                        selected = (selected + 1).min(filtered.len().saturating_sub(1));
                     }
                     KeyCode::Char('p' | 'P') => {
                         return (
-                            Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                            Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None })),
                             Action::None,
                         );
                     }
@@ -2181,6 +2517,7 @@ impl App {
                                 selected,
                                 manual: true,
                                 manual_input: InputEditor::default(),
+                                query,
                                 error: None,
                             })),
                             Action::None,
@@ -2196,25 +2533,29 @@ impl App {
                                 selected,
                                 manual: false,
                                 manual_input,
+                                query,
                                 error,
                             })),
                             Action::None,
                         );
                     }
                     KeyCode::Enter => {
-                        if let Some(model) = models.get(selected).cloned() {
+                        if let Some(model) = filtered.get(selected).and_then(|&index| models.get(index).cloned()) {
                             let mut connection = connection;
                             connection.model = model;
                             return (None, Action::ConnectProvider(connection));
                         }
                         // Empty list: Enter re-runs detection and lists every
-                        // model the provider exposes.
-                        return (
-                            Some(Overlay::Models(ModelModal::Loading {
-                                connection: connection.clone(),
-                            })),
-                            Action::FetchModels(connection),
-                        );
+                        // model the provider exposes. While a search is
+                        // active with no matches, Enter simply stays put.
+                        if query.is_none() {
+                            return (
+                                Some(Overlay::Models(ModelModal::Loading {
+                                    connection: connection.clone(),
+                                })),
+                                Action::FetchModels(connection),
+                            );
+                        }
                     }
                     KeyCode::Esc => return (None, Action::None),
                     _ => {}
@@ -2226,6 +2567,7 @@ impl App {
                         selected,
                         manual: false,
                         manual_input,
+                        query,
                         error,
                     })),
                     Action::None,
@@ -3342,7 +3684,7 @@ mod tests {
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Models(ModelModal::Brokers { selected: 0 }))
+            Some(Overlay::Models(ModelModal::Brokers { selected: 0, query: None }))
         ));
 
         app.open_welcome();
@@ -3350,7 +3692,7 @@ mod tests {
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Models(ModelModal::Providers { selected: 0 }))
+            Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }))
         ));
 
         app.open_welcome();
@@ -3358,6 +3700,83 @@ mod tests {
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn model_search_filters_and_enter_connects_the_match() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let connection = Connection {
+            kind: ProviderKind::ChatGpt,
+            name: ProviderKind::ChatGpt.label().into(),
+            api_key: "key".into(),
+            base_url: ProviderKind::ChatGpt.default_base_url().into(),
+            model: "gpt-4o-mini".into(),
+            thinking_effort: None,
+        };
+        app.start_model_fetch(connection);
+        app.finish_model_fetch(Ok(vec![
+            "gpt-4o".into(),
+            "zai-org/GLM-5".into(),
+            "MiniMax-M2".into(),
+        ]));
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        for character in "glm".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Models { query: Some(query), .. })) if query == "glm"
+        ));
+        let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(action, Action::ConnectProvider(ref connection) if connection.model == "zai-org/GLM-5"));
+    }
+
+    #[test]
+    fn picker_filters_match_labels_and_models_case_insensitively() {
+        assert_eq!(provider_filter(Some("gonka")), vec![4]);
+        assert_eq!(provider_filter(Some("anthropic")), vec![0]);
+        let dahl = GONKA_BROKERS.iter().position(|broker| broker.id == "dahl").unwrap();
+        assert_eq!(broker_filter(Some("dahl")), vec![dahl]);
+        assert_eq!(
+            model_filter(&["GLM-5".to_string(), "gpt-4o".to_string()], Some("glm")),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn sessions_rename_and_delete_emit_actions() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_sessions(vec![
+            SessionSummary { id: "one".into(), title: Some("Old".into()), messages: 2 },
+            SessionSummary { id: "two".into(), title: None, messages: 0 },
+        ]);
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('!'), KeyModifiers::NONE);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::RenameSession { id: "one".to_string(), title: "Old!".to_string() }
+        );
+
+        app.open_sessions(vec![SessionSummary { id: "one".into(), title: None, messages: 2 }]);
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::DeleteSession("one".to_string())
+        );
+    }
+
+    #[test]
+    fn checkpoints_enter_rewinds_to_the_selected_snapshot() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_checkpoints(vec![CheckpointInfo {
+            sequence: 7,
+            files: vec!["src/main.rs".to_string()],
+            modified_millis: 0,
+        }]);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::RestoreCheckpoint(7)
+        );
     }
 
     #[test]
@@ -3635,7 +4054,7 @@ mod tests {
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Models(ModelModal::Brokers { selected: 0 }))
+            Some(Overlay::Models(ModelModal::Brokers { selected: 0, query: None }))
         ));
         app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(

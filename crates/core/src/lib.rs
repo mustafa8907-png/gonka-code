@@ -24,7 +24,7 @@ pub use agent::{
     context_window_for_model, Agent, AgentConfig, AgentError, Pricing, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
 };
-pub use checkpoint::CheckpointStore;
+pub use checkpoint::{CheckpointInfo, CheckpointStore};
 pub use context_pruner::ContextPruner;
 pub use event::{AgentEvent, CostUpdate, UserCommand};
 pub use permissions::{Decision, PermissionMode};

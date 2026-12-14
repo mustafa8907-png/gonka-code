@@ -31,6 +31,16 @@ const MAX_SNAPSHOTS: usize = 50;
 /// One snapshot on disk: a manifest (`manifest.json`) plus one backup file
 /// per path that existed when the snapshot was taken.
 #[derive(Debug, Clone)]
+pub struct CheckpointInfo {
+    pub sequence: u64,
+    /// Workspace-relative labels from the manifest, in snapshot order.
+    pub files: Vec<String>,
+    /// Snapshot directory modification time as epoch milliseconds (0 when
+    /// unavailable), used only for display ages in pickers.
+    pub modified_millis: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct CheckpointStore {
     workspace: PathBuf,
     dir: PathBuf,
@@ -129,6 +139,71 @@ impl CheckpointStore {
         self.latest_snapshot().is_ok()
     }
 
+    /// Lists snapshots newest first for pickers. A snapshot whose manifest
+    /// cannot be read still appears, with an empty file list.
+    pub fn list_snapshots(&self) -> Vec<CheckpointInfo> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut infos: Vec<CheckpointInfo> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let sequence = entry.file_name().to_str()?.parse::<u64>().ok()?;
+                let snapshot = entry.path();
+                if !snapshot.join("manifest.json").is_file() {
+                    return None;
+                }
+                let files = fs::read_to_string(snapshot.join("manifest.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|manifest| manifest["files"].as_array().cloned())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item["path"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let modified_millis = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                    .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |duration| duration.as_millis() as u64);
+                Some(CheckpointInfo { sequence, files, modified_millis })
+            })
+            .collect();
+        infos.sort_by_key(|info| std::cmp::Reverse(info.sequence));
+        infos
+    }
+
+    /// Rewinds to one snapshot: restores it, removes it, and drops every
+    /// newer snapshot so the stack stays chronological (/undo afterwards
+    /// walks to snapshots older than the rewind point).
+    pub fn restore_sequence(&self, sequence: u64) -> Result<Vec<String>, String> {
+        let _guard = SNAPSHOT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = self.dir.join(format!("{sequence:06}"));
+        if !snapshot.join("manifest.json").is_file() {
+            return Err(format!("checkpoint #{sequence:06} not found"));
+        }
+        let restored = self.restore_snapshot(&snapshot)?;
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let is_newer = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .is_some_and(|other| other > sequence);
+                if is_newer {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        Ok(restored)
+    }
+
     /// Restores the newest snapshot and removes it. Returns the paths that
     /// were restored or deleted, relative to the workspace when possible.
     pub fn undo_last(&self) -> Result<Vec<String>, String> {
@@ -136,6 +211,12 @@ impl CheckpointStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let snapshot = self.latest_snapshot()?;
+        self.restore_snapshot(&snapshot)
+    }
+
+    /// Restores one snapshot directory and removes it. Caller holds the
+    /// snapshot lock.
+    fn restore_snapshot(&self, snapshot: &Path) -> Result<Vec<String>, String> {
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(snapshot.join("manifest.json"))
                 .map_err(|error| format!("checkpoint manifest: {error}"))?,
@@ -304,6 +385,37 @@ mod tests {
         assert!(!created.exists());
         // The snapshot was consumed: a second undo has nothing left.
         assert!(store.undo_last().is_err());
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn list_and_rewind_to_a_specific_snapshot() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        let file = workspace.join("a.txt");
+        fs::write(&file, "v1").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "v2").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "v3").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+
+        let infos = store.list_snapshots();
+        assert_eq!(infos.len(), 3);
+        // Newest first, with the manifest's file labels.
+        assert_eq!(infos[0].sequence, 2);
+        assert_eq!(infos[0].files, vec!["a.txt".to_string()]);
+        assert_eq!(infos[2].sequence, 0);
+
+        // Rewinding to the oldest point drops it and every newer snapshot.
+        let restored = store.restore_sequence(0).unwrap();
+        assert_eq!(restored, vec!["a.txt".to_string()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+        assert!(store.list_snapshots().is_empty());
+        assert!(store.restore_sequence(0).is_err());
         let _ = fs::remove_dir_all(&workspace);
     }
 

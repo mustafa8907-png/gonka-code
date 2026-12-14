@@ -62,6 +62,8 @@ Other providers (Claude, ChatGPT, Gemini and any custom OpenAI-compatible endpoi
 - Agent tools: `read`, `grep`, `glob`, `patch_file`, `create_file`, `exec` (persistent shell), `git_status`, `git_diff`, `git_log` and `todo`.
 - Line-numbered unified diff preview before edits, and on-disk checkpoints so `/undo` walks back through earlier file edits (newest 50 edits per workspace).
 - Plan mode (`/plan` or Shift+Tab): read-only investigation before approving an implementation.
+- `/git` panel with branch, upstream, working-tree changes, diff stat and recent commits; `/checkpoints` lists edit snapshots and rewinds to the selected point.
+- Searchable provider, broker and model pickers (press `/` and type), and rename (`r`) / delete (`d`) for saved sessions.
 - Permission modes (Ask, Accept Edits, Auto, Yolo), inline approvals and per-session allowances.
 - Sessions with automatic compaction (85/90/95% thresholds), context pruning and a deterministic repo map.
 - Parallel sub-agents, auto-discovered skills and `/compact`, `/todos`, `/thinking`, `/sessions`, `/disconnect` commands.

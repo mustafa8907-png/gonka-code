@@ -4,6 +4,7 @@ use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEvent
 use futures_util::StreamExt;
 use gonka_core::{
     context_window_for_model, Agent, AgentConfig, AgentError, AgentEvent, ChatMessage,
+    CheckpointStore,
     LlmProvider, PermissionMode, Pricing, RepoMap, Session, SessionManager, SkillRegistry,
     ThinkingEffort, UnconfiguredProvider, UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
     DEFAULT_RETRY_DELAY_MS,
@@ -12,7 +13,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
 use crate::{
-    app::{Action, App, FooterTone},
+    app::{Action, App, FooterTone, GitModal},
     providers::Connection,
     terminal, ui, update,
 };
@@ -21,10 +22,14 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /about      show version and workspace information\n\
   /new        start a fresh session\n\
   /sessions   list and resume saved sessions\n\
+  /skills     list discovered workspace skills\n\
   /compact    summarize and compact the conversation\n\
   /undo       undo the last file edit\n\
   /plan       switch to read-only plan mode (Shift+Tab cycles modes)\n\
   /todos      show the working task list\n\
+  /git        show branch, changes, diff stat and recent commits\n\
+  /diff       show the working tree diff summary\n\
+  /checkpoints  list edit checkpoints and rewind to one\n\
   /help       show this help\n\
   /model      connect a provider and choose a model\n\
   /disconnect remove the saved provider connection\n\
@@ -455,6 +460,35 @@ async fn handle_action(
         Action::ResumeSession(id) => {
             resume_session(app, runtime, &id).await?;
         }
+        Action::RenameSession { id, title } => {
+            let manager = SessionManager::for_workspace(&runtime.workspace);
+            match manager.rename(&id, &title) {
+                Ok(()) => app.push_notice(format!("session renamed to \"{title}\"")),
+                Err(error) => app.push_notice(format!("could not rename session: {error}")),
+            }
+            reopen_sessions(app, runtime);
+        }
+        Action::DeleteSession(id) => {
+            let manager = SessionManager::for_workspace(&runtime.workspace);
+            match manager.delete(&id) {
+                Ok(()) => app.push_notice(format!("deleted session {id}")),
+                Err(error) => app.push_notice(format!("could not delete session: {error}")),
+            }
+            reopen_sessions(app, runtime);
+        }
+        Action::RestoreCheckpoint(sequence) => {
+            let store = CheckpointStore::for_workspace(&runtime.workspace);
+            match store.restore_sequence(sequence) {
+                Ok(restored) => app.push_notice(format!(
+                    "rewound to checkpoint #{sequence:06}: {}",
+                    restored.join(", ")
+                )),
+                Err(error) => {
+                    app.push_notice(format!("could not rewind to checkpoint #{sequence:06}: {error}"))
+                }
+            }
+            app.open_checkpoints(store.list_snapshots());
+        }
     }
     Ok(false)
 }
@@ -550,6 +584,13 @@ async fn submit_command(
         "/todos" => {
             runtime.agent.command_tx.send(UserCommand::ShowTodos).await?;
         }
+        "/git" | "/diff" => {
+            app.open_git(fetch_git_modal(&runtime.workspace));
+        }
+        "/checkpoints" => {
+            let store = CheckpointStore::for_workspace(&runtime.workspace);
+            app.open_checkpoints(store.list_snapshots());
+        }
         other if other.starts_with('/') => {
             app.push_notice("unknown command; type /help");
         }
@@ -584,6 +625,73 @@ async fn new_session(
     restart_agent(app, runtime, connection, session, Vec::new(), true).await?;
     app.push_notice(notice);
     Ok(())
+}
+
+fn reopen_sessions(app: &mut App, runtime: &Runtime) {
+    let manager = SessionManager::for_workspace(&runtime.workspace);
+    match manager.summaries() {
+        Ok(mut entries) => {
+            entries.reverse();
+            app.open_sessions(entries);
+        }
+        Err(error) => app.push_notice(format!("could not list sessions: {error}")),
+    }
+}
+
+fn run_git(workspace: &PathBuf, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim_end().to_string())
+}
+
+/// Fetches everything the /git panel shows with plain git plumbing (argv
+/// only, no shell), best-effort per section so one failure never empties
+/// the whole panel.
+fn fetch_git_modal(workspace: &PathBuf) -> GitModal {
+    let Some(status) = run_git(workspace, &["status", "--porcelain=v1", "-b"]) else {
+        return GitModal {
+            branch: "not a git repository".to_string(),
+            upstream: String::new(),
+            changes: vec!["no git repository in this workspace".to_string()],
+            diff_stat: Vec::new(),
+            recent: Vec::new(),
+            scroll: 0,
+        };
+    };
+    let mut lines = status.lines();
+    let header = lines.next().unwrap_or_default().strip_prefix("## ").unwrap_or_default();
+    let changes: Vec<String> = lines.map(str::to_string).collect();
+    let branch_part = header.split("...").next().unwrap_or_default().trim();
+    let branch = if branch_part == "HEAD" || branch_part.is_empty() {
+        match run_git(workspace, &["rev-parse", "--short", "HEAD"]) {
+            Some(short) => format!("detached ({short})"),
+            None => "detached".to_string(),
+        }
+    } else {
+        branch_part.to_string()
+    };
+    let diff_stat = run_git(workspace, &["diff", "--stat", "HEAD"])
+        .or_else(|| run_git(workspace, &["diff", "--stat"]))
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    let recent = run_git(workspace, &["log", "--oneline", "-5"])
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    GitModal {
+        branch,
+        upstream: header.to_string(),
+        changes,
+        diff_stat,
+        recent,
+        scroll: 0,
+    }
 }
 
 async fn resume_session(

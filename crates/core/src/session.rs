@@ -327,6 +327,31 @@ impl SessionManager {
             })
             .collect())
     }
+
+    /// Renames a session by appending a new title record; the newest title
+    /// wins, so renaming never rewrites the transcript.
+    pub fn rename(&self, id: &str, title: &str) -> io::Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "session title must not be empty"));
+        }
+        let session = self
+            .list()?
+            .into_iter()
+            .find(|session| session.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("session not found: {id}")))?;
+        session.append_title(title.to_string())
+    }
+
+    /// Deletes one session transcript, current or legacy directory alike.
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        let session = self
+            .list()?
+            .into_iter()
+            .find(|session| session.id == id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("session not found: {id}")))?;
+        fs::remove_file(&session.path)
+    }
 }
 
 fn next_session_id() -> String {
@@ -451,6 +476,27 @@ mod tests {
             summaries[0].title.as_deref(),
             Some("Fix markdown parser")
         );
+    }
+
+    #[test]
+    fn rename_and_delete_round_trip_through_the_manager() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create();
+        session
+            .append_message(&ChatMessage::user("work"))
+            .unwrap();
+        let id = session.id().to_string();
+
+        manager.rename(&id, "Renamed by hand").unwrap();
+        let summaries = manager.summaries().unwrap();
+        assert_eq!(summaries[0].title.as_deref(), Some("Renamed by hand"));
+        assert!(manager.rename(&id, "  ").is_err());
+        assert!(manager.rename("missing", "x").is_err());
+
+        manager.delete(&id).unwrap();
+        assert!(manager.summaries().unwrap().is_empty());
+        assert!(manager.delete(&id).is_err());
     }
 
     #[test]

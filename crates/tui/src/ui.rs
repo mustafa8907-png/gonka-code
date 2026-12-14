@@ -14,8 +14,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     app::{
-        approval_preview, effort_color, App, ClickAction, ClickTarget, FooterTone, ModelModal,
-        Overlay, PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT, OUR_TEXT,
+        approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
+        provider_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal, Overlay,
+        PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ACCENT, OUR_TEXT,
     },
     input::InputEditor,
     providers::{ProviderKind, GONKA_BROKERS},
@@ -435,9 +436,13 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
     if matches.is_empty() {
         return;
     }
-    // The menu opens above the composer, so its height is bounded by the
-    // rows between the top of the screen and the input row.
-    let height = (matches.len() as u16 + 1).min(input_area.y);
+    // The menu opens above the composer. Cap its height and window the rows
+    // around the selection (with a "more" indicator) instead of letting a
+    // long match list cover the transcript.
+    const MAX_SLASH_ROWS: usize = 6;
+    let truncated = matches.len() > MAX_SLASH_ROWS;
+    let data_rows = if truncated { MAX_SLASH_ROWS - 1 } else { matches.len() };
+    let height = (data_rows as u16 + if truncated { 1 } else { 0 } + 1).min(input_area.y);
     if height < 2 {
         return;
     }
@@ -455,9 +460,14 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
     let inner = block.inner(menu_area);
     frame.render_widget(block, menu_area);
     let selected = app.slash_selected();
-    let lines: Vec<Line<'_>> = matches
+    let start = selected
+        .saturating_sub(data_rows / 2)
+        .min(matches.len().saturating_sub(data_rows));
+    let mut lines: Vec<Line<'_>> = matches
         .iter()
         .enumerate()
+        .skip(start)
+        .take(data_rows.max(1))
         .map(|(index, command)| {
             let description = SLASH_COMMANDS
                 .iter()
@@ -477,10 +487,22 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
             ])
         })
         .collect();
+    if truncated {
+        let above = start;
+        let below = matches.len().saturating_sub(start + data_rows);
+        let hint = if above > 0 && below > 0 {
+            format!("  ↑ {above} above · ↓ {below} more · {}/{}", selected + 1, matches.len())
+        } else if below > 0 {
+            format!("  ↓ {below} more · {}/{}", selected + 1, matches.len())
+        } else {
+            format!("  ↑ {above} above · {}/{}", selected + 1, matches.len())
+        };
+        lines.push(Line::from(Span::styled(hint, Style::default().fg(DIM))));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
-    for (index, command) in matches.iter().enumerate() {
+    for (offset, command) in matches.iter().skip(start).take(data_rows.max(1)).enumerate() {
         app.click_targets.push(ClickTarget {
-            rect: Rect { x: inner.x, y: inner.y + index as u16, width: inner.width, height: 1 },
+            rect: Rect { x: inner.x, y: inner.y + offset as u16, width: inner.width, height: 1 },
             action: ClickAction::Command(command),
         });
     }
@@ -492,16 +514,22 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let modal = if model_picker {
         Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) }
     } else {
-        let percent_x = if matches!(overlay.as_ref(), Some(Overlay::Sessions(_))) { 90 } else { 76 };
+        let percent_x = match overlay.as_ref() {
+            Some(Overlay::Sessions(_))
+            | Some(Overlay::Git(_))
+            | Some(Overlay::Checkpoints(_)) => 92,
+            Some(Overlay::Models(_)) => 88,
+            _ => 76,
+        };
         // Each modal sizes to its content (title + body + footer) instead of a
         // fixed tiny box, then `centered_rect` clamps it to the terminal with a
         // small margin so large content is never squeezed into a small modal.
         let inner_lines = match overlay.as_ref() {
             Some(Overlay::Models(ModelModal::Providers { .. })) => {
-                1 + 1 + 5 + ProviderKind::ALL.len() as u16 + 1
+                1 + 1 + 1 + 5 + ProviderKind::ALL.len() as u16 + 1
             }
             Some(Overlay::Models(ModelModal::Brokers { .. })) => {
-                1 + 2 + GONKA_BROKERS.len() as u16 + 1
+                1 + 2 + 1 + GONKA_BROKERS.len() as u16 + 1
             }
             Some(Overlay::Models(ModelModal::ProviderName { .. }))
             | Some(Overlay::Models(ModelModal::BaseUrl { .. }))
@@ -510,6 +538,10 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Models(ModelModal::Loading { .. })) => 2,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => 5,
             Some(Overlay::Sessions(modal)) => 1 + modal.entries.len().max(1) as u16 * 2 + 1,
+            Some(Overlay::Git(modal)) => 1 + git_modal_line_count(modal) as u16 + 1,
+            Some(Overlay::Checkpoints(modal)) => {
+                1 + modal.entries.len().max(1) as u16 * 2 + 1
+            }
             Some(Overlay::Thinking(_)) => 1 + 4 + 1,
             Some(Overlay::Shortcuts) => 1 + SHORTCUTS.len() as u16 + 1,
             Some(Overlay::Welcome(_)) => 1 + 1 + 2 + 1 + 3 + 1,
@@ -534,11 +566,11 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 render_model_picker(frame, inner, app, overlay);
             }
         }
-        Some(Overlay::Models(ModelModal::Providers { selected })) => {
-            render_provider_picker(frame, inner, app, *selected)
+        Some(Overlay::Models(ModelModal::Providers { selected, query })) => {
+            render_provider_picker(frame, inner, app, *selected, query.as_deref())
         }
-        Some(Overlay::Models(ModelModal::Brokers { selected })) => {
-            render_broker_picker(frame, inner, app, *selected)
+        Some(Overlay::Models(ModelModal::Brokers { selected, query })) => {
+            render_broker_picker(frame, inner, app, *selected, query.as_deref())
         }
         Some(Overlay::Models(ModelModal::ProviderName { kind, input })) => {
             render_form(frame, inner, &format!("{} provider name", kind.label()), input, false, None);
@@ -568,6 +600,8 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             render_form(frame, inner, "Custom model", manual_input, false, error.as_deref());
         }
         Some(Overlay::Sessions(modal)) => render_sessions(frame, inner, app, modal),
+        Some(Overlay::Git(modal)) => render_git(frame, inner, modal),
+        Some(Overlay::Checkpoints(modal)) => render_checkpoints(frame, inner, app, modal),
         Some(Overlay::Thinking(modal)) => render_thinking(frame, inner, app, modal.selected),
         Some(Overlay::Shortcuts) => render_shortcuts(frame, inner),
         Some(Overlay::Welcome(modal)) => render_welcome(frame, inner, app, modal.selected),
@@ -599,49 +633,58 @@ fn render_shortcuts(frame: &mut Frame<'_>, area: Rect) {
     render_footer_line(frame, chunks[2], "Esc close");
 }
 
-fn render_provider_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
+fn render_provider_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize, query: Option<&str>) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(5), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(5), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
     render_title(frame, chunks[0], "Select Model");
     render_tabs(frame, chunks[1], &["Providers", "Available", "Custom"], 0);
-    render_overview(frame, chunks[2], app);
-    let descriptions = [
-        "Anthropic Claude API",
-        "OpenAI ChatGPT API",
-        "Google Gemini API",
-        "Custom OpenAI-compatible endpoint",
-        "Gonka Network inference brokers",
-    ];
-    let lines: Vec<Line<'_>> = ProviderKind::ALL
-        .iter()
-        .enumerate()
-        .map(|(index, kind)| {
-            let active = index == selected;
-            Line::from(vec![
-                Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
-                Span::styled(
-                    format!("{:<22}", kind.label()),
-                    Style::default()
-                        .fg(if active { ACCENT } else { TEXT })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(descriptions[index], Style::default().fg(DIM)),
-            ])
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), chunks[3]);
-    push_list_targets(app, chunks[3], 0, ProviderKind::ALL.len(), ClickAction::Provider);
-    render_footer_line(frame, chunks[4], "↑/↓ select · Enter continue · d remove saved · Esc close");
+    render_search_line(frame, chunks[2], query, "press / then type to filter");
+    render_overview(frame, chunks[3], app);
+    let filtered = provider_filter(query);
+    let lines: Vec<Line<'_>> = if filtered.is_empty() {
+        vec![Line::from(Span::styled(
+            format!("No providers match \"{}\"", query.unwrap_or_default()),
+            Style::default().fg(DIM),
+        ))]
+    } else {
+        filtered
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| {
+                let kind = ProviderKind::ALL[index];
+                let active = position == selected;
+                Line::from(vec![
+                    Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                    Span::styled(
+                        format!("{:<22}", kind.label()),
+                        Style::default()
+                            .fg(if active { ACCENT } else { TEXT })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(PROVIDER_DESCRIPTIONS[index], Style::default().fg(DIM)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), chunks[4]);
+    push_list_targets(app, chunks[4], 0, filtered.len(), ClickAction::Provider);
+    let footer = if query.is_some() {
+        "type to filter · ↑/↓ select · Enter continue · Esc clear search"
+    } else {
+        "↑/↓ select · Enter continue · / search · d remove saved · Esc close"
+    };
+    render_footer_line(frame, chunks[5], footer);
 }
 
-fn render_broker_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
+fn render_broker_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize, query: Option<&str>) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Length(2),
+            Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
@@ -655,65 +698,93 @@ fn render_broker_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, select
         .wrap(Wrap { trim: true }),
         chunks[1],
     );
-    let lines: Vec<Line<'_>> = GONKA_BROKERS
-        .iter()
-        .enumerate()
-        .map(|(index, broker)| {
-            let active = index == selected;
-            Line::from(vec![
-                Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
-                Span::styled(
-                    format!("{:<18}", broker.label),
-                    Style::default()
-                        .fg(if active { ACCENT } else { TEXT })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(broker.base_url, Style::default().fg(DIM)),
-            ])
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), chunks[2]);
-    push_list_targets(app, chunks[2], 0, GONKA_BROKERS.len(), ClickAction::Broker);
-    render_footer_line(frame, chunks[3], "↑/↓ select · Enter continue · Esc back");
+    render_search_line(frame, chunks[2], query, "press / then type to filter brokers");
+    let filtered = broker_filter(query);
+    let lines: Vec<Line<'_>> = if filtered.is_empty() {
+        vec![Line::from(Span::styled(
+            format!("No brokers match \"{}\"", query.unwrap_or_default()),
+            Style::default().fg(DIM),
+        ))]
+    } else {
+        filtered
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| {
+                let broker = GONKA_BROKERS[index];
+                let active = position == selected;
+                Line::from(vec![
+                    Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                    Span::styled(
+                        format!("{:<18}", broker.label),
+                        Style::default()
+                            .fg(if active { ACCENT } else { TEXT })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(broker.base_url, Style::default().fg(DIM)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), chunks[3]);
+    push_list_targets(app, chunks[3], 0, filtered.len(), ClickAction::Broker);
+    let footer = if query.is_some() {
+        "type to filter · ↑/↓ select · Enter continue · Esc clear search"
+    } else {
+        "↑/↓ select · Enter continue · / search · Esc back"
+    };
+    render_footer_line(frame, chunks[4], footer);
 }
 
 fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay: &Overlay) {
-    let Overlay::Models(ModelModal::Models { connection, models, selected, error, .. }) = overlay else {
+    let Overlay::Models(ModelModal::Models { connection, models, selected, query, error, .. }) = overlay else {
         return;
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(5), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(5), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
     render_title(frame, chunks[0], "Select Model");
     render_tabs(frame, chunks[1], &["Connected", "Available", "Custom"], 1);
     render_overview(frame, chunks[2], app);
+    let filtered = model_filter(models, query.as_deref());
+    let count_label = if query.is_some() {
+        format!("{} of {} models  ", filtered.len(), models.len())
+    } else {
+        format!("{} models  ", models.len())
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                format!("{} models  ", connection.name),
+                format!("{}  ", connection.name),
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("({})", models.len()), Style::default().fg(DIM)),
+            Span::styled(count_label, Style::default().fg(DIM)),
         ])),
         chunks[3],
     );
+    render_search_line(frame, chunks[4], query.as_deref(), "press / then type to filter models");
 
-    let list_height = chunks[4].height as usize;
+    let list_height = chunks[5].height as usize;
     let start = (*selected).saturating_sub(list_height.saturating_sub(1) / 2);
     let lines: Vec<Line<'_>> = if models.is_empty() {
         vec![Line::from(Span::styled(
             "No models detected. Press Enter to list every model, or m to enter one manually.",
             Style::default().fg(DIM),
         ))]
+    } else if filtered.is_empty() {
+        vec![Line::from(Span::styled(
+            format!("No models match \"{}\"", query.as_deref().unwrap_or_default()),
+            Style::default().fg(DIM),
+        ))]
     } else {
-        models
+        filtered
             .iter()
             .enumerate()
             .skip(start)
             .take(list_height.max(1))
-            .map(|(index, model)| {
-                let active = index == *selected;
+            .map(|(position, &index)| {
+                let model = &models[index];
+                let active = position == *selected;
                 Line::from(vec![
                     Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
                     Span::styled(
@@ -731,20 +802,26 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
             })
             .collect()
     };
-    frame.render_widget(Paragraph::new(lines), chunks[4]);
-    push_list_targets(app, chunks[4], start, models.len(), ClickAction::Model);
-    let footer = if models.is_empty() {
+    frame.render_widget(Paragraph::new(lines), chunks[5]);
+    push_list_targets(app, chunks[5], start, filtered.len(), ClickAction::Model);
+    let footer = if query.is_some() {
+        let base = "type to filter · ↑/↓ select · Enter connect · Esc clear search";
+        match error {
+            Some(error) => format!("{base}  ·  {error}"),
+            None => base.to_string(),
+        }
+    } else if models.is_empty() {
         if let Some(error) = error {
-            format!("Enter retry · m manual · p providers  ·  {error}")
+            format!("Enter retry · m manual · p providers · / search  ·  {error}")
         } else {
-            "Enter retry · m manual · p providers · Esc close".to_string()
+            "Enter retry · m manual · p providers · / search · Esc close".to_string()
         }
     } else if let Some(error) = error {
-        format!("↑/↓ select · Enter connect · e effort · p providers  ·  {error}")
+        format!("↑/↓ select · Enter connect · e effort · p providers · Tab manual · / search  ·  {error}")
     } else {
-        "↑/↓ select · Enter connect · e effort · p providers · Tab manual · Esc close".to_string()
+        "↑/↓ select · Enter connect · e effort · p providers · Tab manual · / search · Esc close".to_string()
     };
-    render_footer_line(frame, chunks[5], &footer);
+    render_footer_line(frame, chunks[6], &footer);
 }
 
 fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -778,6 +855,20 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn render_search_line(frame: &mut Frame<'_>, area: Rect, query: Option<&str>, placeholder: &str) {
+    let line = match query {
+        Some(query) => Line::from(vec![
+            Span::styled("Search  ", Style::default().fg(DIM)),
+            Span::styled(format!("/{query}▌"), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        ]),
+        None => Line::from(vec![
+            Span::styled("Search  ", Style::default().fg(DIM)),
+            Span::styled(format!("/  {placeholder}"), Style::default().fg(DIM)),
+        ]),
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn render_tabs(frame: &mut Frame<'_>, area: Rect, tabs: &[&str], active: usize) {
     let mut spans = Vec::new();
     for (index, tab) in tabs.iter().enumerate() {
@@ -803,7 +894,11 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
     render_title(
         frame,
         chunks[0],
-        &if count == 0 {
+        &if modal.rename_input.is_some() {
+            "Rename session".to_string()
+        } else if modal.delete_armed {
+            "Delete session?".to_string()
+        } else if count == 0 {
             "Sessions".to_string()
         } else {
             format!("Sessions — {count} in this workspace")
@@ -873,10 +968,165 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
             action: ClickAction::Session(index),
         });
     }
-    render_footer_line(frame, chunks[2], "↑/↓ select · Enter resume · Esc close");
+    let footer = if let Some(input) = &modal.rename_input {
+        format!("› {}▌ · Enter save · Esc cancel", input.text())
+    } else if modal.delete_armed {
+        "Delete this session? Enter confirm · Esc cancel".to_string()
+    } else {
+        "↑/↓ select · Enter resume · r rename · d delete · Esc close".to_string()
+    };
+    render_footer_line(frame, chunks[2], &footer);
 }
 
 /// Human age of a session, parsed from the millisecond timestamp in its id.
+fn render_git(frame: &mut Frame<'_>, area: Rect, modal: &crate::app::GitModal) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+    render_title(frame, chunks[0], &format!("Git — {}", modal.branch));
+    let header = |text: String| {
+        Line::from(Span::styled(
+            text,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+    };
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("Branch    ", Style::default().fg(DIM)),
+        Span::styled(modal.branch.as_str(), Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+    ]));
+    if !modal.upstream.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("Upstream  ", Style::default().fg(DIM)),
+            Span::styled(modal.upstream.as_str(), Style::default().fg(TEXT)),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(header(format!("Changes ({})", modal.changes.len())));
+    if modal.changes.is_empty() {
+        lines.push(Line::from(Span::styled("  clean working tree", Style::default().fg(DIM))));
+    } else {
+        for change in &modal.changes {
+            lines.push(Line::from(Span::styled(format!("  {change}"), Style::default().fg(TEXT))));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(header("Diff summary".to_string()));
+    if modal.diff_stat.is_empty() {
+        lines.push(Line::from(Span::styled("  no changes", Style::default().fg(DIM))));
+    } else {
+        for line in &modal.diff_stat {
+            lines.push(Line::from(Span::styled(format!("  {line}"), Style::default().fg(TEXT))));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(header("Recent commits".to_string()));
+    if modal.recent.is_empty() {
+        lines.push(Line::from(Span::styled("  none", Style::default().fg(DIM))));
+    } else {
+        for line in &modal.recent {
+            lines.push(Line::from(Span::styled(format!("  {line}"), Style::default().fg(TEXT))));
+        }
+    }
+    let height = chunks[1].height as usize;
+    let scroll = (modal.scroll as usize).min(lines.len().saturating_sub(1));
+    let visible: Vec<Line<'_>> = lines.into_iter().skip(scroll).take(height.max(1)).collect();
+    frame.render_widget(Paragraph::new(visible), chunks[1]);
+    render_footer_line(frame, chunks[2], "↑/↓ PgUp/PgDn scroll · Esc close");
+}
+
+fn render_checkpoints(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut App,
+    modal: &crate::app::CheckpointsModal,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+    let count = modal.entries.len();
+    render_title(
+        frame,
+        chunks[0],
+        &if count == 0 {
+            "Checkpoints".to_string()
+        } else {
+            format!("Checkpoints — {count} in this workspace")
+        },
+    );
+    let list_height = chunks[1].height as usize;
+    let per_page = (list_height / 2).max(1);
+    let start = modal
+        .selected
+        .saturating_sub(per_page / 2)
+        .min(count.saturating_sub(per_page));
+    let end = (start + per_page).min(count);
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if count == 0 {
+        lines.push(Line::from(Span::styled(
+            "No checkpoints yet. File edits made by the agent appear here.",
+            Style::default().fg(DIM),
+        )));
+    } else {
+        for (index, entry) in modal.entries.iter().enumerate().skip(start).take(per_page) {
+            let active = index == modal.selected;
+            lines.push(Line::from(vec![
+                Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("#{seq:06}", seq = entry.sequence),
+                    Style::default()
+                        .fg(if active { ACCENT } else { TEXT })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" · {}", checkpoint_age(entry.modified_millis)), Style::default().fg(DIM)),
+            ]));
+            let files = if entry.files.is_empty() {
+                "no files recorded".to_string()
+            } else {
+                entry.files.join(", ")
+            };
+            lines.push(Line::from(Span::styled(format!("    {files}"), Style::default().fg(DIM))));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), chunks[1]);
+    for (offset, index) in (start..end).enumerate() {
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: chunks[1].x, y: chunks[1].y + (offset * 2) as u16, width: chunks[1].width, height: 2 },
+            action: ClickAction::Checkpoint(index),
+        });
+    }
+    let footer = if count == 0 {
+        "Esc close"
+    } else {
+        "↑/↓ select · Enter rewind to this checkpoint · Esc close"
+    };
+    render_footer_line(frame, chunks[2], footer);
+}
+
+fn checkpoint_age(millis: u64) -> String {
+    if millis == 0 {
+        return "unknown".to_string();
+    }
+    let Some(created) = std::time::SystemTime::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_millis(millis))
+    else {
+        return "unknown".to_string();
+    };
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(created)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    match elapsed {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", elapsed / 60),
+        3600..=86_399 => format!("{}h ago", elapsed / 3600),
+        86_400..=2_591_999 => format!("{}d ago", elapsed / 86_400),
+        _ => format!("{}mo ago", elapsed / 2_592_000),
+    }
+}
+
 fn session_age(id: &str) -> String {
     let Some(millis) = id.get(..13).and_then(|prefix| prefix.parse::<u64>().ok()) else {
         return "older".to_string();
@@ -1388,12 +1638,12 @@ mod tests {
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Models(ModelModal::Providers { selected: 1 }))
+            Some(Overlay::Models(ModelModal::Providers { selected: 1, .. }))
         ));
         app.handle_key(KeyCode::Up, KeyModifiers::NONE);
         assert!(matches!(
             app.overlay,
-            Some(Overlay::Models(ModelModal::Providers { selected: 0 }))
+            Some(Overlay::Models(ModelModal::Providers { selected: 0, .. }))
         ));
 
         let connection = crate::providers::Connection {
