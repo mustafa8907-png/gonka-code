@@ -802,7 +802,12 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
         },
     );
     let list_height = chunks[1].height as usize;
-    let start = modal.selected.saturating_sub(list_height.saturating_sub(1) / 2);
+    let per_page = (list_height / 2).max(1);
+    let start = modal
+        .selected
+        .saturating_sub(per_page / 2)
+        .min(count.saturating_sub(per_page));
+    let end = (start + per_page).min(count);
     let mut lines: Vec<Line<'_>> = Vec::new();
     if modal.entries.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -816,7 +821,7 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
             .iter()
             .enumerate()
             .skip(start)
-            .take(list_height.saturating_sub(1) / 2)
+            .take(per_page)
         {
             let is_selected = index == modal.selected;
             lines.push(Line::from(vec![
@@ -851,10 +856,10 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
         }
     }
     frame.render_widget(Paragraph::new(lines), chunks[1]);
-    // Click targets line up with the title rows (every second line).
-    let rows: Vec<usize> = (start..count).step_by(2).collect();
-    for (row, index) in rows.into_iter().enumerate() {
-        let y = chunks[1].y + row as u16;
+    // Click targets line up with the title rows (every second line) that were
+    // actually rendered, so a click maps to the entry under the cursor.
+    for (offset, index) in (start..end).enumerate() {
+        let y = chunks[1].y + (offset * 2) as u16;
         app.click_targets.push(ClickTarget {
             rect: Rect { x: chunks[1].x, y, width: chunks[1].width, height: 2 },
             action: ClickAction::Session(index),
@@ -1027,7 +1032,9 @@ fn approval_panel_height(request: &crate::app::ApprovalRequest, app: &App) -> u1
         return 4;
     }
     let preview = approval_preview(request);
-    preview.len().clamp(1, 2) as u16 + 6
+    // Show enough of the diff to review the replacement (the old 1-2 lines
+    // only exposed the search half of a patch).
+    preview.len().clamp(1, 8) as u16 + 6
 }
 
 /// Inline approval panel shown directly above the composer. It deliberately
@@ -1371,7 +1378,7 @@ mod tests {
         assert!(text.contains("Gonka Code CLI"), "branding missing");
         assert!(text.contains("Tips for getting started"), "tips box missing");
         assert!(text.contains("? for shortcuts"), "hint row missing");
-        assert!(text.contains("Ask Shift+Tab to Accept Edits"), "permission row missing");
+        assert!(text.contains("Ask Shift+Tab to Plan"), "permission row missing");
         assert!(text.contains("Type your message or @path/to/file"), "placeholder missing");
         assert!(text.contains("mock • "), "context row missing");
         assert!(text.contains("ctx"), "context bar missing");

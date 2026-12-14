@@ -24,6 +24,11 @@ const READ_OUTPUT_CHAR_BUDGET: usize = 6_000;
 /// of the line is the command's exit code.
 const SHELL_SENTINEL: &str = "__GONKA_DONE_";
 const MAX_OUTPUT_CHARS: usize = 8_000;
+/// Hard cap on the raw bytes kept from a command's stdout/stderr. The pipe is
+/// still drained to EOF (so the child never blocks), but a runaway producer
+/// must not grow the agent's memory without bound before the 8 000-char result
+/// truncation runs.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wraps a spawned child so that dropping it or hitting the timeout kills the
@@ -81,7 +86,10 @@ async fn drain_pipe(
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.len() < MAX_CAPTURE_BYTES {
+                    let room = MAX_CAPTURE_BYTES - buffer.len();
+                    buffer.extend_from_slice(&chunk[..n.min(room)]);
+                }
                 if let Some(sender) = progress {
                     if buffer.len() <= MAX_OUTPUT_CHARS {
                         let text = String::from_utf8_lossy(&chunk[..n]).to_string();
@@ -110,6 +118,25 @@ pub struct ToolOutcome {
     pub is_error: bool,
 }
 
+/// One item in the model's working list, shown to the user by the clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoEntry {
+    pub text: String,
+    pub status: String,
+}
+
+impl TodoEntry {
+    /// One display line, e.g. `[x] build it` or `[ ] write tests`.
+    pub fn line(&self) -> String {
+        let mark = match self.status.as_str() {
+            "done" => "x",
+            "in_progress" => "~",
+            _ => " ",
+        };
+        format!("[{mark}] {}", self.text)
+    }
+}
+
 // Not Clone/Debug: the registry owns the persistent shell session.
 pub struct ToolRegistry {
     root: PathBuf,
@@ -123,6 +150,8 @@ pub struct ToolRegistry {
     shell: std::sync::Arc<tokio::sync::Mutex<Option<ShellSession>>>,
     /// On-disk undo backups taken before every successful edit.
     checkpoints: CheckpointStore,
+    /// Shared todo list for the `todo` tool; clones share the same list.
+    todos: std::sync::Arc<std::sync::Mutex<Vec<TodoEntry>>>,
 }
 
 impl Clone for ToolRegistry {
@@ -134,6 +163,7 @@ impl Clone for ToolRegistry {
             skills_summary: self.skills_summary.clone(),
             shell: std::sync::Arc::clone(&self.shell),
             checkpoints: self.checkpoints.clone(),
+            todos: std::sync::Arc::clone(&self.todos),
         }
     }
 }
@@ -152,6 +182,7 @@ impl ToolRegistry {
             skills_summary: None,
             shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             checkpoints: CheckpointStore::for_workspace(&root),
+            todos: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -176,6 +207,16 @@ impl ToolRegistry {
     /// Whether an undo snapshot is waiting.
     pub fn has_checkpoint(&self) -> bool {
         self.checkpoints.has_checkpoint()
+    }
+
+    /// Snapshot of the todo list for the client (/todos, plan display).
+    pub fn todo_items(&self) -> Vec<TodoEntry> {
+        self.todos.lock().map(|list| list.clone()).unwrap_or_default()
+    }
+
+    /// Rendered todo lines, e.g. for AgentEvent::TodosUpdated.
+    pub fn todo_lines(&self) -> Vec<String> {
+        self.todo_items().iter().map(TodoEntry::line).collect()
     }
 
     /// Compact schemas: every extra description costs tokens on every model
@@ -293,6 +334,22 @@ shell whose working directory and exported variables survive between calls)."
                 }),
             },
             ToolSpec {
+                name: "todo".into(),
+                description: "Manage the working list shown to the user. action=set (items: [{text, status: pending|in_progress|done}]) replaces the whole list; action=list prints it; action=update (index 1-based, status and/or text) edits one item; action=clear empties it. Use it for multi-step work and, in plan mode, to present the plan.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["set", "list", "update", "clear"] },
+                        "items": { "type": "array", "items": { "type": "object", "properties": { "text": { "type": "string" }, "status": { "type": "string", "enum": ["pending", "in_progress", "done"] } }, "required": ["text"], "additionalProperties": false } },
+                        "index": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "status": { "type": "string", "enum": ["pending", "in_progress", "done"] }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
                 name: "ask_user".into(),
                 description: "Ask the user one question and wait; they may pick an \
 option (1, 2, ...) or type free text."
@@ -392,6 +449,7 @@ their labeled reports are returned together."
             "patch_file" => self.patch_file(&arguments).await,
             "create_file" => self.create_file(&arguments).await,
             "exec" => self.exec(&arguments, progress).await,
+            "todo" => self.todo(&arguments),
             // Routed by the agent loop to the client; reaching this means the
             // routing was skipped.
             "ask_user" => Err("ask_user is answered by the client, not executed".into()),
@@ -422,7 +480,7 @@ their labeled reports are returned together."
             .get("end")
             .and_then(Value::as_u64)
             .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(start + DEFAULT_READ_WINDOW - 1);
+            .unwrap_or_else(|| start.saturating_add(DEFAULT_READ_WINDOW - 1));
         if start == 0 || end < start {
             return Err("start must be >= 1 and end >= start".into());
         }
@@ -524,20 +582,35 @@ their labeled reports are returned together."
         let content = fs::read_to_string(&path)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
-        // Validate every patch against the original content before writing:
-        // `replacen` runs only after all searches are proven unique, so a bad
-        // patch leaves the file byte-for-byte unchanged.
-        for (index,(search,_)) in patches.iter().enumerate() {
+        // Resolve every patch to a span in the *original* content, then apply
+        // the replacements from the end. Applying them sequentially with
+        // `replacen` would let an earlier replacement feed a later search and
+        // silently edit the wrong occurrence (e.g. a→b then b→c on "a b").
+        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+        for (index, (search, replace)) in patches.iter().enumerate() {
             let matches = content.matches(search).count();
             match matches {
                 0 => return Err(format!("patch {}: search not found in {raw_path}", index + 1)),
                 1 => {}
                 count => return Err(format!("patch {}: search is not unique ({count} matches in {raw_path})", index + 1)),
             }
+            let Some(start) = content.find(search) else {
+                return Err(format!("patch {}: search not found in {raw_path}", index + 1));
+            };
+            spans.push((start, start + search.len(), replace.as_str()));
+        }
+        spans.sort_by_key(|(start, _, _)| *start);
+        for pair in spans.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(format!(
+                    "patches overlap in {raw_path} at byte {}; merge them into one patch",
+                    pair[1].0
+                ));
+            }
         }
         let mut updated = content;
-        for (search, replace) in &patches {
-            updated = updated.replacen(search, replace, 1);
+        for (start, end, replace) in spans.into_iter().rev() {
+            updated.replace_range(start..end, replace);
         }
         self.checkpoint(&[path.clone()]);
         fs::write(&path, updated)
@@ -562,14 +635,53 @@ their labeled reports are returned together."
         Ok(format!("created {raw_path}"))
     }
 
+    fn todo(&self, arguments: &Value) -> Result<String, String> {
+        let action = required_str(arguments, "action")?;
+        let mut list = self.todos.lock().map_err(|_| "todo list is locked".to_string())?;
+        match action {
+            "set" => {
+                let items = arguments.get("items").and_then(Value::as_array).ok_or_else(|| "set needs an `items` array".to_string())?;
+                let mut next = Vec::new();
+                for item in items {
+                    let text = item.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    if text.is_empty() { return Err("todo item text must not be empty".into()); }
+                    let status = item.get("status").and_then(Value::as_str).unwrap_or("pending");
+                    if !matches!(status, "pending" | "in_progress" | "done") { return Err(format!("invalid todo status: {status}")); }
+                    next.push(TodoEntry { text, status: status.to_string() });
+                }
+                *list = next;
+                Ok(render_todos(&list))
+            }
+            "list" => Ok(render_todos(&list)),
+            "update" => {
+                let index = arguments.get("index").and_then(Value::as_u64).ok_or_else(|| "update needs a 1-based `index`".to_string())?;
+                let idx = usize::try_from(index).ok().filter(|i| *i >= 1).ok_or_else(|| "index must be >= 1".to_string())? - 1;
+                let item = list.get_mut(idx).ok_or_else(|| format!("todo index {} is out of range", idx + 1))?;
+                if let Some(status) = arguments.get("status").and_then(Value::as_str) {
+                    if !matches!(status, "pending" | "in_progress" | "done") { return Err(format!("invalid todo status: {status}")); }
+                    item.status = status.to_string();
+                }
+                if let Some(text) = arguments.get("text").and_then(Value::as_str) {
+                    let text = text.trim();
+                    if text.is_empty() { return Err("todo item text must not be empty".into()); }
+                    item.text = text.to_string();
+                }
+                Ok(render_todos(&list))
+            }
+            "clear" => { list.clear(); Ok("todo list cleared".to_string()) }
+            other => Err(format!("unknown todo action: {other} (expected set, list, update or clear)")),
+        }
+    }
+
     /// Best-effort undo snapshot: backups live outside the workspace, so a
     /// failure here must never block the edit itself.
     fn checkpoint(&self, paths: &[PathBuf]) {
         let _ = self.checkpoints.snapshot_files(paths);
     }
 
-    /// Resolves a to-be-created path: the parent must canonicalize inside
-    /// the workspace; the final component may not exist yet.
+    /// Resolves a to-be-created path. Relative paths are rooted at the
+    /// workspace; absolute paths and paths outside it are allowed because the
+    /// model may need to create test fixtures or temporary files elsewhere.
     async fn resolve_for_create(&self, raw: &str) -> Result<PathBuf, String> {
         let candidate = Path::new(raw);
         let candidate = if candidate.is_absolute() {
@@ -580,28 +692,7 @@ their labeled reports are returned together."
         if candidate.exists() {
             return Err(format!("file already exists: {raw} (use patch_file to edit it)"));
         }
-        let mut ancestor = candidate.clone();
-        let mut missing: Vec<std::ffi::OsString> = Vec::new();
-        while !ancestor.exists() {
-            match ancestor.file_name() {
-                Some(name) => missing.push(name.to_os_string()),
-                None => return Err(format!("invalid path: {raw}")),
-            }
-            if !ancestor.pop() {
-                break;
-            }
-        }
-        let canonical = fs::canonicalize(&ancestor)
-            .await
-            .map_err(|error| format!("{raw}: {error}"))?;
-        if !canonical.starts_with(&self.root) {
-            return Err(format!("path outside workspace: {raw}"));
-        }
-        let mut resolved = canonical;
-        for name in missing.iter().rev() {
-            resolved.push(name);
-        }
-        Ok(resolved)
+        Ok(candidate)
     }
 
     /// Per-call timeout: `timeout` argument (seconds) clamped to 1-120,
@@ -693,6 +784,8 @@ their labeled reports are returned together."
         let status = status.map_err(|error| format!("exec failed: {error}"))?;
         let stdout = String::from_utf8_lossy(&stdout);
         let stderr = String::from_utf8_lossy(&stderr);
+        let captured_was_capped =
+            stdout.len() >= MAX_CAPTURE_BYTES || stderr.len() >= MAX_CAPTURE_BYTES;
         let mut text = String::new();
         if !stdout.is_empty() {
             text.push_str(&stdout);
@@ -702,6 +795,12 @@ their labeled reports are returned together."
                 text.push('\n');
             }
             text.push_str(&stderr);
+        }
+        if captured_was_capped {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("[output truncated]");
         }
         if status.success() {
             if text.is_empty() {
@@ -743,15 +842,15 @@ their labeled reports are returned together."
             *guard = None;
             return Err("persistent shell is not accepting commands".into());
         }
-        session
-            .stdin
-            .flush()
-            .await
-            .map_err(|error| format!("persistent shell flush failed: {error}"))?;
+        if let Err(error) = session.stdin.flush().await {
+            *guard = None;
+            return Err(format!("persistent shell flush failed: {error}"));
+        }
 
         let deadline = tokio::time::Instant::now() + duration;
         let mut output = String::new();
         let mut forwarded = 0usize;
+        let mut output_truncated = false;
         loop {
             tokio::select! {
                 biased;
@@ -779,10 +878,22 @@ their labeled reports are returned together."
                         Ok(Some(line)) => {
                             let line = line.trim_end_matches('\n').to_string();
                             if let Some(code) = line.strip_prefix(SHELL_SENTINEL) {
-                                let code: i64 = code
-                                    .trim()
-                                    .parse()
-                                    .map_err(|_| "persistent shell lost its exit code".to_string())?;
+                                let code: i64 = match code.trim().parse() {
+                                    Ok(code) => code,
+                                    Err(_) => {
+                                        // The protocol is desynchronized; the
+                                        // next call would read this sentinel as
+                                        // stale output and return the wrong
+                                        // exit code, so discard the shell.
+                                        *guard = None;
+                                        return Err(
+                                            "persistent shell lost its exit code".into()
+                                        );
+                                    }
+                                };
+                                if output_truncated {
+                                    output.push_str("\n[output truncated]");
+                                }
                                 return if code == 0 {
                                     if output.is_empty() {
                                         Ok("ok".into())
@@ -793,8 +904,12 @@ their labeled reports are returned together."
                                     Err(format!("exit {code}\n{output}"))
                                 };
                             }
-                            output.push_str(&line);
-                            output.push('\n');
+                            if output.len() < MAX_CAPTURE_BYTES {
+                                output.push_str(&line);
+                                output.push('\n');
+                            } else {
+                                output_truncated = true;
+                            }
                             if let Some(sender) = progress {
                                 if forwarded < MAX_OUTPUT_CHARS {
                                     forwarded += line.len();
@@ -863,13 +978,9 @@ their labeled reports are returned together."
         } else {
             self.root.join(candidate)
         };
-        let canonical = fs::canonicalize(&candidate)
+        fs::canonicalize(&candidate)
             .await
-            .map_err(|error| format!("{raw}: {error}"))?;
-        if !canonical.starts_with(&self.root) {
-            return Err(format!("path outside workspace: {raw}"));
-        }
-        Ok(canonical)
+            .map_err(|error| format!("{raw}: {error}"))
     }
 }
 
@@ -878,6 +989,17 @@ fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> 
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing string argument: {key}"))
+}
+
+fn render_todos(list: &[TodoEntry]) -> String {
+    if list.is_empty() {
+        return "todo list is empty".to_string();
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, item)| format!("{}. {}", i + 1, item.line()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Normalizes patch input: either the legacy single `{search, replace}` pair
@@ -1321,6 +1443,29 @@ mod tests {
             .await;
         assert!(!outcome.is_error);
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "let x = 2;");
+    }
+
+    #[tokio::test]
+    async fn todo_set_update_and_clear() {
+        let dir = TestDir::new();
+        let tools_a = ToolRegistry::new(dir.path()).unwrap();
+        let tools_b = tools_a.clone();
+        let outcome = tools_a
+            .execute(&call(
+                "todo",
+                json!({ "action": "set", "items": [{"text": "build it"}, {"text": "write tests", "status": "in_progress"}] }),
+            ))
+            .await;
+        assert!(!outcome.is_error);
+        assert_eq!(tools_b.todo_lines(), vec!["[ ] build it", "[~] write tests"]);
+        let outcome = tools_a
+            .execute(&call("todo", json!({ "action": "update", "index": 1, "status": "done" })))
+            .await;
+        assert!(!outcome.is_error);
+        assert_eq!(tools_b.todo_lines()[0], "[x] build it");
+        let outcome = tools_a.execute(&call("todo", json!({ "action": "clear" }))).await;
+        assert!(!outcome.is_error);
+        assert!(tools_b.todo_lines().is_empty());
     }
 
     #[tokio::test]

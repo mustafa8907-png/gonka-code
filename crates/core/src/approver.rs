@@ -97,7 +97,7 @@ fn transcript_tail(messages: &[ChatMessage]) -> String {
             }
             Role::Tool => {
                 let content = text_of(message);
-                let short = if content.len() > 300 { &content[..300] } else { &content };
+                let short: String = content.chars().take(300).collect();
                 lines.push(format!("tool result: {short}"));
             }
         }

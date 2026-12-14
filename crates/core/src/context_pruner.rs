@@ -181,6 +181,12 @@ impl ToolTrace {
                     .unwrap_or_else(|| "?".to_string());
                 format!("[Pruned: {} {path}]", self.name)
             }
+            "todo" => {
+                let action = string_argument(&self.arguments, "action")
+                    .map(|value| compact(value, 20))
+                    .unwrap_or_else(|| "?".to_string());
+                format!("[Pruned: todo {action} ({}c)]", self.output_chars)
+            }
             "exec" => {
                 let command = string_argument(&self.arguments, "cmd")
                     .map(|value| compact(value, 48))
@@ -198,8 +204,21 @@ impl ToolTrace {
 
 fn dedupe_key(name: &str, arguments: &Value) -> Option<String> {
     match name {
-        "read" | "read_lines" => string_argument(arguments, "path")
-            .map(|path| format!("read:{}", path.replace('\\', "/"))),
+        // Include the requested range (and comment filtering) so reading a
+        // different part of the same file is not treated as a duplicate and
+        // pruned away.
+        "read" | "read_lines" => string_argument(arguments, "path").map(|path| {
+            let start = integer_argument(arguments, "start").unwrap_or(0);
+            let end = integer_argument(arguments, "end").unwrap_or(0);
+            let comments = arguments
+                .get("include_comment")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            format!(
+                "read:{}:{start}-{end}:{comments}",
+                path.replace('\\', "/")
+            )
+        }),
         "exec" => string_argument(arguments, "cmd").map(|command| format!("exec:{command}")),
         _ => None,
     }

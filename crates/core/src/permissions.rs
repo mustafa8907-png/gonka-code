@@ -13,6 +13,9 @@ pub enum PermissionMode {
     /// Every `patch_file`, `create_file` and `exec` call needs an approval.
     #[default]
     Ask,
+    /// Read-only: `patch_file`, `create_file` and `exec` are refused; the
+    /// model plans with read/todo tools and reports back to the user.
+    Plan,
     /// File edits run unasked; commands still need an approval.
     AcceptEdits,
     /// A connected approver agent decides from the conversation history.
@@ -23,16 +26,34 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Ask,
+        Self::Plan,
         Self::AcceptEdits,
         Self::Auto,
         Self::Yolo,
     ];
 
+    /// Stable numeric code for shared runtime state (Agent's AtomicU8).
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Ask => 0,
+            Self::Plan => 1,
+            Self::AcceptEdits => 2,
+            Self::Auto => 3,
+            Self::Yolo => 4,
+        }
+    }
+
+    /// Inverse of [`Self::code`]; unknown codes fall back to Ask.
+    pub fn from_code(code: u8) -> Self {
+        Self::ALL.get(usize::from(code)).copied().unwrap_or(Self::Ask)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Ask => "Ask",
+            Self::Plan => "Plan",
             Self::AcceptEdits => "Accept Edits",
             Self::Auto => "Auto",
             Self::Yolo => "YOLO",
@@ -41,7 +62,8 @@ impl PermissionMode {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Ask => Self::AcceptEdits,
+            Self::Ask => Self::Plan,
+            Self::Plan => Self::AcceptEdits,
             Self::AcceptEdits => Self::Auto,
             Self::Auto => Self::Yolo,
             Self::Yolo => Self::Ask,
@@ -51,11 +73,12 @@ impl PermissionMode {
     pub fn parse(text: &str) -> Result<Self, String> {
         match text.trim().to_ascii_lowercase().as_str() {
             "ask" | "default" | "always-ask" => Ok(Self::Ask),
+            "plan" | "plan-mode" => Ok(Self::Plan),
             "accept-edits" | "acceptedits" => Ok(Self::AcceptEdits),
             "auto" => Ok(Self::Auto),
             "yolo" => Ok(Self::Yolo),
             other => Err(format!(
-                "unknown mode: {other} (expected ask, accept-edits, auto or yolo)"
+                "unknown mode: {other} (expected ask, plan, accept-edits, auto or yolo)"
             )),
         }
     }
@@ -66,8 +89,13 @@ impl PermissionMode {
         match self {
             Self::Yolo => tool == "patch_file" || tool == "create_file" || tool == "exec",
             Self::AcceptEdits => tool == "patch_file" || tool == "create_file",
-            Self::Ask | Self::Auto => false,
+            Self::Ask | Self::Auto | Self::Plan => false,
         }
+    }
+
+    /// Whether this mode is the read-only planning mode.
+    pub fn is_plan(self) -> bool {
+        self == Self::Plan
     }
 }
 
@@ -90,6 +118,11 @@ pub enum Decision {
 pub async fn decide(mode: PermissionMode, tool: &str, arguments: &Value) -> Decision {
     if tool != "patch_file" && tool != "create_file" && tool != "exec" {
         return Decision::Allow;
+    }
+    if mode.is_plan() {
+        return Decision::Reject(format!(
+            "refused: plan mode is read-only, so `{tool}` cannot run; present the plan with the todo tool and ask the user to switch out of plan mode"
+        ));
     }
     if let Some(reason) = destructive_filter(tool, arguments) {
         return Decision::Reject(reason);
@@ -144,7 +177,7 @@ async fn wipe_check(arguments: &Value) -> Option<String> {
     ) {
         pairs.push((search, replace));
     }
-    if pairs.is_empty() || pairs.iter().any(|(_, replace)| !replace.trim().is_empty()) {
+    if pairs.is_empty() {
         return None;
     }
     let content = match fs::read_to_string(path).await {
@@ -152,9 +185,15 @@ async fn wipe_check(arguments: &Value) -> Option<String> {
         Err(_) => return None, // the tool itself reports the read failure
     };
     let total = content.trim().len();
-    // All-empty replacements summing to nearly the whole file is a wipe
-    // split across patches; the single-patch case is the special case of 1.
-    let removed = pairs.iter().map(|(search, _)| search.len()).sum::<usize>();
+    // Empty replacements summing to nearly the whole file are a wipe split
+    // across patches; the single-patch case is the special case of 1. Only
+    // empty replacements count, so adding one tiny non-empty patch cannot
+    // smuggle a whole-file delete past the veto.
+    let removed = pairs
+        .iter()
+        .filter(|(_, replace)| replace.trim().is_empty())
+        .map(|(search, _)| search.len())
+        .sum::<usize>();
     if total > 0 && (removed as f64) >= total as f64 * 0.9 {
         return Some(format!(
             "refused: patch would delete nearly all of {path} ({total} chars); \
@@ -190,6 +229,9 @@ fn destructive_exec(cmd: &str) -> Option<String> {
     if recursive_delete(&tokens) {
         return Some("refused: recursive delete of a root or the whole workspace".into());
     }
+    if find_delete(&tokens) {
+        return Some("refused: `find` deleting a root or the whole workspace".into());
+    }
     // Windows drive-wide deletes: `del /s /q c:\`, `rd /s /q d:\`.
     if recursive_windows_delete(&tokens) {
         return Some("refused: recursive delete of a whole drive".into());
@@ -209,20 +251,68 @@ fn destructive_exec(cmd: &str) -> Option<String> {
 }
 
 /// True when an `rm`/`rmdir`-style recursive delete targets `/`, `~`, `.`,
-/// `..`, `*` or `~/*`-style roots.
+/// `..`, `*`, `$HOME` or their globs. Quotes are stripped first so shell
+/// quoting (`rm -rf '/'`, `bash -c 'rm -rf /'`) cannot hide the target, and
+/// combined short flags such as `-rfv` still count as recursive.
 fn recursive_delete(tokens: &[&str]) -> bool {
+    let is_delete = tokens
+        .iter()
+        .any(|token| matches!(strip_quotes(token), "rm" | "rmdir"));
+    if !is_delete {
+        return false;
+    }
     let is_recursive = tokens.iter().any(|token| {
-        matches!(*token, "-rf" | "-fr" | "-r" | "--recursive")
-    }) && tokens.iter().any(|t| *t == "rm" || *t == "rmdir");
+        let token = strip_quotes(token);
+        token == "--recursive"
+            || (token.starts_with('-')
+                && !token.starts_with("--")
+                && token[1..].chars().any(|flag| flag == 'r' || flag == 'R'))
+    });
     if !is_recursive {
         return false;
     }
-    tokens.iter().any(|token| {
+    tokens.iter().any(|token| is_root_target(token))
+}
+
+/// `find <root> -delete` (or `find <root> -exec rm ...`) is another way to
+/// wipe a workspace, so the same root-target veto applies.
+fn find_delete(tokens: &[&str]) -> bool {
+    let has_find = tokens
+        .iter()
+        .any(|token| strip_quotes(token) == "find");
+    let has_action = tokens.iter().any(|token| {
         matches!(
-            *token,
-            "/" | "~" | "." | ".." | "*" | "/*" | "~/*" | "./" | "../" | "../.."
-        ) || (token.starts_with("~/") && token.ends_with("/*"))
-    })
+            strip_quotes(token),
+            "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+        )
+    });
+    has_find && has_action && tokens.iter().any(|token| is_root_target(token))
+}
+
+fn strip_quotes(token: &str) -> &str {
+    token.trim_matches(|character| character == '\'' || character == '"')
+}
+
+fn is_root_target(token: &str) -> bool {
+    matches!(
+        strip_quotes(token),
+        "/" | "~"
+            | "~/"
+            | "."
+            | ".."
+            | "../.."
+            | "./"
+            | "../"
+            | "*"
+            | "/*"
+            | "./*"
+            | "../*"
+            | "~/*"
+            | "$HOME"
+            | "${HOME}"
+            | "$HOME/*"
+            | "${HOME}/*"
+    )
 }
 
 /// True when a Windows `del`/`rd`/`rmdir` with `/s` targets a drive root
@@ -399,6 +489,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_mode_rejects_writes_but_allows_reads() {
+        for tool in ["patch_file", "create_file", "exec"] {
+            assert!(matches!(
+                decide(PermissionMode::Plan, tool, &json!({})).await,
+                Decision::Reject(_)
+            ));
+        }
+        assert_eq!(
+            decide(PermissionMode::Plan, "read", &json!({})).await,
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(PermissionMode::Plan, "todo", &json!({})).await,
+            Decision::Allow
+        );
+    }
+
+    #[tokio::test]
     async fn mode_parsing_round_trips() {
         assert_eq!(PermissionMode::parse("yolo").unwrap(), PermissionMode::Yolo);
         assert_eq!(
@@ -406,6 +514,7 @@ mod tests {
             PermissionMode::AcceptEdits
         );
         assert_eq!(PermissionMode::parse("ask").unwrap(), PermissionMode::Ask);
+        assert_eq!(PermissionMode::parse("plan").unwrap(), PermissionMode::Plan);
         assert_eq!(PermissionMode::parse("auto").unwrap(), PermissionMode::Auto);
         assert!(PermissionMode::parse("bogus").is_err());
     }

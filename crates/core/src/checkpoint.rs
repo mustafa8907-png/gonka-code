@@ -18,6 +18,11 @@ use serde_json::{json, Value};
 
 use crate::paths;
 
+/// Serializes snapshot/undo work. Parallel sub-agents share one checkpoint
+/// store, and `next_sequence()` is a read-then-write; without this lock two
+/// snapshots can pick the same sequence directory and clobber each other.
+static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One snapshot on disk: a manifest (`manifest.json`) plus one backup file
 /// per path that existed when the snapshot was taken.
 #[derive(Debug, Clone)]
@@ -43,6 +48,9 @@ impl CheckpointStore {
     /// Paths that do not exist yet are recorded as absent, so undoing a
     /// `create_file` deletes the file again.
     pub fn snapshot_files(&self, paths: &[PathBuf]) -> Result<PathBuf, String> {
+        let _guard = SNAPSHOT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut entries: Vec<Value> = Vec::new();
         for path in paths {
@@ -95,6 +103,9 @@ impl CheckpointStore {
     /// Restores the newest snapshot and removes it. Returns the paths that
     /// were restored or deleted, relative to the workspace when possible.
     pub fn undo_last(&self) -> Result<Vec<String>, String> {
+        let _guard = SNAPSHOT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let snapshot = self.latest_snapshot()?;
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(snapshot.join("manifest.json"))

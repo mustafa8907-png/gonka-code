@@ -22,7 +22,9 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(xdg).join("gonka-code");
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home).join(".local/share/gonka-code")
 }
 

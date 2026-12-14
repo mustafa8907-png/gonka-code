@@ -32,7 +32,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => {
             eprintln!("error: {error}\n");
             print_help();
-            return Ok(());
+            std::process::exit(2);
         }
     };
 
@@ -148,92 +148,88 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_question: Option<String> = None;
     let mut streamed = false;
     let mut input_closed = false;
+    let mut turn_active = false;
+    // Lines read while a turn is running are buffered here so the next
+    // approval/question can consume them in order. Sending them straight to
+    // the agent turns a piped `task\ny\n` into a second prompt instead of an
+    // approval, and the approval then waits forever (or until EOF).
+    let mut inbox: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
     loop {
-        tokio::select! {
-            line = line_rx.recv(), if !input_closed => {
-                let Some(line) = line else {
-                    if command_tx.send(UserCommand::Quit).await.is_err() {
-                        break;
-                    }
-                    input_closed = true;
+        // Answer a pending question from buffered input.
+        if let Some(id) = pending_question.clone() {
+            if let Some(line) = inbox.pop_front() {
+                let answer = line.trim();
+                if answer.is_empty() {
+                    print!("answer (number or text): ");
+                    io::stdout().flush()?;
                     continue;
-                };
+                }
+                pending_question = None;
+                if command_tx
+                    .send(UserCommand::Answer {
+                        id,
+                        text: answer.to_string(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        // Answer a pending approval from buffered input.
+        } else if let Some(id) = pending_approval.clone() {
+            if let Some(line) = inbox.pop_front() {
                 let line = line.trim();
                 if line.is_empty() {
-                    if pending_approval.is_none() && pending_question.is_none() {
-                        print!("> ");
+                    print!("allow? [y/N] ");
+                    io::stdout().flush()?;
+                    continue;
+                }
+                match parse_approval_answer(line) {
+                    Some((allowed, reason)) => {
+                        pending_approval = None;
+                        if command_tx
+                            .send(UserCommand::Approve {
+                                id,
+                                allowed,
+                                reason,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => {
+                        println!("answer y (allow), n (deny) or n <reason>");
+                        print!("allow? [y/N] ");
                         io::stdout().flush()?;
                     }
+                }
+                continue;
+            }
+        // Process buffered input once the agent is idle.
+        } else if !turn_active {
+            if let Some(line) = inbox.pop_front() {
+                let line = line.trim().to_string();
+                if line.is_empty() {
+                    print!("> ");
+                    io::stdout().flush()?;
                     continue;
                 }
-
-                if let Some(id) = pending_question.take() {
-                    if command_tx
-                        .send(UserCommand::Answer {
-                            id,
-                            text: line.to_string(),
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
+                if matches!(line.as_str(), "/quit" | "/exit") {
+                    let _ = command_tx.send(UserCommand::Quit).await;
+                    break;
                 }
-
-                if matches!(line, "/quit" | "/exit") {
-                    if command_tx.send(UserCommand::Quit).await.is_err() {
-                        break;
-                    }
-                    input_closed = true;
-                    continue;
-                }
-
-                if let Some(id) = pending_approval.take() {
-                    let answer = line.to_ascii_lowercase();
-                    let reason = answer
-                        .strip_prefix("n ")
-                        .or_else(|| answer.strip_prefix("no "))
-                        .map(str::trim)
-                        .filter(|reason| !reason.is_empty())
-                        .map(str::to_string);
-                    let allowed = match answer.as_str() {
-                        "y" | "yes" | "e" | "evet" => Some(true),
-                        "n" | "no" | "h" | "hayir" | "hayır" => Some(false),
-                        _ if reason.is_some() => Some(false),
-                        _ => None,
-                    };
-                    match allowed {
-                        Some(allowed) => {
-                            if command_tx
-                                .send(UserCommand::Approve {
-                                    id,
-                                    allowed,
-                                    reason,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        None => {
-                            println!("answer y (allow), n (deny) or n <reason>");
-                            pending_approval = Some(id);
-                            print!("allow? [y/N] ");
-                            io::stdout().flush()?;
-                        }
-                    }
-                    continue;
-                }
-
-                match line {
+                match line.as_str() {
                     "/help" => print_help(),
                     "/compact" => {
                         if command_tx.send(UserCommand::Compact).await.is_err() {
                             break;
                         }
+                        turn_active = true;
                         println!("[compact] summarizing the conversation...");
                     }
                     "/undo" => {
@@ -241,6 +237,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             break;
                         }
                         println!("[undo] restoring the last file edit...");
+                    }
+                    "/plan" => {
+                        if command_tx
+                            .send(UserCommand::SetPermissionMode(PermissionMode::Plan))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    "/todos" => {
+                        if command_tx.send(UserCommand::ShowTodos).await.is_err() {
+                            break;
+                        }
                     }
                     other if other.starts_with('/') => {
                         println!("unknown command; type /help");
@@ -255,7 +265,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             break;
                         }
+                        turn_active = true;
                     }
+                }
+                continue;
+            }
+        }
+
+        // No more input can arrive: stop when the agent is idle, or cancel a
+        // pending approval/question that can never be answered. A running
+        // turn is allowed to finish first so piped `task\n` still produces a
+        // reply instead of being cancelled at EOF.
+        if input_closed
+            && inbox.is_empty()
+            && (!turn_active || pending_approval.is_some() || pending_question.is_some())
+        {
+            let _ = command_tx.send(UserCommand::Quit).await;
+            break;
+        }
+
+        tokio::select! {
+            line = line_rx.recv(), if !input_closed => {
+                match line {
+                    Some(line) => inbox.push_back(line),
+                    None => input_closed = true,
                 }
             }
             event = event_rx.recv() => {
@@ -342,6 +375,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         end_stream(&mut streamed);
                         println!("[undo] {}", paths.join(", "));
                     }
+                    AgentEvent::PermissionModeChanged { mode } => {
+                        end_stream(&mut streamed);
+                        println!("[mode] {}", mode.label());
+                    }
+                    AgentEvent::TodosUpdated { lines } => {
+                        end_stream(&mut streamed);
+                        if lines.is_empty() {
+                            println!("[todos] todo list is empty");
+                        } else {
+                            println!("[todos]");
+                            for line in &lines {
+                                println!("  {line}");
+                            }
+                        }
+                    }
                     AgentEvent::SessionTitled { title } => {
                         end_stream(&mut streamed);
                         println!("[session] {title}");
@@ -356,8 +404,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     AgentEvent::TurnDone => {
                         end_stream(&mut streamed);
-                        print!("> ");
-                        io::stdout().flush()?;
+                        turn_active = false;
+                        if !input_closed && inbox.is_empty() {
+                            print!("> ");
+                            io::stdout().flush()?;
+                        }
                     }
                 }
             }
@@ -400,15 +451,34 @@ fn parse_args() -> Result<Options, String> {
     Ok(options)
 }
 
+/// Parses a piped approval line. Returns (allowed, optional denial reason).
+fn parse_approval_answer(line: &str) -> Option<(bool, Option<String>)> {
+    let answer = line.trim().to_ascii_lowercase();
+    let reason = answer
+        .strip_prefix("n ")
+        .or_else(|| answer.strip_prefix("no "))
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string);
+    let allowed = match answer.as_str() {
+        "y" | "yes" | "e" | "evet" => true,
+        "n" | "no" | "h" | "hayir" | "hayır" => false,
+        _ if reason.is_some() => false,
+        _ => return None,
+    };
+    Some((allowed, reason))
+}
+
 fn print_help() {
     println!(
         "Gonka Code stdin/stdout CLI\n\
          \n\
-         usage: gonka-cli [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session]\n\
+         usage: gonka-cli [--mode ask|plan|accept-edits|auto|yolo] [--yes] [--resume] [--no-session]\n\
          \n\
-         --mode        permission mode: ask (default), accept-edits (edits run\n\
-                       unasked, commands are approved), auto (approver agent,\n\
-                       falls back to ask), yolo (everything unasked)\n\
+         --mode        permission mode: ask (default), plan (read-only; the model\n\
+                       records a plan with the todo tool and makes no edits),\n\
+                       accept-edits (edits run unasked, commands are approved),\n\
+                       auto (approver agent, falls back to ask), yolo (everything unasked)\n\
          --yes         shorthand for --mode yolo\n\
          --resume      load the newest session transcript for this workspace\n\
          --no-session  disable transcript recording\n\
@@ -424,7 +494,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
              GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /help, /compact, /undo, /quit; approvals: y = allow, n = deny"
+         commands: /help, /compact, /undo, /plan, /todos, /quit; approvals: y = allow, n = deny"
     );
 }
 

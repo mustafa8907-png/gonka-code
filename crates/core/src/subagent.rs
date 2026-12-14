@@ -189,9 +189,13 @@ pub async fn run(
 
         let calls: Vec<ToolCall> = partial_calls
             .into_iter()
-            .map(|(index, partial)| ToolCall {
+            .map(|(_index, partial)| ToolCall {
                 id: if partial.id.is_empty() {
-                    format!("sub_{index}")
+                    format!(
+                        "sub_{}",
+                        NEXT_FALLBACK_CALL_ID
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    )
                 } else {
                     partial.id
                 },
@@ -267,6 +271,15 @@ pub async fn run(
                 },
             )
             .await?;
+            if call.name == "todo" && !tool_outcome.is_error {
+                emit(
+                    events,
+                    AgentEvent::TodosUpdated {
+                        lines: tools.todo_lines(),
+                    },
+                )
+                .await?;
+            }
             messages.push(ChatMessage::tool(&call.id, tool_outcome.output));
         }
     }
@@ -321,9 +334,9 @@ pub async fn run_detached(
 
 fn specs(readonly: bool) -> Vec<ToolSpec> {
     if readonly {
-        ToolRegistry::specs_for(&["read", "exec"])
+        ToolRegistry::specs_for(&["read", "exec", "todo"])
     } else {
-        ToolRegistry::specs_for(&["read", "exec", "patch_file", "create_file"])
+        ToolRegistry::specs_for(&["read", "exec", "patch_file", "create_file", "todo"])
     }
 }
 
@@ -333,6 +346,11 @@ struct PartialCall {
     name: String,
     arguments: String,
 }
+
+/// Run-unique fallback ids for providers that omit tool-call ids (the delta
+/// index restarts at zero on every step).
+static NEXT_FALLBACK_CALL_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 async fn emit(events: &Sender<AgentEvent>, event: AgentEvent) -> Result<(), AgentError> {
     events.send(event).await.map_err(|_| AgentError::EventClosed)

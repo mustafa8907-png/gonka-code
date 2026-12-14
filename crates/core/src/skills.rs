@@ -56,11 +56,16 @@ impl SkillRegistry {
             let Ok(entries) = std::fs::read_dir(&base) else {
                 continue;
             };
-            for entry in entries.flatten() {
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
                 let path = entry.path();
                 let skill_file = if path.is_dir() {
                     path.join("SKILL.md")
-                } else if path.extension().is_some_and(|ext| ext == "md") {
+                } else if path
+                    .extension()
+                    .is_some_and(|ext| ext == "md" || ext == "mdc")
+                {
                     // `.cursor/rules/*.mdc`-style loose rule files.
                     path
                 } else {
@@ -71,14 +76,24 @@ impl SkillRegistry {
                 }
                 let name = match frontmatter_field(&skill_file, "name") {
                     Some(name) => name,
-                    None => match skill_file
-                        .parent()
-                        .and_then(Path::file_name)
-                        .and_then(|name| name.to_str())
-                    {
-                        Some(name) => name.to_string(),
-                        None => continue,
-                    },
+                    None => {
+                        let is_skill_file = skill_file
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"));
+                        // Named after the skill directory for SKILL.md, and
+                        // after the file itself for loose `rules/*.mdc` files
+                        // (their parent is the shared `rules` folder).
+                        let fallback = if is_skill_file {
+                            skill_file.parent().and_then(Path::file_name)
+                        } else {
+                            skill_file.file_stem()
+                        };
+                        match fallback.and_then(|name| name.to_str()) {
+                            Some(name) => name.to_string(),
+                            None => continue,
+                        }
+                    }
                 };
                 if registry.skill(&name).is_some() {
                     continue;

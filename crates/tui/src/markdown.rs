@@ -28,6 +28,19 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         let raw = source[index];
         let trimmed = raw.trim_start();
 
+        // Inside a fence everything is literal: a table-looking row must not
+        // be rendered as a live table before the closing marker.
+        if let Some(marker) = fence {
+            if is_fence(trimmed, marker) {
+                fence = None;
+                lines.push(Line::from(Span::styled("╰────", Style::default().fg(DIM))));
+            } else {
+                push_code_line(&mut lines, raw, width);
+            }
+            index += 1;
+            continue;
+        }
+
         // GitHub-style tables: a header row followed by a `| --- |` separator.
         if is_table_row(trimmed)
             && source
@@ -40,17 +53,6 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 index += 1;
             }
             push_table(&mut lines, &rows, width);
-            continue;
-        }
-
-        if let Some(marker) = fence {
-            if is_fence(trimmed, marker) {
-                fence = None;
-                lines.push(Line::from(Span::styled("╰────", Style::default().fg(DIM))));
-            } else {
-                push_code_line(&mut lines, raw, width);
-            }
-            index += 1;
             continue;
         }
 

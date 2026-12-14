@@ -127,6 +127,10 @@ pub struct Agent {
     tools: ToolRegistry,
     skills: SkillRegistry,
     config: AgentConfig,
+    /// Runtime permission mode; `SetPermissionMode` (e.g. /plan, Shift+Tab)
+    /// swaps it without restarting the session. Encoded as the
+    /// `PermissionMode` variant index in claim order of `ALL`.
+    mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Agent {
@@ -138,12 +142,48 @@ impl Agent {
         let tools = ToolRegistry::new(&config.workspace)
             .map_err(AgentError::Config)?
             .with_skill_summary(skills.summary());
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(config.mode.code()));
         Ok(Self {
             provider,
             tools,
             skills,
             config,
+            mode,
         })
+    }
+
+    fn current_mode(&self) -> PermissionMode {
+        PermissionMode::from_code(self.mode.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Applies mode/todo commands immediately while a turn is in flight.
+    /// Queueing them until the outer loop returns would leave the client and
+    /// the agent on different modes for the rest of the turn (or drop the
+    /// command entirely while an approval/question is pending).
+    async fn apply_inline_command(
+        &self,
+        command: UserCommand,
+        events: &Sender<AgentEvent>,
+    ) -> Result<Option<UserCommand>, AgentError> {
+        match command {
+            UserCommand::SetPermissionMode(mode) => {
+                self.mode
+                    .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                Ok(None)
+            }
+            UserCommand::ShowTodos => {
+                let lines = self.tools.todo_lines();
+                let text = if lines.is_empty() {
+                    "todo list is empty".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                emit(events, AgentEvent::Notice(text)).await?;
+                Ok(None)
+            }
+            other => Ok(Some(other)),
+        }
     }
 
     pub async fn run(
@@ -246,6 +286,22 @@ impl Agent {
                             emit(&events, AgentEvent::Error(error)).await?;
                         }
                     }
+                }
+                UserCommand::SetPermissionMode(mode) => {
+                    self.mode.store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                    push_message(&mut messages, &mut session, ChatMessage::user(format!(
+                        "[permission mode set to {}]", mode.label()
+                    )));
+                    emit(&events, AgentEvent::PermissionModeChanged { mode }).await?;
+                }
+                UserCommand::ShowTodos => {
+                    let lines = self.tools.todo_lines();
+                    let text = if lines.is_empty() {
+                        "todo list is empty".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    emit(&events, AgentEvent::Notice(text)).await?;
                 }
                 UserCommand::Approve { .. } => {
                     emit(&events, AgentEvent::Error("no approval pending".into())).await?;
@@ -357,7 +413,13 @@ impl Agent {
                             });
                         }
                         Some(UserCommand::Quit) => return Ok(StepResult::Quit),
-                        Some(other) => queued.push_back(other),
+                        Some(other) => {
+                            if let Some(other) =
+                                self.apply_inline_command(other, events).await?
+                            {
+                                queued.push_back(other);
+                            }
+                        }
                         None => return Err(AgentError::CommandClosed),
                     }
                 }
@@ -379,7 +441,13 @@ impl Agent {
                             return Ok(StepResult::Cancelled { text, thinking });
                         }
                         Some(UserCommand::Quit) => return Ok(StepResult::Quit),
-                        Some(other) => queued.push_back(other),
+                        Some(other) => {
+                            if let Some(other) =
+                                self.apply_inline_command(other, events).await?
+                            {
+                                queued.push_back(other);
+                            }
+                        }
                         None => return Err(AgentError::CommandClosed),
                     }
                 }
@@ -461,9 +529,18 @@ impl Agent {
         let mut recoveries = 0usize;
         'steps: for _ in 0..self.config.max_steps {
             pruner.prune(messages);
+            let mode = self.current_mode();
+            let mut tools = self.tools.specs();
+            let mut request_messages = messages.clone();
+            if mode.is_plan() {
+                tools.retain(|spec| !matches!(spec.name.as_str(), "patch_file" | "create_file" | "exec" | "spawn_agent" | "spawn_agents"));
+                request_messages.push(ChatMessage::user(
+                    "[plan mode is active: read-only. Investigate with read, record the plan with the todo tool, present it, and wait for the user to switch out of plan mode.]"
+                ));
+            }
             let request = ChatRequest {
-                messages: messages.clone(),
-                tools: self.tools.specs(),
+                messages: request_messages,
+                tools,
             };
             let mut attempts = 0usize;
 
@@ -669,7 +746,18 @@ impl Agent {
                 )
                 .await?;
 
-                let execution = if call.name == "ask_user" {                    match self
+                let execution = if self.current_mode().is_plan()
+                    && matches!(call.name.as_str(), "spawn_agent" | "spawn_agents")
+                {
+                    ToolExecution::Done(ToolOutcome {
+                        output: format!(
+                            "refused: plan mode is read-only, so `{}` cannot run; present the plan with the todo tool and ask the user to switch out of plan mode",
+                            call.name
+                        ),
+                        is_error: true,
+                    })
+                } else if call.name == "ask_user" {
+                    match self
                         .request_answer(call, &arguments, commands, events)
                         .await?
                     {
@@ -799,7 +887,7 @@ impl Agent {
                         }
                     }
                 } else {
-                    match decide(self.config.mode, &call.name, &arguments).await {
+                    match decide(self.current_mode(), &call.name, &arguments).await {
                         Decision::Allow => {
                             execute_with_cancel(&self.tools, call, commands, queued, events).await?
                         }
@@ -929,6 +1017,9 @@ impl Agent {
                     },
                 )
                 .await?;
+                if call.name == "todo" && !outcome.is_error {
+                    emit(events, AgentEvent::TodosUpdated { lines: self.tools.todo_lines() }).await?;
+                }
                 pruner.record(call, &arguments, &outcome.output, outcome.is_error);
                 push_message(
                     messages,
@@ -1163,6 +1254,29 @@ impl Agent {
                 Some(UserCommand::Approve { .. }) => {
                     emit(events, AgentEvent::Error("approval id mismatch".into())).await?;
                 }
+                Some(UserCommand::SetPermissionMode(mode)) => {
+                    self.mode
+                        .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                    emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                    // The pending call may no longer be allowed under the
+                    // new mode (for example switching to Plan).
+                    match decide(mode, &call.name, arguments).await {
+                        Decision::Allow => return Ok(Approval::Allow),
+                        Decision::Reject(reason) => {
+                            return Ok(Approval::Deny(Some(reason)));
+                        }
+                        Decision::AskUser | Decision::AskApprover => {}
+                    }
+                }
+                Some(UserCommand::ShowTodos) => {
+                    let lines = self.tools.todo_lines();
+                    let text = if lines.is_empty() {
+                        "todo list is empty".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    emit(events, AgentEvent::Notice(text)).await?;
+                }
                 Some(UserCommand::Prompt(_))
                 | Some(UserCommand::Compact)
                 | Some(UserCommand::Undo)
@@ -1233,10 +1347,25 @@ impl Agent {
                 Some(UserCommand::Answer { .. }) => {
                     emit(events, AgentEvent::Error("question id mismatch".into())).await?;
                 }
+                Some(UserCommand::SetPermissionMode(mode)) => {
+                    self.mode
+                        .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                    emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                }
+                Some(UserCommand::ShowTodos) => {
+                    let lines = self.tools.todo_lines();
+                    let text = if lines.is_empty() {
+                        "todo list is empty".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    emit(events, AgentEvent::Notice(text)).await?;
+                }
                 Some(UserCommand::Prompt(_))
                 | Some(UserCommand::Compact)
                 | Some(UserCommand::Undo)
                 | Some(UserCommand::Approve { .. }) => {
+                    emit(
                         events,
                         AgentEvent::Error("question pending; answer first".into()),
                     )
@@ -1284,7 +1413,7 @@ impl Agent {
         subagent::run(
             self.provider.clone(),
             &self.tools,
-            self.config.mode,
+            self.current_mode(),
             &name,
             task,
             readonly,
@@ -1352,7 +1481,7 @@ impl Agent {
         for (index, (name, task, readonly)) in specs.iter().enumerate() {
             let provider = self.provider.clone();
             let tools = self.tools.clone();
-            let mode = self.config.mode;
+            let mode = self.current_mode();
             let events = events.clone();
             let name = format!("{name}-{index}");
             let task = task.clone();
@@ -1361,11 +1490,14 @@ impl Agent {
                 let result =
                     subagent::run_detached(provider, tools, mode, name.clone(), task, readonly, events)
                         .await;
-                (name, result)
+                (index, name, result)
             });
         }
 
-        let mut merged: Vec<String> = Vec::new();
+        // Slot reports by their task index so merged output follows the
+        // requested task order, not the order in which tasks happen to finish.
+        let mut reports: std::collections::BTreeMap<usize, String> =
+            std::collections::BTreeMap::new();
         let mut usage = Usage::default();
         let mut abandoned = 0usize;
         let outcome = loop {
@@ -1374,29 +1506,35 @@ impl Agent {
                 command = commands.recv() => {
                     match command {
                         Some(UserCommand::Cancel) => {
-                            batch.abort_all();
+                            batch.shutdown().await;
                             break ParallelOutcome::Cancelled;
                         }
                         Some(UserCommand::Quit) => {
-                            batch.abort_all();
+                            batch.shutdown().await;
                             break ParallelOutcome::Quit;
                         }
-                        Some(other) => queued.push_back(other),
+                        Some(other) => {
+                            if let Some(other) =
+                                self.apply_inline_command(other, events).await?
+                            {
+                                queued.push_back(other);
+                            }
+                        }
                         None => return Err(AgentError::CommandClosed),
                     }
                 }
                 finished_task = batch.join_next() => {
                     match finished_task {
-                        Some(Ok((name, Ok(subagent::SubagentResult::Report { outcome, usage: part })))) => {
+                        Some(Ok((index, name, Ok(subagent::SubagentResult::Report { outcome, usage: part })))) => {
                             usage = usage.merge(part);
-                            merged.push(format!("== {name} ==\n{}", outcome.output));
+                            reports.insert(index, format!("== {name} ==\n{}", outcome.output));
                         }
                         // Aborted or errored tasks simply do not report.
                         Some(_) => abandoned += 1,
                         None => {}
                     }
                     if batch.is_empty() {
-                        if merged.is_empty() {
+                        if reports.is_empty() {
                             break if abandoned > 0 {
                                 ParallelOutcome::Cancelled
                             } else {
@@ -1406,7 +1544,7 @@ impl Agent {
                             };
                         }
                         break ParallelOutcome::Reports {
-                            text: merged.join("\n\n"),
+                            text: reports.into_values().collect::<Vec<_>>().join("\n\n"),
                             usage,
                         };
                     }
@@ -1458,6 +1596,12 @@ struct PartialCall {
     arguments: String,
 }
 
+/// Fallback ids for providers that omit tool-call ids. The per-stream delta
+/// index restarts at zero each step, so it cannot be used directly without
+/// colliding with earlier calls in the persisted history.
+static NEXT_FALLBACK_CALL_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 fn assemble_calls(partials: BTreeMap<usize, PartialCall>) -> Result<Vec<ToolCall>, String> {
     partials
         .into_iter()
@@ -1467,7 +1611,11 @@ fn assemble_calls(partials: BTreeMap<usize, PartialCall>) -> Result<Vec<ToolCall
             }
             Ok(ToolCall {
                 id: if partial.id.is_empty() {
-                    format!("call_{index}")
+                    format!(
+                        "call_{}",
+                        NEXT_FALLBACK_CALL_ID
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    )
                 } else {
                     partial.id
                 },

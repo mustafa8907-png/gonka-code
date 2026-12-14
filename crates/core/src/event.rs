@@ -54,6 +54,11 @@ pub enum AgentEvent {
     /// A `/undo` restored the newest checkpoint. `paths` are the
     /// workspace-relative files that were restored or removed.
     Undone { paths: Vec<String> },
+    /// Permission mode changed (e.g. via /plan or Shift+Tab). The UI should
+    /// mirror it so its own cycling stays in sync with the agent.
+    PermissionModeChanged { mode: crate::permissions::PermissionMode },
+    /// The todo list changed. `lines` is the rendered list (may be empty).
+    TodosUpdated { lines: Vec<String> },
     /// A non-fatal status message (for example a retry notice).
     Notice(String),
     /// A non-fatal agent/provider error.
@@ -80,6 +85,10 @@ pub enum UserCommand {
     Compact,
     /// Restore the newest on-disk checkpoint of the last file edit.
     Undo,
+    /// Switch the permission mode for the rest of the session.
+    SetPermissionMode(crate::permissions::PermissionMode),
+    /// Show the current todo list back to the client as a notice payload.
+    ShowTodos,
     Approve {
         id: String,
         allowed: bool,

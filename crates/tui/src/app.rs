@@ -47,6 +47,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/skills", "List discovered workspace skills"),
     ("/compact", "Compact the conversation"),
     ("/undo", "Undo the last file edit"),
+    ("/plan", "Switch to read-only plan mode"),
+    ("/todos", "Show the working task list"),
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
@@ -62,7 +64,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Send the message, Shift+Enter adds a newline"),
     ("/", "Browse commands"),
     ("?", "Show this list"),
-    ("Shift+Tab", "Switch permission mode (Default / Accept Edits)"),
+    ("Shift+Tab", "Switch permission mode (Ask / Plan / Accept Edits / Auto / YOLO)"),
     ("PgUp PgDn", "Scroll the transcript, or use the mouse wheel"),
     ("Click Ctrl+t", "Expand a tool or thinking block"),
     ("Esc Esc", "Stop the model while it is working"),
@@ -228,6 +230,8 @@ pub enum Action {
     ConnectProvider(Connection),
     ResumeSession(String),
     SetThinking(Option<ThinkingEffort>),
+    SetPermissionMode(PermissionMode),
+    ShowTodos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +652,26 @@ impl App {
                 )));
                 self.follow_tail = true;
             }
+            AgentEvent::PermissionModeChanged { mode } => {
+                self.seal_streams();
+                self.auto_approve_session = false;
+                self.permission_mode = mode;
+                self.entries.push(ChatEntry::Notice(format!(
+                    "permission mode: {}",
+                    mode.label()
+                )));
+                self.follow_tail = true;
+            }
+            AgentEvent::TodosUpdated { lines } => {
+                self.seal_streams();
+                let text = if lines.is_empty() {
+                    "todo list is empty".to_string()
+                } else {
+                    lines.join("\n")
+                };
+                self.entries.push(ChatEntry::Notice(text));
+                self.follow_tail = true;
+            }
             AgentEvent::Compacted { summary, removed } => {
                 self.seal_streams();
                 self.entries.push(ChatEntry::Pruned { removed, summary });
@@ -697,7 +721,12 @@ impl App {
         // edits the draft as usual.
         if let Some(question) = self.pending_question.take() {
             if let KeyCode::Char(digit) = code {
-                if let Some(index) = digit.to_digit(10).map(|d| d as usize - 1).filter(|i| *i < question.options.len() && digit != '0') {
+                if let Some(index) = digit
+                    .to_digit(10)
+                    .and_then(|d| d.checked_sub(1))
+                    .map(|d| d as usize)
+                    .filter(|i| *i < question.options.len())
+                {
                     return Action::Answer {
                         id: question.id,
                         text: question.options[index].clone(),
@@ -713,10 +742,17 @@ impl App {
             if code == KeyCode::Esc {
                 return Action::Cancel;
             }
+            // While the agent waits for an answer, keep editing the draft but
+            // do not let global shortcuts (BackTab mode changes, slash-menu
+            // commands) swallow the text as a command.
+            if code == KeyCode::BackTab {
+                self.pending_question = Some(question);
+                return Action::None;
+            }
             self.pending_question = Some(question);
         }
 
-        if self.slash_menu_visible() {
+        if self.pending_question.is_none() && self.slash_menu_visible() {
             match code {
                 KeyCode::Up => {
                     self.slash_selected = self.slash_selected.saturating_sub(1);
@@ -795,7 +831,7 @@ impl App {
             }
             KeyCode::BackTab => {
                 self.cycle_permission_mode();
-                Action::None
+                Action::SetPermissionMode(self.permission_mode)
             }
             // `?` opens the shortcuts only while the prompt is empty; once
             // there is a draft it is an ordinary character.
@@ -872,6 +908,11 @@ impl App {
     /// choices; Enter confirms. Choosing "Deny for a reason" switches the
     /// panel into a small text editor.
     fn handle_approval_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Action {
+        // Ctrl/Alt chords are not approval choices; letting them match here
+        // would make Ctrl+A approve for the session, Ctrl+N deny, and so on.
+        if modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT) {
+            return Action::None;
+        }
         if let Some(reason) = self.approval_reason.as_mut() {
             match code {
                 KeyCode::Enter if !modifiers.contains(KeyModifiers::SHIFT) => {
@@ -1072,9 +1113,13 @@ impl App {
     }
 
     pub fn finish_model_fetch(&mut self, result: Result<Vec<String>, String>) {
-        let Some(Overlay::Models(ModelModal::Loading { connection })) = self.overlay.take() else {
+        // Only clear the overlay when it is still the matching loading state;
+        // taking it first would close Providers/Shortcuts on a stale result.
+        let Some(Overlay::Models(ModelModal::Loading { connection })) = &self.overlay else {
             return;
         };
+        let connection = connection.clone();
+        self.overlay = None;
         match result {
             Ok(models) => {
                 self.overlay = Some(Overlay::Models(ModelModal::Models {
@@ -1153,11 +1198,20 @@ impl App {
             self.slash_dismissed = true;
             return Action::None;
         }
+        // While a modal (or the question panel) is open, ignore click targets
+        // rendered underneath it instead of toggling a transcript block.
+        let modal_active = self.overlay.is_some() || self.pending_question.is_some();
         let Some(target) = self
             .click_targets
             .iter()
             .rev()
-            .find(|target| target.rect.contains(position))
+            .find(|target| {
+                target.rect.contains(position)
+                    && (!modal_active
+                        || self
+                            .modal_area
+                            .contains((target.rect.x, target.rect.y).into()))
+            })
         else {
             return Action::None;
         };
@@ -1356,6 +1410,7 @@ impl App {
         }
         match self.permission_mode {
             PermissionMode::Ask => Color::Gray,
+            PermissionMode::Plan => Color::Rgb(96, 165, 250),
             PermissionMode::AcceptEdits => Color::White,
             PermissionMode::Auto => Color::Gray,
             PermissionMode::Yolo => Color::White,
@@ -1676,7 +1731,11 @@ impl App {
         }
     }
 
-    fn edit_form_input(input: &mut InputEditor, code: KeyCode) -> bool {
+    fn edit_form_input(input: &mut InputEditor, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        // Control/Alt chords edit the field's navigation, never its text.
+        if modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT) {
+            return true;
+        }
         match code {
             KeyCode::Char(character) => {
                 input.insert(character);
@@ -1714,7 +1773,7 @@ impl App {
         &mut self,
         modal: ModelModal,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
     ) -> (Option<Overlay>, Action) {
         match modal {
             ModelModal::Providers { mut selected } => {
@@ -1794,7 +1853,7 @@ impl App {
                 )
             }
             ModelModal::ProviderName { kind, mut input } => {
-                if Self::edit_form_input(&mut input, code) {
+                if Self::edit_form_input(&mut input, code, modifiers) {
                     return (Some(Overlay::Models(ModelModal::ProviderName { kind, input })), Action::None);
                 }
                 match code {
@@ -1820,7 +1879,7 @@ impl App {
                 }
             }
             ModelModal::BaseUrl { kind, name, mut input } => {
-                if Self::edit_form_input(&mut input, code) {
+                if Self::edit_form_input(&mut input, code, modifiers) {
                     return (Some(Overlay::Models(ModelModal::BaseUrl { kind, name, input })), Action::None);
                 }
                 match code {
@@ -1857,7 +1916,7 @@ impl App {
                 mut input,
                 error: _,
             } => {
-                if Self::edit_form_input(&mut input, code) {
+                if Self::edit_form_input(&mut input, code, modifiers) {
                     return (
                         Some(Overlay::Models(ModelModal::ApiKey {
                             kind,
@@ -1949,7 +2008,7 @@ impl App {
                 error,
             } => {
                 if manual {
-                    if Self::edit_form_input(&mut manual_input, code) {
+                    if Self::edit_form_input(&mut manual_input, code, modifiers) {
                         return (
                             Some(Overlay::Models(ModelModal::Models {
                                 connection,
@@ -2678,7 +2737,7 @@ fn render_tool_compact(
                 .arguments
                 .get("end")
                 .and_then(Value::as_u64)
-                .unwrap_or(start + 199);
+                .unwrap_or_else(|| start.saturating_add(199));
             lines.push(Line::from(Span::styled(
                 format!("› {} read {path}:{start}-{end}{}", tool_mark(tool), tool_time(tool)),
                 line_style(selected, TOOL),
@@ -2723,10 +2782,24 @@ fn render_tool_compact(
                 format!("› {} patch_file {path}{}", tool_mark(tool), tool_time(tool)),
                 line_style(selected, TOOL),
             )));
-            let search = string_argument(&tool.arguments, "search");
-            let replace = string_argument(&tool.arguments, "replace");
-            if let (Some(search), Some(replace)) = (search, replace) {
-                push_diff_block(lines, &search, &replace, width, indent, false, 6);
+            let mut pairs: Vec<(&str, &str)> = Vec::new();
+            if let Some(patches) = tool.arguments.get("patches").and_then(Value::as_array) {
+                for patch in patches {
+                    if let (Some(search), Some(replace)) = (
+                        string_argument(patch, "search"),
+                        string_argument(patch, "replace"),
+                    ) {
+                        pairs.push((search, replace));
+                    }
+                }
+            } else if let (Some(search), Some(replace)) = (
+                string_argument(&tool.arguments, "search"),
+                string_argument(&tool.arguments, "replace"),
+            ) {
+                pairs.push((search, replace));
+            }
+            for (search, replace) in pairs {
+                push_diff_block(lines, search, replace, width, indent, false, 6);
             }
             push_compact_status(lines, tool, width, indent);
         }
@@ -2838,7 +2911,7 @@ fn render_read_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usi
         .arguments
         .get("end")
         .and_then(Value::as_u64)
-        .unwrap_or(start + 199);
+        .unwrap_or_else(|| start.saturating_add(199));
     let title = format!("{} read {path}:{start}-{end}{}", tool_mark(tool), tool_time(tool));
     lines.push(border_line(width, &title, '┌', '┐', color));
     if let Some(output) = &tool.output {
@@ -2980,7 +3053,7 @@ fn tool_summary(name: &str, arguments: &Value) -> String {
             let end = arguments
                 .get("end")
                 .and_then(Value::as_u64)
-                .unwrap_or(start + 199);
+                .unwrap_or_else(|| start.saturating_add(199));
             format!("{path}:{start}-{end}")
         }
         "patch_file" | "create_file" => string_argument(arguments, "path").unwrap_or("?").to_string(),
@@ -3817,8 +3890,13 @@ mod tests {
     #[test]
     fn shift_tab_cycles_permission_modes() {
         let mut app = App::new("mock", "mock", 0, None);
-        assert_eq!(app.permission_hint(), "Ask Shift+Tab to Accept Edits");
+        assert_eq!(app.permission_hint(), "Ask Shift+Tab to Plan");
         assert!(!app.auto_approves("patch_file"));
+
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.permission_hint(), "Plan Shift+Tab to Accept Edits");
+        assert!(!app.auto_approves("patch_file"));
+        assert!(!app.auto_approves("exec"));
 
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
         assert_eq!(app.permission_hint(), "Accept Edits Shift+Tab to Auto");

@@ -3,9 +3,9 @@ use std::{env, path::PathBuf, sync::Arc, time::Duration};
 use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEventKind};
 use futures_util::StreamExt;
 use gonka_core::{
-    Agent, AgentConfig, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing, RepoMap,
-    Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
-    DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
+    Agent, AgentConfig, AgentError, AgentEvent, ChatMessage, LlmProvider, PermissionMode, Pricing,
+    RepoMap, Session, SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider,
+    UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
@@ -22,6 +22,8 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /sessions   list and resume saved sessions\n\
   /compact    summarize and compact the conversation\n\
   /undo       undo the last file edit\n\
+  /plan       switch to read-only plan mode (Shift+Tab cycles modes)\n\
+  /todos      show the working task list\n\
   /help       show this help\n\
   /model      connect a provider and choose a model\n\
   /update     check for and install the latest release\n\
@@ -86,7 +88,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => {
             eprintln!("error: {error}\n");
             print_help();
-            return Ok(());
+            std::process::exit(2);
         }
     };
 
@@ -179,7 +181,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let thinking_effort = connection
         .as_ref()
         .and_then(|connection| connection.thinking_effort);
-    let agent = spawn_agent(&config, provider, session.clone(), history_for_agent);
+    let agent = spawn_agent(&config, provider, session.clone(), history_for_agent)?;
     let (update_tx, mut update_rx) = mpsc::channel::<UpdateEvent>(4);
     let mut runtime = Runtime {
         workspace,
@@ -193,6 +195,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut app = App::new(provider_name, provider_model, repo_map_tokens, session_id);
+    app.permission_mode = options.mode;
     app.session_title = runtime
         .session
         .as_ref()
@@ -402,6 +405,18 @@ async fn handle_action(
                 .await?;
         }
         Action::Scroll(delta) => app.scroll_chat(delta),
+        Action::SetPermissionMode(mode) => {
+            app.auto_approve_session = false;
+            app.permission_mode = mode;
+            runtime
+                .agent
+                .command_tx
+                .send(UserCommand::SetPermissionMode(mode))
+                .await?;
+        }
+        Action::ShowTodos => {
+            runtime.agent.command_tx.send(UserCommand::ShowTodos).await?;
+        }
         Action::FetchModels(connection) => {
             let tx = fetch_tx.clone();
             tokio::spawn(async move {
@@ -511,6 +526,18 @@ async fn submit_command(
         "/undo" => {
             runtime.agent.command_tx.send(UserCommand::Undo).await?;
         }
+        "/plan" => {
+            app.auto_approve_session = false;
+            app.permission_mode = PermissionMode::Plan;
+            runtime
+                .agent
+                .command_tx
+                .send(UserCommand::SetPermissionMode(PermissionMode::Plan))
+                .await?;
+        }
+        "/todos" => {
+            runtime.agent.command_tx.send(UserCommand::ShowTodos).await?;
+        }
         other if other.starts_with('/') => {
             app.push_notice("unknown command; type /help");
         }
@@ -605,7 +632,9 @@ async fn switch_provider(
             .as_ref()
             .map(|session| session.messages())
             .transpose()?
-            .unwrap_or_default()
+            // Without a transcript, keep the visible conversation in the new
+            // agent's context instead of silently wiping it.
+            .unwrap_or_else(|| app.visible_history())
     };
     if preserve_chat {
         app.finalize_streaming();
@@ -616,6 +645,15 @@ async fn switch_provider(
     let saved = connection.clone();
     restart_agent(app, runtime, Some(connection), session, history, !matches!(kind, SwitchKind::Thinking)).await?;
     if preserve_chat {
+        // Thinking effort lives in the saved connection; persist it even when
+        // the visible chat and footer stay untouched.
+        if let Err(error) = saved.save_global() {
+            app.set_footer(
+                format!("thinking effort changed, but could not be saved: {error}"),
+                FooterTone::Error,
+                Some(Duration::from_secs(12)),
+            );
+        }
         return Ok(());
     }
     if let Err(error) = saved.save_global() {
@@ -657,12 +695,15 @@ async fn restart_agent(
 
     let _ = runtime.agent.command_tx.send(UserCommand::Quit).await;
     runtime.agent.task.abort();
+    // A respawn (new session, resume, provider/model switch) must keep the
+    // permission mode the user currently sees in the UI.
+    runtime.config.mode = app.permission_mode;
     runtime.agent = spawn_agent(
         &runtime.config,
         provider,
         session.clone(),
         history_for_agent,
-    );
+    )?;
     runtime.session = session;
     runtime.connection = connection;
     app.set_provider(provider_name, provider_model, session_id);
@@ -683,8 +724,8 @@ fn spawn_agent(
     provider: Arc<dyn LlmProvider>,
     session: Option<Session>,
     history: Vec<ChatMessage>,
-) -> AgentHandle {
-    let agent = Agent::new(provider, config.clone()).expect("agent configuration must be valid");
+) -> Result<AgentHandle, AgentError> {
+    let agent = Agent::new(provider, config.clone())?;
     let (command_tx, command_rx) = mpsc::channel::<UserCommand>(32);
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
     let task = tokio::spawn(async move {
@@ -695,11 +736,11 @@ fn spawn_agent(
             eprintln!("[agent stopped] {error}");
         }
     });
-    AgentHandle {
+    Ok(AgentHandle {
         command_tx,
         event_rx,
         task,
-    }
+    })
 }
 
 fn start_update(app: &mut App, runtime: &mut Runtime, update_tx: &mpsc::Sender<UpdateEvent>) {
@@ -781,6 +822,9 @@ fn parse_args() -> Result<Options, String> {
                 index += 1;
                 let value = arguments.get(index).ok_or("--mode needs a value")?;
                 options.mode = PermissionMode::parse(value)?;
+                // The last flag wins: `--yes --mode ask` must not keep the
+                // session-wide auto-approval that `--yes` enabled.
+                options.auto_approve = false;
             }
             "--resume" => options.resume = true,
             "--no-session" => options.session = false,
@@ -800,10 +844,10 @@ fn print_help() {
     println!(
         "Gonka Code TUI\n\
          \n\
-         usage: gonka [--mode ask|accept-edits|auto|yolo] [--yes] [--resume] [--no-session] [--upgrade]\n\
+         usage: gonka [--mode ask|plan|accept-edits|auto|yolo] [--yes] [--resume] [--no-session] [--upgrade]\n\
          \n\
          --upgrade     install the latest release, then exit\n\
-         --mode        permission mode: ask (default), accept-edits (edits run\n\
+         --mode        permission mode: ask (default), plan (read-only), accept-edits (edits run\n\
                        unasked, commands are approved), auto (approver agent,\n\
                        falls back to ask), yolo (everything unasked)\n\
          --yes         shorthand for --mode yolo\n\
@@ -827,7 +871,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /undo, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );

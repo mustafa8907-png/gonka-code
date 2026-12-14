@@ -236,6 +236,9 @@ fn is_source_file(path: &Path) -> bool {
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    // Keep this list in sync with `extract_symbols`: collecting files whose
+    // extension has no extractor only consumes the file/byte caps and can
+    // crowd supported sources out of the map.
     matches!(
         extension.as_str(),
         "rs" | "py"
@@ -247,20 +250,6 @@ fn is_source_file(path: &Path) -> bool {
             | "ts"
             | "tsx"
             | "go"
-            | "java"
-            | "kt"
-            | "kts"
-            | "c"
-            | "h"
-            | "cc"
-            | "cpp"
-            | "hpp"
-            | "cs"
-            | "rb"
-            | "php"
-            | "swift"
-            | "scala"
-            | "lua"
     )
 }
 

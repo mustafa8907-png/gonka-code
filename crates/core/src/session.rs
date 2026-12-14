@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::ChatMessage;
+use crate::llm::{ChatMessage, Role};
 
 pub const COMPACTED_SUMMARY_PREFIX: &str = "Conversation summary (compacted):\n";
 
@@ -47,8 +47,9 @@ impl Session {
     }
 
     pub fn append(&self, record: &SessionRecord) -> io::Result<()> {
-        let line = serde_json::to_string(record)
+        let mut line = serde_json::to_string(record)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        line.push('\n');
         // Created lazily here, not by `create()`: a session only materialises
         // once something is actually recorded in it.
         if let Some(parent) = self.path.parent() {
@@ -57,9 +58,20 @@ impl Session {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .open(&self.path)?;
+        // A crash mid-write can leave one partial trailing line. Terminate it
+        // before appending, otherwise the next record is concatenated onto
+        // the fragment and both lines are lost when the transcript is read.
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n")?;
+            }
+        }
         file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
         file.flush()?;
         Ok(())
     }
@@ -129,8 +141,59 @@ impl Session {
                 }
             }
         }
-        Ok(messages)
+        Ok(repair_tool_history(messages))
     }
+}
+
+/// Rebuilds a valid tool-call/tool-result pairing after loading a transcript.
+///
+/// A crash can persist an assistant message with `tool_calls` but no matching
+/// tool results. Strict providers reject such history on the next request, so
+/// synthesize an "interrupted" result for every missing id and drop orphan
+/// results that no assistant message requested.
+fn repair_tool_history(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut repaired: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut expected: Vec<String> = Vec::new();
+
+    fn flush_missing(repaired: &mut Vec<ChatMessage>, expected: &mut Vec<String>) {
+        for id in expected.drain(..) {
+            repaired.push(ChatMessage::tool(
+                id,
+                "interrupted: the session was closed before this tool returned a result",
+            ));
+        }
+    }
+
+    for message in messages {
+        match message.role {
+            Role::Tool => {
+                let Some(id) = message.tool_call_id.clone() else {
+                    continue;
+                };
+                if let Some(index) = expected.iter().position(|expected| expected == &id) {
+                    expected.remove(index);
+                    repaired.push(message);
+                }
+                // Orphan results are dropped: no assistant message requested
+                // them, and replaying them makes providers reject the turn.
+            }
+            Role::Assistant => {
+                flush_missing(&mut repaired, &mut expected);
+                expected = message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.id.clone())
+                    .collect();
+                repaired.push(message);
+            }
+            _ => {
+                flush_missing(&mut repaired, &mut expected);
+                repaired.push(message);
+            }
+        }
+    }
+    flush_missing(&mut repaired, &mut expected);
+    repaired
 }
 
 /// A lightweight session row for pickers: stable id, the model-written title
