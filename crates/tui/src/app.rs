@@ -31,10 +31,26 @@ const TOOL: Color = Color::White;
 const THINKING: Color = Color::Gray;
 const WARNING: Color = Color::Gray;
 const ERROR: Color = Color::White;
+/// Subtle accent for Gonka Code's own copy (branding, notices, onboarding),
+/// so our text reads as ours without breaking the monochrome terminal theme.
+pub const OUR_TEXT: Color = Color::Rgb(164, 198, 228);
 /// Bullet in front of informational and warning lines.
-pub const NOTICE: Color = Color::White;
+pub const NOTICE: Color = OUR_TEXT;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Pondering chip phrases, rotated every three seconds.
+pub const PONDERING_PHRASES: [&str; 5] = [
+    "Pondering",
+    "Reasoning",
+    "Reflecting",
+    "Musing",
+    "Thinking",
+];
+/// The TUI ticker runs every 120 ms, so 25 frames is the 3 second rotation.
+const PONDERING_PERIOD_FRAMES: u64 = 25;
+/// Type the phrase across the first part of each window, then hold it.
+const PONDERING_TYPING_FRAMES: u64 = 12;
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 
@@ -52,6 +68,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
+    ("/disconnect", "Remove the saved provider connection"),
     ("/update", "Check for and install the latest Gonka Code release"),
     ("/thinking", "Select thinking effort"),
     ("/effort", "Select thinking effort"),
@@ -139,6 +156,7 @@ pub enum ClickAction {
     Command(&'static str),
     Provider(usize),
     Broker(usize),
+    Welcome(usize),
     Model(usize),
     Session(usize),
     Thinking(usize),
@@ -169,6 +187,13 @@ pub enum Overlay {
     Inspector(String),
     /// Key reference opened with `?`.
     Shortcuts,
+    /// Startup onboarding shown when no provider is connected yet.
+    Welcome(WelcomeModal),
+}
+
+#[derive(Debug, Clone)]
+pub struct WelcomeModal {
+    pub selected: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +256,7 @@ pub enum Action {
     Scroll(i32),
     FetchModels(Connection),
     ConnectProvider(Connection),
+    DisconnectProvider,
     ResumeSession(String),
     SetThinking(Option<ThinkingEffort>),
     SetPermissionMode(PermissionMode),
@@ -1107,6 +1133,10 @@ impl App {
         self.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0 }));
     }
 
+    pub fn open_welcome(&mut self) {
+        self.overlay = Some(Overlay::Welcome(WelcomeModal { selected: 0 }));
+    }
+
     pub fn start_model_fetch(&mut self, connection: Connection) {
         self.overlay = Some(Overlay::Models(ModelModal::Loading { connection }));
     }
@@ -1261,6 +1291,12 @@ impl App {
                 }
                 self.activate_overlay(KeyCode::Enter)
             }
+            ClickAction::Welcome(index) => {
+                if let Some(Overlay::Welcome(modal)) = &mut self.overlay {
+                    modal.selected = index;
+                }
+                self.activate_overlay(KeyCode::Enter)
+            }
             ClickAction::Model(index) => {
                 if let Some(Overlay::Models(ModelModal::Models {
                     selected,
@@ -1374,6 +1410,7 @@ impl App {
             }
             Overlay::Sessions(modal) => step(&mut modal.selected, modal.entries.len()),
             Overlay::Thinking(modal) => step(&mut modal.selected, 4),
+            Overlay::Welcome(modal) => step(&mut modal.selected, 3),
             _ => {}
         }
     }
@@ -1491,6 +1528,26 @@ impl App {
     /// arrived: the "pondering" window shown as its own chip.
     pub fn is_pondering(&self) -> bool {
         self.busy && matches!(self.entries.last(), Some(ChatEntry::User(_)))
+    }
+
+    /// The visible Pondering label: rotates through five phrases every three
+    /// seconds and types each phrase out character by character.
+    pub fn pondering_label(&self) -> String {
+        let frame = self.animation_frame;
+        let phrase_index =
+            (frame / PONDERING_PERIOD_FRAMES) as usize % PONDERING_PHRASES.len();
+        let phrase = PONDERING_PHRASES[phrase_index];
+        let phase = frame % PONDERING_PERIOD_FRAMES;
+        let characters: Vec<char> = phrase.chars().collect();
+        let visible = if phase >= PONDERING_TYPING_FRAMES {
+            characters.len()
+        } else {
+            let typed = ((phase + 1) * characters.len() as u64)
+                .div_ceil(PONDERING_TYPING_FRAMES)
+                .max(1) as usize;
+            typed.min(characters.len())
+        };
+        characters[..visible].iter().collect()
     }
 
     #[cfg(test)]
@@ -1625,7 +1682,7 @@ impl App {
                     lines.push(border_line(width, "", '└', '┘', WARNING));
                 }
                 ChatEntry::Notice(text) => {
-                    push_bulleted(&mut lines, text, width, NOTICE, Style::default().fg(TEXT));
+                    push_bulleted(&mut lines, text, width, NOTICE, Style::default().fg(OUR_TEXT));
                 }
                 ChatEntry::Error(text) => {
                     push_bulleted(&mut lines, text, width, ERROR, Style::default().fg(ERROR));
@@ -1638,11 +1695,12 @@ impl App {
                 lines.push(Line::from(""));
             }
             let mut spans = vec![Span::styled("› ", Style::default().fg(BORDER))];
-            let title = "Pondering";
+            let title = self.pondering_label();
+            let count = title.chars().count().max(1);
             for (index, character) in title.chars().enumerate() {
                 spans.push(Span::styled(
                     character.to_string(),
-                    wave_style(index, title.len(), self.animation_frame),
+                    wave_style(index, count, self.animation_frame),
                 ));
             }
             spans.push(Span::styled(
@@ -1696,6 +1754,28 @@ impl App {
                 KeyCode::Esc => (None, Action::None),
                 _ => (Some(Overlay::Shortcuts), Action::None),
             },
+            Overlay::Welcome(mut modal) => {
+                match code {
+                    KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                    KeyCode::Down => modal.selected = (modal.selected + 1).min(2),
+                    KeyCode::Enter => {
+                        return match modal.selected {
+                            0 => (
+                                Some(Overlay::Models(ModelModal::Brokers { selected: 0 })),
+                                Action::None,
+                            ),
+                            1 => (
+                                Some(Overlay::Models(ModelModal::Providers { selected: 0 })),
+                                Action::None,
+                            ),
+                            _ => (None, Action::None),
+                        };
+                    }
+                    KeyCode::Esc => return (None, Action::None),
+                    _ => {}
+                }
+                (Some(Overlay::Welcome(modal)), Action::None)
+            }
             Overlay::Inspector(id) => match code {
                 KeyCode::Up | KeyCode::PageUp => {
                     self.scroll_inspector(-3);
@@ -1796,6 +1876,9 @@ impl App {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => {
                         selected = (selected + 1).min(ProviderKind::ALL.len() - 1);
+                    }
+                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                        return (None, Action::DisconnectProvider);
                     }
                     KeyCode::Enter => {
                         let kind = ProviderKind::ALL[selected];
@@ -3217,6 +3300,9 @@ mod tests {
     fn pondering_chip_shows_before_thinking_then_hands_over() {
         let mut app = App::new("mock", "mock", 0, None);
         app.push_user("plan the parser".into());
+        // Frame 0 starts typing the first phrase; once typed it reads in full.
+        assert!(app.pondering_label().starts_with('P'));
+        app.animation_frame = 11;
         let lines = app.chat_lines(60);
         assert!(lines.iter().any(|line| line_text(line).contains("Pondering")));
 
@@ -3230,6 +3316,59 @@ mod tests {
         assert!(app.entries.last().is_some_and(|entry| {
             matches!(entry, ChatEntry::Assistant { streaming: true, .. })
         }));
+    }
+
+    #[test]
+    fn pondering_rotates_five_phrases_with_typing() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.push_user("plan the parser".into());
+        assert_eq!(PONDERING_PHRASES.len(), 5);
+        for (index, phrase) in PONDERING_PHRASES.iter().enumerate() {
+            app.animation_frame = index as u64 * PONDERING_PERIOD_FRAMES + 11;
+            assert_eq!(app.pondering_label(), *phrase);
+        }
+        app.animation_frame = 0;
+        assert_eq!(app.pondering_label().chars().count(), 1);
+        app.animation_frame = 3;
+        assert!(app.pondering_label().chars().count() > 1);
+        assert!(app.pondering_label().chars().count() < "Pondering".chars().count());
+    }
+
+    #[test]
+    fn welcome_overlay_offers_broker_and_provider_paths() {
+        let mut app = App::new("not connected", "mock", 0, None);
+        app.open_welcome();
+        assert!(matches!(app.overlay, Some(Overlay::Welcome(_))));
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Brokers { selected: 0 }))
+        ));
+
+        app.open_welcome();
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Providers { selected: 0 }))
+        ));
+
+        app.open_welcome();
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn provider_picker_d_removes_the_saved_provider() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_models();
+        assert_eq!(
+            app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE),
+            Action::DisconnectProvider
+        );
+        assert!(app.overlay.is_none());
     }
 
     #[test]

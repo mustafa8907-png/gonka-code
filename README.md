@@ -40,6 +40,8 @@ Inside the TUI run `/model`, choose **Gonka brokers**, pick a broker, and paste 
 
 Brokers are independent operators: pricing, billing, models and limits are set by each broker, so check their site before going live.
 
+When Gonka Code starts without a saved provider it opens a short onboarding panel: **Choose a Gonka broker**, **Use another provider**, or **Skip for now**. To remove the saved connection later, run `/disconnect` (or press `d` in the provider picker); the saved `provider.json` is deleted and the onboarding panel returns.
+
 ### Environment variables
 
 The official Gonka quickstart variables work out of the box:

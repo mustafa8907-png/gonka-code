@@ -27,6 +27,7 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /todos      show the working task list\n\
   /help       show this help\n\
   /model      connect a provider and choose a model\n\
+  /disconnect remove the saved provider connection\n\
   /update     check for and install the latest release\n\
   /thinking   select thinking effort (Auto/Low/Medium/High)\n\
   /effort     alias for /thinking\n\
@@ -116,8 +117,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         None => {
             connection_notice = Some(
-                "No provider connected. Run /model to connect Claude, ChatGPT, Gemini or an OpenAI-compatible endpoint."
-                    .into(),
+                "No provider connected. Choose a Gonka-compatible broker with /model.".into(),
             );
             Arc::new(UnconfiguredProvider::new())
         }
@@ -231,6 +231,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     app.push_notice("Gonka Code ready. Type / for commands, ? for shortcuts.");
+    if runtime.connection.is_none() {
+        app.open_welcome();
+    }
     app.context_window = runtime.config.context_window;
 
     let startup_update = update_tx.clone();
@@ -446,6 +449,9 @@ async fn handle_action(
         Action::ConnectProvider(connection) => {
             switch_provider(app, runtime, connection, SwitchKind::FullReset).await?;
         }
+        Action::DisconnectProvider => {
+            disconnect_provider(app, runtime).await?;
+        }
         Action::ResumeSession(id) => {
             resume_session(app, runtime, &id).await?;
         }
@@ -492,6 +498,7 @@ async fn submit_command(
         // Always reachable so a new provider (including a custom
         // OpenAI-compatible endpoint) can be connected while one is active.
         "/models" => app.open_models(),
+        "/disconnect" | "/remove-provider" => disconnect_provider(app, runtime).await?,
         "/thinking" | "/effort" => app.open_thinking(),
         "/update" => start_update(app, runtime, update_tx),
         "/sessions" => {
@@ -675,6 +682,47 @@ async fn switch_provider(
         );
     }
     app.push_notice("provider/model connected");
+    Ok(())
+}
+
+async fn disconnect_provider(
+    app: &mut App,
+    runtime: &mut Runtime,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let removed = Connection::remove_saved(&runtime.workspace);
+    let history = match runtime.session.as_ref() {
+        Some(session) => session.messages()?,
+        None => app.visible_history(),
+    };
+    let session = runtime.session.clone();
+    app.reset_chat();
+    restart_agent(app, runtime, None, session, history, true).await?;
+    app.open_welcome();
+    match removed {
+        Ok(true) => {
+            app.push_notice("provider removed; choose a broker to connect again");
+            app.set_footer(
+                "Provider removed",
+                FooterTone::Success,
+                Some(Duration::from_secs(5)),
+            );
+        }
+        Ok(false) => {
+            app.push_notice("provider disconnected; choose a broker to connect");
+            app.set_footer(
+                "Provider disconnected",
+                FooterTone::Success,
+                Some(Duration::from_secs(5)),
+            );
+        }
+        Err(error) => {
+            app.set_footer(
+                format!("provider disconnected, but the saved file could not be removed: {error}"),
+                FooterTone::Error,
+                Some(Duration::from_secs(12)),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -883,7 +931,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /update, /thinking, /effort, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );

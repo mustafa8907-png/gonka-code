@@ -15,7 +15,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     app::{
         approval_preview, effort_color, App, ClickAction, ClickTarget, FooterTone, ModelModal,
-        Overlay, PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT,
+        Overlay, PRODUCT_NAME, SHORTCUTS, SLASH_COMMANDS, ACCENT, OUR_TEXT,
     },
     input::InputEditor,
     providers::{ProviderKind, GONKA_BROKERS},
@@ -179,7 +179,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Paragraph::new(Line::from(vec![
                 Span::styled(
                     format!("{PRODUCT_NAME} CLI"),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(OUR_TEXT).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!(" v{}", env!("CARGO_PKG_VERSION")),
@@ -239,7 +239,7 @@ fn render_header_compact(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Span::styled("▌", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
             Span::styled(
                 format!(" {PRODUCT_NAME} CLI v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                Style::default().fg(OUR_TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(
@@ -512,6 +512,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Sessions(modal)) => 1 + modal.entries.len().max(1) as u16 * 2 + 1,
             Some(Overlay::Thinking(_)) => 1 + 4 + 1,
             Some(Overlay::Shortcuts) => 1 + SHORTCUTS.len() as u16 + 1,
+            Some(Overlay::Welcome(_)) => 1 + 1 + 2 + 1 + 3 + 1,
             Some(Overlay::Inspector(_)) => 1 + app.render_inspector(60).len().max(1) as u16 + 1,
             None => 5,
         };
@@ -569,6 +570,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Some(Overlay::Sessions(modal)) => render_sessions(frame, inner, app, modal),
         Some(Overlay::Thinking(modal)) => render_thinking(frame, inner, app, modal.selected),
         Some(Overlay::Shortcuts) => render_shortcuts(frame, inner),
+        Some(Overlay::Welcome(modal)) => render_welcome(frame, inner, app, modal.selected),
         Some(Overlay::Inspector(_)) => render_inspector(frame, inner, app),
         None => {}
     }
@@ -631,7 +633,7 @@ fn render_provider_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, sele
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[3]);
     push_list_targets(app, chunks[3], 0, ProviderKind::ALL.len(), ClickAction::Provider);
-    render_footer_line(frame, chunks[4], "↑/↓ select · Enter continue · Esc close");
+    render_footer_line(frame, chunks[4], "↑/↓ select · Enter continue · d remove saved · Esc close");
 }
 
 fn render_broker_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
@@ -999,11 +1001,65 @@ fn render_form(
 fn render_title(frame: &mut Frame<'_>, area: Rect, title: &str) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(title, Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+            Span::styled(title, Style::default().fg(OUR_TEXT).add_modifier(Modifier::BOLD)),
             Span::styled("  Esc close", Style::default().fg(DIM)),
         ])),
         area,
     );
+}
+
+fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    render_title(frame, chunks[0], "Welcome to Gonka Code");
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                "Connect a Gonka-compatible broker to start coding.",
+                Style::default().fg(OUR_TEXT).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "Pick a Gonka Network broker, paste its API key, and Gonka Code fetches the live model list.",
+                Style::default().fg(DIM),
+            )),
+        ])
+        .wrap(Wrap { trim: true }),
+        chunks[2],
+    );
+    let options = [
+        ("Choose a Gonka broker", "Connect through the Gonka Network directory"),
+        ("Use another provider", "Claude, ChatGPT, Gemini or an OpenAI-compatible endpoint"),
+        ("Skip for now", "Continue without a provider; /model connects later"),
+    ];
+    let lines: Vec<Line<'_>> = options
+        .iter()
+        .enumerate()
+        .map(|(index, (label, detail))| {
+            let active = index == selected;
+            Line::from(vec![
+                Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("{label:<22}"),
+                    Style::default()
+                        .fg(if active { ACCENT } else { TEXT })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*detail, Style::default().fg(DIM)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), chunks[4]);
+    push_list_targets(app, chunks[4], 0, options.len(), ClickAction::Welcome);
+    render_footer_line(frame, chunks[5], "↑/↓ select · Enter continue · Esc skip");
 }
 
 fn render_footer_line(frame: &mut Frame<'_>, area: Rect, text: &str) {

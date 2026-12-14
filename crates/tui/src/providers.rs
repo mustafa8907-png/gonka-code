@@ -259,6 +259,14 @@ impl Connection {
         self.save_to(&gonka_core::paths::provider_path())
     }
 
+    /// Removes the saved provider settings, both the global file and any
+    /// legacy per-workspace copy. Returns true when a file was removed.
+    pub fn remove_saved(workspace: &Path) -> Result<bool, String> {
+        let global = remove_file_if_exists(&gonka_core::paths::provider_path())?;
+        let legacy = remove_file_if_exists(&gonka_core::paths::legacy_provider_path(workspace))?;
+        Ok(global || legacy)
+    }
+
     fn load_file(path: &Path) -> Option<Self> {
         let json = fs::read_to_string(path).ok()?;
         serde_json::from_str(&json).ok()
@@ -454,6 +462,14 @@ impl Connection {
             return Err("provider returned no models".into());
         }
         Ok(models)
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool, String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -699,6 +715,25 @@ mod tests {
         connection.kind = ProviderKind::OpenAiCompat;
         connection.base_url = "http://localhost:1234/v1/".into();
         assert_eq!(connection.models_url(), "http://localhost:1234/v1/models");
+    }
+
+    #[test]
+    fn removes_saved_provider_settings() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "gonka-code-provider-remove-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("provider.json");
+        fs::write(&file, "{}").unwrap();
+        assert!(remove_file_if_exists(&file).unwrap());
+        assert!(!remove_file_if_exists(&file).unwrap());
+        assert!(!file.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
