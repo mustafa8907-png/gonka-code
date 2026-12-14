@@ -175,13 +175,16 @@ impl ToolRegistry {
         if !root.is_dir() {
             return Err(format!("workspace is not a directory: {}", root.display()));
         }
+        // Build the checkpoint store before `root` is moved into the struct
+        // below, otherwise the later `&root` would borrow a moved value.
+        let checkpoints = CheckpointStore::for_workspace(&root);
         Ok(Self {
             root,
             max_output_chars: MAX_OUTPUT_CHARS,
             exec_timeout: EXEC_TIMEOUT,
             skills_summary: None,
             shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            checkpoints: CheckpointStore::for_workspace(&root),
+            checkpoints,
             todos: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
