@@ -2454,7 +2454,7 @@ mod tests {
             .unwrap();
         seen.extend(until_done(&mut events).await);
 
-        assert!(has_tool_result(&seen, "ok", false));
+        assert!(has_tool_result(&seen, "ok (1 patch applied to a.txt)", false));
         assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "y");
 
         commands.send(UserCommand::Quit).await.unwrap();
@@ -2532,7 +2532,7 @@ mod tests {
             .unwrap();
         let seen = until_done(&mut events).await;
 
-        assert!(has_tool_result(&seen, "ok", false));
+        assert!(has_tool_result(&seen, "ok (1 patch applied to a.txt)", false));
         assert!(!seen
             .iter()
             .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));
@@ -2594,7 +2594,7 @@ mod tests {
             .unwrap();
         let seen = until_done(&mut events).await;
 
-        assert!(has_tool_result(&seen, "ok", false));
+        assert!(has_tool_result(&seen, "ok (1 patch applied to a.txt)", false));
         assert!(!seen
             .iter()
             .any(|event| matches!(event, AgentEvent::ApprovalRequired { .. })));

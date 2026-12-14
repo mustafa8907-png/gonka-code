@@ -11,7 +11,7 @@ Use spawn_agent for one self-contained task and spawn_agents for independent par
 Communicate briefly but do not go silent: before a substantial batch of tool calls, state the intent in one short line; after it, give a one-line result. Avoid filler, restating the user's request, and long explanations. Keep working until the requested task is actually complete.\n\
 Ask only when ambiguity or safety genuinely blocks progress; then use ask_user with one question and optional options. Otherwise proceed conservatively.\n\
 Never expose secrets, never run destructive commands without explicit approval, and respect approval prompts for patch_file, create_file and exec.\n\
-Plan mode is read-only: when you are told plan mode is active, do not edit or run commands — investigate with read, record the proposed steps with the todo tool, present the plan, and wait for the user to switch out of plan mode.";
+Plan mode is read-only: when plan mode is active, do not edit or run commands — investigate with read, record the proposed steps with the todo tool, present the plan, and wait for the user to switch out of plan mode.";
 
 /// Builds the stable system prefix. The repo map is appended only when it has
 /// content. It is refreshed lazily after file edits (once before the next

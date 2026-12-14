@@ -196,8 +196,13 @@ impl CheckpointStore {
         } else {
             path.to_path_buf()
         };
+        // A not-yet-existing path (e.g. create_file) cannot be canonicalized,
+        // so it stays in raw form while `root` is canonical. On Windows
+        // canonicalize yields a verbatim `\\?\` path that the raw path never
+        // matches, so fall back to the raw workspace prefix as well.
         absolute
             .strip_prefix(&root)
+            .or_else(|_| absolute.strip_prefix(&self.workspace))
             .ok()
             .map(|relative| relative.to_string_lossy().replace('\\', "/"))
             .filter(|relative| !relative.is_empty())
