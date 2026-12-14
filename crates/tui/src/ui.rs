@@ -65,9 +65,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let input_height = app.input_line_count().clamp(1, 3) as u16;
     let footer = app.footer_status();
     let approval = app.pending_approval.clone();
+    let question = app.pending_question.clone();
     let approval_height = approval
         .as_ref()
         .map(|request| approval_panel_height(request, app, area.height))
+        .unwrap_or(0);
+    let question_height = question
+        .as_ref()
+        .map(|request| question_panel_height(request, app, area))
         .unwrap_or(0);
     let todo_max = if compact { 3 } else { 6 };
     let todo_panel_height = if app.todos_open && !app.todo_lines.is_empty() {
@@ -83,6 +88,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if approval.is_some() {
         constraints.push(Constraint::Length(approval_height)); // inline approval
+    }
+    if question.is_some() {
+        constraints.push(Constraint::Length(question_height)); // inline question
     }
     if todo_panel_height > 0 {
         constraints.push(Constraint::Length(todo_panel_height)); // pinned todos
@@ -124,6 +132,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         render_approval_inline(frame, chunks[index], request, app);
         index += 1;
     }
+    if let Some(request) = question.as_ref() {
+        render_question_inline(frame, chunks[index], request, app);
+        index += 1;
+    }
     if todo_panel_height > 0 {
         render_todos_panel(frame, chunks[index], app, todo_max);
         index += 1;
@@ -143,19 +155,16 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     index += 1;
     render_context_row(frame, chunks[index], app);
 
-    if app.overlay.is_some() || app.pending_question.is_some() {
+    if app.overlay.is_some() {
         dim_backdrop(frame);
     }
-    if app.slash_menu_visible() {
+    if app.pending_question.is_none() && app.slash_menu_visible() {
         render_slash_menu(frame, input_area, app);
-    } else if app.mention_menu_visible() {
+    } else if app.pending_question.is_none() && app.mention_menu_visible() {
         render_mention_menu(frame, input_area, app);
     }
     if app.overlay.is_some() {
         render_overlay(frame, area, app);
-    }
-    if let Some(request) = app.pending_question.clone() {
-        render_question(frame, area, &request, app);
     }
 }
 
@@ -359,7 +368,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             )),
             Rect { x: text_area.x + 1, width: text_area.width.saturating_sub(1), ..area },
         );
-        if app.overlay.is_none() && app.pending_approval.is_none() {
+        if app.overlay.is_none() && app.pending_approval.is_none() && app.pending_question.is_none() {
             frame.set_cursor_position((text_area.x, text_area.y));
         }
         return;
@@ -1805,56 +1814,95 @@ fn render_approval_inline(
     );
 }
 
-/// Modal for a pending `ask_user` question: the question, numbered options,
-/// and a hint that typed text is also accepted.
-fn render_question(frame: &mut Frame<'_>, area: Rect, request: &crate::app::QuestionRequest, app: &mut App) {
-    let mut lines: Vec<String> = vec![request.question.clone(), String::new()];
-    for (index, option) in request.options.iter().enumerate() {
-        lines.push(format!("{}. {option}", index + 1));
-    }
-    if !request.options.is_empty() {
-        lines.push(String::new());
-    }
-    lines.push("type an answer or a number · Enter sends · Esc stops".into());
+fn question_text_rows(request: &crate::app::QuestionRequest, width: u16) -> u16 {
+    request.question.lines().map(|line| line.width().max(1).div_ceil(width.saturating_sub(2).max(1) as usize))
+        .sum::<usize>().clamp(1, 3) as u16
+}
 
-    // Account for wrapping: a long question or option occupies more than one
-    // inner row, so size the modal to the wrapped height instead of clipping it.
-    let modal_width = ((area.width as u32 * 76 / 100) as u16).min(area.width).max(10);
-    let inner_width = modal_width.saturating_sub(4).max(1) as usize;
-    let wrapped_lines: usize = lines
-        .iter()
-        .map(|line| {
-            let width = line.width();
-            if width == 0 {
-                1
-            } else {
-                width.div_ceil(inner_width)
-            }
-        })
-        .sum();
-    let modal = centered_rect(area, 76, wrapped_lines as u16 + 4);
-    app.modal_area = modal;
-    frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(ACCENT))
-        .padding(Padding::new(2, 2, 1, 1));
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-    let text: Vec<Line<'_>> = lines
-        .iter()
-        .map(|line| {
-            let style = if line.starts_with("type an answer") {
-                Style::default().fg(DIM)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            Line::from(Span::styled(line.clone(), style))
-        })
-        .collect();
+fn question_panel_height(request: &crate::app::QuestionRequest, app: &App, area: Rect) -> u16 {
+    let rows = question_text_rows(request, area.width);
+    let content = if app.question_answer.is_some() {
+        rows + 4 // title, question, label, editor, hint
+    } else {
+        rows + 3 + request.options.len().min(7) as u16 // options + custom answer
+    };
+    content.min((area.height / 2).max(4))
+}
+
+/// Inline question panel directly above the composer, matching the approval
+/// panel: the transcript remains visible and the answer has its own editor.
+fn render_question_inline(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    request: &crate::app::QuestionRequest,
+    app: &mut App,
+) {
+    if area.height == 0 {
+        return;
+    }
     frame.render_widget(
-        Paragraph::new(text).wrap(Wrap { trim: false }),
-        inner,
+        Paragraph::new(" Question required ")
+            .style(Style::default().fg(LIGHT_BLUE).add_modifier(Modifier::BOLD)),
+        Rect { height: 1, ..area },
+    );
+    let question_rows = question_text_rows(request, area.width).min(area.height.saturating_sub(2));
+    frame.render_widget(
+        Paragraph::new(request.question.as_str()).wrap(Wrap { trim: false })
+            .style(Style::default().fg(TEXT)),
+        Rect { x: area.x.saturating_add(2), y: area.y + 1, width: area.width.saturating_sub(2), height: question_rows },
+    );
+    let choices_y = area.y + 1 + question_rows;
+    if let Some(answer) = app.question_answer.as_mut() {
+        if choices_y + 2 < area.bottom() {
+            frame.render_widget(
+                Paragraph::new("Write an answer:").style(Style::default().fg(YELLOW)),
+                Rect { x: area.x + 1, y: choices_y, width: area.width.saturating_sub(1), height: 1 },
+            );
+            let editor_area = Rect { x: area.x + 2, y: choices_y + 1, width: area.width.saturating_sub(2), height: 1 };
+            let viewport = answer.viewport(1, editor_area.width.max(1) as usize);
+            frame.render_widget(
+                Paragraph::new(viewport.lines.join("\n")).style(Style::default().fg(TEXT)),
+                editor_area,
+            );
+            frame.set_cursor_position((editor_area.x + viewport.cursor.0, editor_area.y));
+        }
+        let hint = if request.options.is_empty() {
+            "Enter send · Esc stop"
+        } else {
+            "Enter send · Esc back to choices"
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(DIM)),
+            Rect { y: area.bottom().saturating_sub(1), height: 1, ..area },
+        );
+        return;
+    }
+
+    let visible = area.bottom().saturating_sub(choices_y + 1) as usize;
+    let total = request.options.len() + 1; // the last choice is free text
+    let first = app.question_selected.saturating_sub(visible.saturating_sub(1));
+    for index in first..(first + visible).min(total) {
+        let label = if index == request.options.len() {
+            "Write an answer…".to_string()
+        } else {
+            format!("{}. {}", index + 1, request.options[index])
+        };
+        let selected = index == app.question_selected;
+        let marker = if selected { "> " } else { "  " };
+        let text = truncate_with_ellipsis(&format!("{marker}{label}"), area.width as usize);
+        let style = if selected {
+            Style::default().fg(LIGHT_BLUE).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let rect = Rect { x: area.x, y: choices_y + (index - first) as u16, width: area.width, height: 1 };
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        app.click_targets.push(ClickTarget { rect, action: ClickAction::Question { choice: index } });
+    }
+    frame.render_widget(
+        Paragraph::new(truncate_with_ellipsis("↑/↓ select · Enter confirm · 1-9 choose · Esc stop", area.width as usize))
+            .style(Style::default().fg(DIM)),
+        Rect { y: area.bottom().saturating_sub(1), height: 1, ..area },
     );
 }
 
@@ -2118,6 +2166,59 @@ mod tests {
         assert!(text.contains("mock • "), "context row missing");
         assert!(text.contains("ctx"), "context bar missing");
         assert!(text.contains("/tmp/demo"), "working directory missing");
+    }
+
+    #[test]
+    fn question_renders_inline_above_composer_and_accepts_clicks() {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(gonka_core::AgentEvent::QuestionRequired {
+            id: "q1".into(),
+            question: "Which path should I use?".into(),
+            options: vec!["first".into(), "second".into()],
+        });
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Question required"), "question title missing:\n{text}");
+        assert!(text.contains("Which path should I use?"), "question missing:\n{text}");
+        assert!(text.contains("Write an answer"), "custom answer missing:\n{text}");
+        assert_eq!(app.modal_area, Rect::default(), "question must not be a modal");
+        let target = app.click_targets.iter().find(|target| {
+            matches!(target.action, ClickAction::Question { choice: 1 })
+        }).expect("option is clickable").rect;
+        assert!(target.y > 6 && target.y < 20, "question is above the composer");
+        let custom = app.click_targets.iter().find(|target| {
+            matches!(target.action, ClickAction::Question { choice: 2 })
+        }).expect("custom answer is clickable").rect;
+        assert_eq!(app.handle_mouse_click(custom.x, custom.y), crate::app::Action::None);
+        draw_once(&mut terminal, &mut app);
+        assert!(buffer_text(&terminal).contains("Write an answer:"));
+        assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), crate::app::Action::None);
+        draw_once(&mut terminal, &mut app);
+        let target = app.click_targets.iter().find(|target| {
+            matches!(target.action, ClickAction::Question { choice: 1 })
+        }).expect("option remains clickable").rect;
+        assert_eq!(app.handle_mouse_click(target.x, target.y),
+            crate::app::Action::Answer { id: "q1".into(), text: "second".into() });
+    }
+
+    #[test]
+    fn long_question_options_keep_the_selection_visible() {
+        let backend = TestBackend::new(50, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(gonka_core::AgentEvent::QuestionRequired {
+            id: "q1".into(),
+            question: "Which option?".into(),
+            options: (0..15).map(|n| format!("answer {n}")).collect(),
+        });
+        app.question_selected = 15;
+        draw_once(&mut terminal, &mut app);
+        assert!(buffer_text(&terminal).contains("Write an answer"));
+        assert!(app.click_targets.iter().any(|target| {
+            matches!(target.action, ClickAction::Question { choice: 15 })
+        }));
     }
 
     #[test]

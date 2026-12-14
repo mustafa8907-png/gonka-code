@@ -44,6 +44,7 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   Click a tool/thinking block, or press Ctrl+t, to expand it.\n\
   Press Esc once, then Esc again, to stop the active model.\n\
   Approvals: ↑/↓ picks Allow, Allow for this session, Deny or Deny for a reason.\n\
+  Questions: ↑/↓ picks an option or Write an answer; Enter confirms.\n\
   Ctrl+C, or Esc on an empty prompt, exits Gonka Code.";
 
 #[derive(Debug, Clone, Copy)]

@@ -99,7 +99,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Y", "Copy the last reply or the focused block"),
     ("@ in prompt", "Mention a workspace file"),
     ("Esc Esc", "Stop the model while it is working"),
-    ("↑ ↓ Enter", "Pick an approval: allow, allow session, deny, deny with reason"),
+    ("↑ ↓ Enter", "Pick an approval or question answer; typing starts a custom answer"),
     ("Esc Ctrl+C", "Leave Gonka Code; Esc backs out one screen at a time"),
 ];
 
@@ -180,6 +180,7 @@ pub enum ClickAction {
     Catalogue(usize),
     Thinking(usize),
     Approval { choice: usize },
+    Question { choice: usize },
     CloseOverlay,
     /// The `? for shortcuts` hint in the transcript footer.
     OpenShortcuts,
@@ -381,6 +382,10 @@ pub struct App {
     pub approval_selected: usize,
     /// When set, the user is typing a reason for denying the pending call.
     pub approval_reason: Option<InputEditor>,
+    /// Selected option (or the final "Write an answer" row) in the inline question panel.
+    pub question_selected: usize,
+    /// Separate from the composer draft, so a question never consumes an unsent message.
+    pub question_answer: Option<InputEditor>,
     pub overlay: Option<Overlay>,
     pub permission_mode: PermissionMode,
     pub auto_approve_session: bool,
@@ -618,6 +623,8 @@ impl App {
             pending_question: None,
             approval_selected: 0,
             approval_reason: None,
+            question_selected: 0,
+            question_answer: None,
             overlay: None,
             permission_mode: PermissionMode::Ask,
             auto_approve_session: false,
@@ -764,6 +771,8 @@ impl App {
         self.pending_question = None;
         self.approval_selected = 0;
         self.approval_reason = None;
+        self.question_selected = 0;
+        self.question_answer = None;
         self.stop_armed = false;
         self.stop_deadline = None;
     }
@@ -781,6 +790,8 @@ impl App {
         self.pending_question = None;
         self.approval_selected = 0;
         self.approval_reason = None;
+        self.question_selected = 0;
+        self.question_answer = None;
         self.busy = false;
         self.follow_tail = true;
         self.chat_scroll = 0;
@@ -921,20 +932,17 @@ impl App {
             } => {
                 self.seal_streams();
                 self.busy = true;
-                self.pending_question = Some(QuestionRequest {
-                    id,
-                    question: question.clone(),
-                    options: options.clone(),
-                });
+                self.question_selected = 0;
+                self.question_answer = if options.is_empty() {
+                    Some(InputEditor::default())
+                } else {
+                    None
+                };
+                // Keep the full question in the transcript if it is longer than
+                // the inline panel's preview, and as a record after answering.
                 self.entries.push(ChatEntry::Notice(format!("? {question}")));
-                for (index, option) in options.iter().enumerate() {
-                    self.entries
-                        .push(ChatEntry::Notice(format!("  {}. {option}", index + 1)));
-                }
-                self.entries.push(ChatEntry::Notice(
-                    "type an answer or a number, Enter sends; Esc stops".into(),
-                ));
                 self.follow_tail = true;
+                self.pending_question = Some(QuestionRequest { id, question, options });
             }
             AgentEvent::SubagentStarted { name } => {
                 self.seal_streams();
@@ -1049,40 +1057,8 @@ impl App {
             return self.handle_approval_key(code, modifiers);
         }
 
-        // While a question is pending: a number picks an option, typed text
-        // plus Enter answers freely, Esc stops the turn. Everything else
-        // edits the draft as usual.
-        if let Some(question) = self.pending_question.take() {
-            if let KeyCode::Char(digit) = code {
-                if let Some(index) = digit
-                    .to_digit(10)
-                    .and_then(|d| d.checked_sub(1))
-                    .map(|d| d as usize)
-                    .filter(|i| *i < question.options.len())
-                {
-                    return Action::Answer {
-                        id: question.id,
-                        text: question.options[index].clone(),
-                    };
-                }
-            }
-            if code == KeyCode::Enter && !modifiers.contains(KeyModifiers::SHIFT) {
-                return Action::Answer {
-                    id: question.id,
-                    text: self.input.take(),
-                };
-            }
-            if code == KeyCode::Esc {
-                return Action::Cancel;
-            }
-            // While the agent waits for an answer, keep editing the draft but
-            // do not let global shortcuts (BackTab mode changes, slash-menu
-            // commands) swallow the text as a command.
-            if code == KeyCode::BackTab {
-                self.pending_question = Some(question);
-                return Action::None;
-            }
-            self.pending_question = Some(question);
+        if self.pending_question.is_some() {
+            return self.handle_question_key(code, modifiers);
         }
 
         if self.pending_question.is_none() && self.slash_menu_visible() {
@@ -1330,6 +1306,103 @@ impl App {
             KeyCode::Esc => self.confirm_approval(2),
             _ => Action::None,
         }
+    }
+
+    /// Questions use the same inline selection flow as approvals. Typing a
+    /// non-numeric character starts a separate free-text editor immediately.
+    fn handle_question_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Action {
+        if modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT) {
+            return Action::None;
+        }
+        if let Some(answer) = self.question_answer.as_mut() {
+            match code {
+                KeyCode::Enter if !modifiers.contains(KeyModifiers::SHIFT) => {
+                    if !answer.text().trim().is_empty() {
+                        return self.confirm_question(self.question_selected);
+                    }
+                }
+                KeyCode::Esc => {
+                    if self.pending_question.as_ref().is_some_and(|q| !q.options.is_empty()) {
+                        self.question_answer = None;
+                    } else {
+                        self.pending_question = None;
+                        self.question_answer = None;
+                        return Action::Cancel;
+                    }
+                }
+                KeyCode::Char(character) => answer.insert(character),
+                KeyCode::Backspace => answer.backspace(),
+                KeyCode::Delete => answer.delete(),
+                KeyCode::Left => answer.move_left(),
+                KeyCode::Right => answer.move_right(),
+                KeyCode::Up => answer.move_up(),
+                KeyCode::Down => answer.move_down(),
+                KeyCode::Home => answer.home(),
+                KeyCode::End => answer.end(),
+                _ => {}
+            }
+            return Action::None;
+        }
+        let count = self.pending_question.as_ref().map_or(0, |q| q.options.len());
+        match code {
+            KeyCode::Up | KeyCode::Left => {
+                self.question_selected = self.question_selected.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Down | KeyCode::Right => {
+                self.question_selected = (self.question_selected + 1).min(count);
+                Action::None
+            }
+            KeyCode::Enter => self.confirm_question(self.question_selected),
+            KeyCode::Char(digit) if digit.is_ascii_digit() => {
+                let index = digit.to_digit(10).unwrap_or(0) as usize;
+                if (1..=count).contains(&index) {
+                    self.confirm_question(index - 1)
+                } else {
+                    self.question_selected = count;
+                    self.question_answer = Some(InputEditor::from_text(digit.to_string()));
+                    Action::None
+                }
+            }
+            KeyCode::Char(character) => {
+                self.question_selected = count;
+                self.question_answer = Some(InputEditor::from_text(character.to_string()));
+                Action::None
+            }
+            KeyCode::Esc => {
+                self.pending_question = None;
+                self.question_selected = 0;
+                Action::Cancel
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn confirm_question(&mut self, choice: usize) -> Action {
+        let Some(question) = self.pending_question.as_ref() else {
+            return Action::None;
+        };
+        if choice < question.options.len() && self.question_answer.is_none() {
+            let text = question.options[choice].clone();
+            let id = question.id.clone();
+            self.pending_question = None;
+            self.question_selected = 0;
+            return Action::Answer { id, text };
+        }
+        if let Some(answer) = self.question_answer.as_ref() {
+            let text = answer.text();
+            if !text.trim().is_empty() {
+                let id = question.id.clone();
+                self.pending_question = None;
+                self.question_answer = None;
+                self.question_selected = 0;
+                return Action::Answer { id, text };
+            }
+        } else {
+            self.question_selected = question.options.len();
+            self.question_answer = Some(InputEditor::default());
+        }
+        Action::None
     }
 
     fn confirm_approval(&mut self, choice: usize) -> Action {
@@ -1681,7 +1754,19 @@ impl App {
             }
             return;
         }
-        if self.pending_approval.is_some() || self.pending_question.is_some() {
+        if self.pending_question.is_some() {
+            if self.question_answer.is_none() {
+                self.question_selected = self.pending_question.as_ref().map_or(0, |q| q.options.len());
+                self.question_answer = Some(InputEditor::default());
+            }
+            if let Some(answer) = self.question_answer.as_mut() {
+                for character in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                    answer.insert(character);
+                }
+            }
+            return;
+        }
+        if self.pending_approval.is_some() {
             return;
         }
         for character in text.chars() {
@@ -1693,6 +1778,17 @@ impl App {
 
     pub fn handle_mouse_click(&mut self, x: u16, y: u16) -> Action {
         let position = (x, y).into();
+        if self.pending_question.is_some() && self.overlay.is_none() {
+            let choice = self.click_targets.iter().rev().find_map(|target| {
+                if target.rect.contains(position) {
+                    if let ClickAction::Question { choice } = &target.action {
+                        return Some(*choice);
+                    }
+                }
+                None
+            });
+            return choice.map_or(Action::None, |choice| self.confirm_question(choice));
+        }
         if self.overlay.is_some() && !self.modal_area.contains(position) {
             self.overlay = None;
             return Action::None;
@@ -1701,9 +1797,8 @@ impl App {
             self.slash_dismissed = true;
             return Action::None;
         }
-        // While a modal (or the question panel) is open, ignore click targets
-        // rendered underneath it instead of toggling a transcript block.
-        let modal_active = self.overlay.is_some() || self.pending_question.is_some();
+        // While a modal is open, ignore click targets rendered underneath it.
+        let modal_active = self.overlay.is_some();
         let Some(target) = self
             .click_targets
             .iter()
@@ -1807,6 +1902,7 @@ impl App {
                 self.activate_overlay(KeyCode::Enter)
             }
             ClickAction::Approval { choice } => self.confirm_approval(choice),
+            ClickAction::Question { choice } => self.confirm_question(choice),
         }
     }
 
@@ -1993,7 +2089,7 @@ impl App {
             return format!("approval required{cost}");
         }
         if self.pending_question.is_some() {
-            return format!("question pending — type an answer{cost}");
+            return format!("question pending — select or write an answer{cost}");
         }
         if self.busy {
             return format!("{} working{cost}", self.spinner());
@@ -4979,6 +5075,59 @@ mod tests {
                 text: "because".into()
             }
         );
+    }
+
+    #[test]
+    fn question_panel_selects_options_and_keeps_composer_draft() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.input = InputEditor::from_text("unfinished draft");
+        app.handle_event(AgentEvent::QuestionRequired {
+            id: "q1".into(),
+            question: "Which file?".into(),
+            options: vec!["a.rs".into(), "b.rs".into()],
+        });
+        assert_eq!(app.handle_key(KeyCode::Down, KeyModifiers::NONE), Action::None);
+        assert_eq!(app.question_selected, 1);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::Answer { id: "q1".into(), text: "b.rs".into() }
+        );
+        assert_eq!(app.input.text(), "unfinished draft");
+        assert!(app.pending_question.is_none());
+
+        app.handle_event(AgentEvent::QuestionRequired {
+            id: "q2".into(),
+            question: "Why?".into(),
+            options: vec!["yes".into()],
+        });
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.handle_key(KeyCode::Enter, KeyModifiers::NONE), Action::None);
+        assert!(app.question_answer.is_some());
+        assert_eq!(app.handle_key(KeyCode::Enter, KeyModifiers::NONE), Action::None);
+        app.handle_paste("because it works");
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::Answer { id: "q2".into(), text: "because it works".into() }
+        );
+        assert_eq!(app.input.text(), "unfinished draft");
+    }
+
+    #[test]
+    fn question_editor_escape_returns_to_choices_and_blocks_shortcuts() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::QuestionRequired {
+            id: "q1".into(),
+            question: "Continue?".into(),
+            options: vec!["yes".into(), "no".into()],
+        });
+        assert_eq!(app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE), Action::None);
+        assert_eq!(app.question_answer.as_ref().unwrap().text(), "n");
+        assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::None);
+        assert!(app.question_answer.is_none());
+        assert_eq!(app.handle_key(KeyCode::BackTab, KeyModifiers::NONE), Action::None);
+        assert_eq!(app.permission_mode, PermissionMode::Ask);
+        assert_eq!(app.handle_key(KeyCode::Esc, KeyModifiers::NONE), Action::Cancel);
+        assert!(app.pending_question.is_none());
     }
 
     #[test]
