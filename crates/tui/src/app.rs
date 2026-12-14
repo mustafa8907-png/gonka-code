@@ -676,6 +676,20 @@ impl App {
                 self.seal_streams();
                 self.entries.push(ChatEntry::Pruned { removed, summary });
             }
+            AgentEvent::AutoCompacting { percent } => {
+                self.set_footer(
+                    format!("context compaction… {percent}%"),
+                    FooterTone::Working,
+                    Some(Duration::from_secs(30)),
+                );
+            }
+            AgentEvent::AutoCompacted { removed } => {
+                self.set_footer(
+                    format!("context compaction: {removed} messages summarized"),
+                    FooterTone::Info,
+                    Some(Duration::from_secs(5)),
+                );
+            }
             AgentEvent::SessionTitled { title } => {
                 self.session_title = Some(title.clone());
                 self.entries

@@ -131,6 +131,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         env_usize("GONKA_PRUNE_AFTER_TURNS", config.prune_after_turns)?.max(1);
     config.prune_min_chars = env_usize("GONKA_PRUNE_MIN_CHARS", config.prune_min_chars)?;
     config.repo_map_tokens = env_usize("GONKA_REPO_MAP_TOKENS", config.repo_map_tokens)?;
+    config.context_window = env_usize("GONKA_CONTEXT_WINDOW", config.context_window)?;
     let input_price = env_f64("GONKA_INPUT_PRICE", 0.0)?;
     let output_price = env_f64("GONKA_OUTPUT_PRICE", 0.0)?;
     config.pricing = Pricing {
@@ -226,7 +227,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     app.push_notice("Gonka Code ready. Type / for commands, ? for shortcuts.");
-    app.context_window = env_usize("GONKA_CONTEXT_WINDOW", app.context_window)?;
+    app.context_window = runtime.config.context_window;
 
     let startup_update = update_tx.clone();
     tokio::spawn(async move {

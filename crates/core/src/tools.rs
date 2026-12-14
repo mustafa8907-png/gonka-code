@@ -273,6 +273,35 @@ Max 400 lines per call; truncated output names the next range."
                 }),
             },
             ToolSpec {
+                name: "grep".into(),
+                description: "Search file contents for a literal substring (not a regex) and return matching lines as 'path:line: text'. Args: pattern; path (file or directory, default workspace root); include (file-name glob such as '*.rs'). Read-only, so it runs without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" },
+                        "include": { "type": "string" }
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "glob".into(),
+                description: "List workspace files whose relative path matches a glob; '*' and '?' stay inside one path segment, '**' spans segments. Args: pattern (e.g. 'src/**/*.rs'); path (directory, default workspace root). Read-only, so it runs without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" }
+                    },
+                    "required": ["pattern"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
                 name: "patch_file".into(),
                 description: "Replace one or more unique exact substrings in an existing file. \
 Args: path; patches (array of {search, replace} — each search must match exactly once in the \
@@ -446,6 +475,8 @@ their labeled reports are returned together."
             // `read_lines` is kept as an alias so resumed sessions replaying
             // older transcripts still execute those calls.
             "read" | "read_lines" => self.read(&arguments).await,
+            "grep" => self.grep(&arguments).await,
+            "glob" => self.glob(&arguments).await,
             "patch_file" => self.patch_file(&arguments).await,
             "create_file" => self.create_file(&arguments).await,
             "exec" => self.exec(&arguments, progress).await,
@@ -572,6 +603,85 @@ their labeled reports are returned together."
             output.push_str(&rows.join("\n"));
         }
         Ok(output)
+    }
+
+    /// Root for a search: the `path` argument resolved inside the workspace,
+    /// or the workspace itself.
+    async fn search_root(&self, arguments: &Value) -> Result<PathBuf, String> {
+        match arguments.get("path").and_then(Value::as_str) {
+            Some(raw) => self.resolve(raw).await,
+            None => Ok(self.root.clone()),
+        }
+    }
+
+    /// Workspace-relative path with `/` separators, as shown to the model.
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
+    async fn grep(&self, arguments: &Value) -> Result<String, String> {
+        let pattern = required_str(arguments, "pattern")?;
+        let root = self.search_root(arguments).await?;
+        let include = arguments.get("include").and_then(Value::as_str);
+        let mut files = Vec::new();
+        if root.is_file() {
+            files.push(root);
+        } else {
+            collect_files(&root, &mut files);
+        }
+        let mut output = String::new();
+        for file in files {
+            if let Some(include) = include {
+                let name = file
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default();
+                if !segment_match(include, name) {
+                    continue;
+                }
+            }
+            let Ok(content) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for (index, line) in content.lines().enumerate() {
+                if line.contains(pattern) {
+                    output.push_str(&format!(
+                        "{}:{}: {}\n",
+                        self.relative(&file),
+                        index + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        if output.is_empty() {
+            return Ok(format!("no matches for `{pattern}`"));
+        }
+        Ok(output)
+    }
+
+    async fn glob(&self, arguments: &Value) -> Result<String, String> {
+        let pattern = required_str(arguments, "pattern")?;
+        let root = self.search_root(arguments).await?;
+        let mut files = Vec::new();
+        if root.is_file() {
+            files.push(root);
+        } else {
+            collect_files(&root, &mut files);
+        }
+        let mut matched: Vec<String> = files
+            .iter()
+            .map(|file| self.relative(file))
+            .filter(|relative| glob_match(pattern, relative))
+            .collect();
+        matched.sort();
+        if matched.is_empty() {
+            return Ok(format!("no files match `{pattern}`"));
+        }
+        Ok(matched.join("\n"))
     }
 
     async fn patch_file(&self, arguments: &Value) -> Result<String, String> {
@@ -982,6 +1092,77 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("{raw}: {error}"))
     }
+}
+
+/// Files under `dir` in deterministic order, skipping hidden and build
+/// directories the same way the repo map does.
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if file_type.is_dir() {
+            if !crate::repo_map::skip_dir(&name) {
+                collect_files(&entry.path(), out);
+            }
+        } else if file_type.is_file() {
+            out.push(entry.path());
+        }
+    }
+}
+
+/// Glob over a `/`-separated path: `**` spans segments, `*` and `?` do not.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<&str> = pattern.split('/').collect();
+    let text: Vec<&str> = text.split('/').collect();
+    segments_match(&pattern, &text)
+}
+
+fn segments_match(pattern: &[&str], text: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((&"**", rest)) => (0..=text.len()).any(|skip| segments_match(rest, &text[skip..])),
+        Some((segment, rest)) => match text.split_first() {
+            Some((first, tail)) => segment_match(segment, first) && segments_match(rest, tail),
+            None => false,
+        },
+    }
+}
+
+/// Wildcard match inside one segment: `*` any run, `?` exactly one char.
+fn segment_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_index, mut text_index) = (0, 0);
+    let mut star = usize::MAX;
+    let mut resume = 0;
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+            star = pattern_index;
+            resume = text_index;
+            pattern_index += 1;
+        } else if star != usize::MAX {
+            pattern_index = star + 1;
+            resume += 1;
+            text_index = resume;
+        } else {
+            return false;
+        }
+    }
+    pattern[pattern_index..]
+        .iter()
+        .all(|character| *character == '*')
 }
 
 fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {

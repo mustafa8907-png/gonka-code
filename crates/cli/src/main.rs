@@ -52,6 +52,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     config.prune_min_chars =
         env_usize("GONKA_PRUNE_MIN_CHARS", config.prune_min_chars)?;
     config.repo_map_tokens = env_usize("GONKA_REPO_MAP_TOKENS", config.repo_map_tokens)?;
+    config.context_window = env_usize("GONKA_CONTEXT_WINDOW", config.context_window)?;
     let input_price = env_f64("GONKA_INPUT_PRICE", 0.0)?;
     let output_price = env_f64("GONKA_OUTPUT_PRICE", 0.0)?;
     config.pricing = Pricing {
@@ -370,6 +371,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 terminal_text(&summary, 2_000)
                             );
                         }
+                    }
+                    AgentEvent::AutoCompacting { percent } => {
+                        end_stream(&mut streamed);
+                        println!("[compact] context compaction at {percent}%");
+                    }
+                    AgentEvent::AutoCompacted { removed } => {
+                        end_stream(&mut streamed);
+                        println!("[compact] auto compaction replaced {removed} messages");
                     }
                     AgentEvent::Undone { paths } => {
                         end_stream(&mut streamed);

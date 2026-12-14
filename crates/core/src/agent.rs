@@ -42,6 +42,10 @@ const RETRY_MAX_DELAY_MS: u64 = 4_000;
 /// Quiet wait before each LLM-error retry; retries reconnect silently
 /// without surfacing anything to the UI.
 pub const DEFAULT_RETRY_DELAY_MS: u64 = 15_000;
+/// Default context window in tokens. Automatic compaction triggers once the
+/// last request's prompt tokens cross 85% of it; `GONKA_CONTEXT_WINDOW`
+/// overrides it and zero disables the trigger.
+pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 /// Sent to the model when a stream dies after partial output so the turn
 /// continues instead of ending at a provider glitch. The partial reply,
 /// including any reasoning, is preserved in the transcript above this
@@ -91,6 +95,9 @@ pub struct AgentConfig {
     pub prune_min_chars: usize,
     /// Approximate repo-map token budget; zero disables the map.
     pub repo_map_tokens: usize,
+    /// Context window in tokens; automatic compaction triggers when the last
+    /// request's prompt tokens cross 85% of it. Zero disables the trigger.
+    pub context_window: usize,
 }
 
 impl AgentConfig {
@@ -105,6 +112,7 @@ impl AgentConfig {
             prune_after_turns: DEFAULT_RETAIN_TURNS,
             prune_min_chars: DEFAULT_MIN_OUTPUT_CHARS,
             repo_map_tokens: DEFAULT_TOKEN_BUDGET,
+            context_window: DEFAULT_CONTEXT_WINDOW,
         }
     }
 }
@@ -233,6 +241,7 @@ impl Agent {
         let mut session_usd = 0.0;
         let mut queued = VecDeque::new();
         let mut titled = false;
+        let mut auto = AutoCompact::new();
 
         while let Some(command) = match queued.pop_front() {
             Some(command) => Some(command),
@@ -253,6 +262,7 @@ impl Agent {
                             &events,
                             &mut session_usd,
                             &mut pruner,
+                            &mut auto,
                             &mut session,
                             &mut queued,
                         )
@@ -276,6 +286,7 @@ impl Agent {
                         &mut queued,
                     )
                     .await?;
+                    auto.compacted();
                 }
                 UserCommand::Undo => {
                     match self.tools.undo_last() {
@@ -523,11 +534,45 @@ impl Agent {
         events: &Sender<AgentEvent>,
         session_usd: &mut f64,
         pruner: &mut ContextPruner,
+        auto: &mut AutoCompact,
         session: &mut Option<Session>,
         queued: &mut VecDeque<UserCommand>,
     ) -> Result<TurnOutcome, AgentError> {
         let mut recoveries = 0usize;
         'steps: for _ in 0..self.config.max_steps {
+            if auto.due(self.config.context_window) {
+                emit(
+                    events,
+                    AgentEvent::AutoCompacting {
+                        percent: auto.percent(self.config.context_window),
+                    },
+                )
+                .await?;
+                match self
+                    .compact_messages(
+                        messages,
+                        events,
+                        session_usd,
+                        pruner,
+                        session,
+                        commands,
+                        queued,
+                    )
+                    .await?
+                {
+                    CompactOutcome::Done { removed, .. } => {
+                        auto.compacted();
+                        emit(events, AgentEvent::AutoCompacted { removed }).await?;
+                    }
+                    CompactOutcome::Empty => auto.compacted(),
+                    CompactOutcome::Cancelled => {
+                        emit(events, AgentEvent::TurnDone).await?;
+                        return Ok(TurnOutcome::Continue);
+                    }
+                    CompactOutcome::Quit => return Ok(TurnOutcome::Quit),
+                    CompactOutcome::Failed => auto.retry(),
+                }
+            }
             pruner.prune(messages);
             let mode = self.current_mode();
             let mut tools = self.tools.specs();
@@ -670,6 +715,7 @@ impl Agent {
             };
 
             if let Some(usage) = usage {
+                auto.record(&usage);
                 let update = cost_update(usage, self.config.pricing, session_usd);
                 emit(events, AgentEvent::CostUpdate(update)).await?;
             }
@@ -1054,8 +1100,9 @@ impl Agent {
     }
 
     /// Replaces the conversation with a model-written technical summary while
-    /// preserving the system message (and therefore the repo map).
-    async fn compact(
+    /// preserving the system message (and therefore the repo map). Emits no
+    /// completion event: callers decide what the client sees.
+    async fn compact_messages(
         &self,
         messages: &mut Vec<ChatMessage>,
         events: &Sender<AgentEvent>,
@@ -1064,22 +1111,13 @@ impl Agent {
         session: &mut Option<Session>,
         commands: &mut Receiver<UserCommand>,
         queued: &mut VecDeque<UserCommand>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<CompactOutcome, AgentError> {
         let removed = messages
             .iter()
             .filter(|message| message.role != Role::System)
             .count();
         if removed == 0 {
-            emit(
-                events,
-                AgentEvent::Compacted {
-                    summary: String::new(),
-                    removed: 0,
-                },
-            )
-            .await?;
-            emit(events, AgentEvent::TurnDone).await?;
-            return Ok(());
+            return Ok(CompactOutcome::Empty);
         }
 
         let system = messages
@@ -1109,20 +1147,16 @@ impl Agent {
                         Ok(stream) => stream,
                         Err(error) => {
                             emit(events, AgentEvent::Error(format!("compact: {error}"))).await?;
-                            emit(events, AgentEvent::TurnDone).await?;
-                            return Ok(());
+                            return Ok(CompactOutcome::Failed);
                         }
                     };
                 }
                 command = commands.recv() => {
                     match command {
-                        Some(UserCommand::Cancel) => {
-                            emit(events, AgentEvent::TurnDone).await?;
-                            return Ok(());
-                        }
+                        Some(UserCommand::Cancel) => return Ok(CompactOutcome::Cancelled),
                         Some(UserCommand::Quit) => {
                             queued.push_back(UserCommand::Quit);
-                            return Ok(());
+                            return Ok(CompactOutcome::Quit);
                         }
                         Some(other) => queued.push_back(other),
                         None => return Err(AgentError::CommandClosed),
@@ -1146,7 +1180,7 @@ impl Agent {
                         }
                         Some(UserCommand::Quit) => {
                             queued.push_back(UserCommand::Quit);
-                            return Ok(());
+                            return Ok(CompactOutcome::Quit);
                         }
                         Some(other) => queued.push_back(other),
                         None => return Err(AgentError::CommandClosed),
@@ -1176,13 +1210,11 @@ impl Agent {
                 let update = cost_update(usage, self.config.pricing, session_usd);
                 emit(events, AgentEvent::CostUpdate(update)).await?;
             }
-            emit(events, AgentEvent::TurnDone).await?;
-            return Ok(());
+            return Ok(CompactOutcome::Cancelled);
         }
         if let Some(error) = stream_error {
             emit(events, AgentEvent::Error(format!("compact stream: {error}"))).await?;
-            emit(events, AgentEvent::TurnDone).await?;
-            return Ok(());
+            return Ok(CompactOutcome::Failed);
         }
         if !usage.is_zero() {
             let update = cost_update(usage, self.config.pricing, session_usd);
@@ -1196,8 +1228,7 @@ impl Agent {
                 AgentEvent::Error("compact produced no summary".into()),
             )
             .await?;
-            emit(events, AgentEvent::TurnDone).await?;
-            return Ok(());
+            return Ok(CompactOutcome::Failed);
         }
 
         messages.clear();
@@ -1209,14 +1240,50 @@ impl Agent {
             let _ = session.append_compaction(summary, removed);
         }
         pruner.reset();
-        emit(
-            events,
-            AgentEvent::Compacted {
-                summary: summary.to_string(),
-                removed,
+        Ok(CompactOutcome::Done {
+            summary: summary.to_string(),
+            removed,
+        })
+    }
+
+    /// Manual `/compact`: replaces the conversation with a model-written
+    /// summary and reports the result to the client.
+    async fn compact(
+        &self,
+        messages: &mut Vec<ChatMessage>,
+        events: &Sender<AgentEvent>,
+        session_usd: &mut f64,
+        pruner: &mut ContextPruner,
+        session: &mut Option<Session>,
+        commands: &mut Receiver<UserCommand>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<(), AgentError> {
+        let outcome = self
+            .compact_messages(
+                messages,
+                events,
+                session_usd,
+                pruner,
+                session,
+                commands,
+                queued,
+            )
+            .await?;
+        let compacted = match outcome {
+            CompactOutcome::Empty => AgentEvent::Compacted {
+                summary: String::new(),
+                removed: 0,
             },
-        )
-        .await?;
+            CompactOutcome::Done { summary, removed } => {
+                AgentEvent::Compacted { summary, removed }
+            }
+            CompactOutcome::Quit => return Ok(()),
+            CompactOutcome::Cancelled | CompactOutcome::Failed => {
+                emit(events, AgentEvent::TurnDone).await?;
+                return Ok(());
+            }
+        };
+        emit(events, compacted).await?;
         emit(events, AgentEvent::TurnDone).await?;
         Ok(())
     }
@@ -1776,6 +1843,69 @@ async fn retry_delay(
 enum TurnOutcome {
     Continue,
     Quit,
+}
+
+/// Automatic compaction state for one session: the prompt tokens of the last
+/// request and the percent threshold that triggers the next attempt. A
+/// successful compaction resets the ladder; a failed one climbs it so a
+/// context that stays full does not retry on every step.
+#[derive(Debug, Clone, Copy)]
+struct AutoCompact {
+    prompt_tokens: u64,
+    threshold: u8,
+}
+
+impl AutoCompact {
+    const LADDER: [u8; 3] = [85, 90, 95];
+
+    fn new() -> Self {
+        Self {
+            prompt_tokens: 0,
+            threshold: Self::LADDER[0],
+        }
+    }
+
+    fn record(&mut self, usage: &Usage) {
+        self.prompt_tokens = u64::from(usage.input_tokens)
+            + u64::from(usage.cache_read_input_tokens)
+            + u64::from(usage.cache_creation_input_tokens);
+    }
+
+    fn percent(&self, context_window: usize) -> u8 {
+        if context_window == 0 || self.prompt_tokens == 0 {
+            return 0;
+        }
+        let percent = self.prompt_tokens as f64 / context_window as f64 * 100.0;
+        percent.round().clamp(0.0, 100.0) as u8
+    }
+
+    fn due(&self, context_window: usize) -> bool {
+        self.prompt_tokens > 0 && self.percent(context_window) >= self.threshold
+    }
+
+    fn compacted(&mut self) {
+        self.prompt_tokens = 0;
+        self.threshold = Self::LADDER[0];
+    }
+
+    fn retry(&mut self) {
+        self.threshold = match Self::LADDER.iter().position(|rung| *rung > self.threshold) {
+            Some(index) => Self::LADDER[index],
+            None => u8::MAX,
+        };
+    }
+}
+
+/// How `Agent::compact_messages` ended.
+enum CompactOutcome {
+    /// Nothing to compact: the conversation holds no non-system messages.
+    Empty,
+    Cancelled,
+    /// The user quit; `Quit` is queued for the outer loop.
+    Quit,
+    /// The summary request failed; an `AgentEvent::Error` was already emitted.
+    Failed,
+    Done { summary: String, removed: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

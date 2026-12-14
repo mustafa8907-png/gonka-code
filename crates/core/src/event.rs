@@ -49,6 +49,13 @@ pub enum AgentEvent {
         summary: String,
         removed: usize,
     },
+    /// Automatic context compaction started because the context window filled
+    /// up to `percent`. Status-only: clients should not write it to the
+    /// transcript.
+    AutoCompacting { percent: u8 },
+    /// Automatic context compaction replaced `removed` messages. Status-only:
+    /// clients should not write it to the transcript.
+    AutoCompacted { removed: usize },
     /// A model-written short title for the current session.
     SessionTitled { title: String },
     /// A `/undo` restored the newest checkpoint. `paths` are the
