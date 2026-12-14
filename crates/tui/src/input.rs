@@ -30,6 +30,14 @@ impl InputEditor {
         self.chars.iter().collect()
     }
 
+    pub fn cursor_pos(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.chars.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
     }

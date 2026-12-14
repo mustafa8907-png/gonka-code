@@ -1,4 +1,8 @@
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use gonka_core::{
@@ -91,6 +95,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("r / d in Sessions", "Rename / delete the selected session"),
     ("Enter in Checkpoints", "Rewind files to the selected checkpoint"),
     ("Click Ctrl+t", "Expand a tool or thinking block"),
+    ("Ctrl+O", "Toggle the pinned todo panel above the prompt"),
+    ("Ctrl+Y", "Copy the last reply or the focused block"),
+    ("@ in prompt", "Mention a workspace file"),
     ("Esc Esc", "Stop the model while it is working"),
     ("↑ ↓ Enter", "Pick an approval: allow, allow session, deny, deny with reason"),
     ("Esc Ctrl+C", "Leave Gonka Code; Esc backs out one screen at a time"),
@@ -167,6 +174,8 @@ pub enum ClickAction {
     Model(usize),
     Session(usize),
     Checkpoint(usize),
+    ToggleTodos,
+    Mention(usize),
     Thinking(usize),
     Approval { choice: usize },
     CloseOverlay,
@@ -254,6 +263,8 @@ pub struct SessionsModal {
     pub rename_input: Option<InputEditor>,
     /// First press of Delete/d arms this; Enter confirms the removal.
     pub delete_armed: bool,
+    /// Active search text (Some even when empty once / or Ctrl+F pressed).
+    pub query: Option<String>,
 }
 
 /// Rich /git panel: branch, porcelain changes, diff stat and recent commits,
@@ -324,6 +335,15 @@ pub struct App {
     pub session_title: Option<String>,
     pub thinking_effort: Option<ThinkingEffort>,
     pub cost: Option<CostUpdate>,
+    /// Latest todo lines from TodosUpdated events (e.g. "[~] ship it"),
+    /// backing the pinned panel above the composer.
+    pub todo_lines: Vec<String>,
+    /// Whether the pinned todo panel is expanded (Ctrl+O toggles).
+    pub todos_open: bool,
+    /// Pending OSC 52 clipboard payload set by Ctrl+Y; the CLI flushes it.
+    pub pending_copy: Option<String>,
+    /// Lazily built workspace file list for @mentions (None = not built yet).
+    pub mention_files: Option<Vec<String>>,
     /// Tokens the current model can address; drives the `ctx` gauge.
     pub context_window: usize,
     entries: Vec<ChatEntry>,
@@ -355,6 +375,8 @@ pub struct App {
     pub stop_armed: bool,
     stop_deadline: Option<Instant>,
     slash_selected: usize,
+    mention_selected: usize,
+    mention_dismissed: bool,
     slash_dismissed: bool,
     focused_block: Option<String>,
 }
@@ -406,6 +428,21 @@ pub fn broker_filter(query: Option<&str>) -> Vec<usize> {
         .collect()
 }
 
+/// Positions of sessions matching the active search text (id or title).
+pub fn session_filter(entries: &[SessionSummary], query: Option<&str>) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            query_matches(
+                query,
+                &[entry.id.as_str(), entry.title.as_deref().unwrap_or("")],
+            )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Positions of models matching the active search text.
 pub fn model_filter(models: &[String], query: Option<&str>) -> Vec<usize> {
     models
@@ -431,6 +468,40 @@ pub fn git_modal_line_count(modal: &GitModal) -> usize {
         + modal.recent.len().max(1)
 }
 
+fn collect_workspace_files(root: &Path) -> Vec<String> {
+    const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", "dist", "build", ".venv"];
+    const MAX_FILES: usize = 5000;
+    let mut out: Vec<String> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_FILES {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            if path.is_dir() {
+                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push(path);
+                }
+            } else if path.is_file() && !name.starts_with('.') {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    out.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        if out.len() >= MAX_FILES {
+            break;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 impl App {
     pub fn new(
         provider: impl Into<String>,
@@ -447,6 +518,12 @@ impl App {
             session_title: None,
             thinking_effort: None,
             cost: None,
+            todo_lines: Vec::new(),
+            todos_open: false,
+            pending_copy: None,
+            mention_files: None,
+            mention_selected: 0,
+            mention_dismissed: false,
             context_window: DEFAULT_CONTEXT_WINDOW,
             entries: Vec::new(),
             pending_approval: None,
@@ -606,6 +683,11 @@ impl App {
     pub fn reset_chat(&mut self) {
         self.entries.clear();
         self.cost = None;
+        self.todo_lines.clear();
+        self.todos_open = false;
+        self.pending_copy = None;
+        self.mention_selected = 0;
+        self.mention_dismissed = false;
         self.session_title = None;
         self.pending_approval = None;
         self.pending_question = None;
@@ -801,13 +883,25 @@ impl App {
             }
             AgentEvent::TodosUpdated { lines } => {
                 self.seal_streams();
-                let text = if lines.is_empty() {
-                    "todo list is empty".to_string()
-                } else {
-                    lines.join("\n")
-                };
-                self.entries.push(ChatEntry::Notice(text));
-                self.follow_tail = true;
+                // First todos open the pinned panel by themselves; the panel
+                // already shows the list, so narrating every update into the
+                // chat would just duplicate it.
+                let first_todos = self.todo_lines.is_empty() && !lines.is_empty();
+                self.todo_lines = lines.clone();
+                if lines.is_empty() {
+                    self.todos_open = false;
+                } else if first_todos {
+                    self.todos_open = true;
+                }
+                if !self.todos_open {
+                    let text = if lines.is_empty() {
+                        "todo list is empty".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    self.entries.push(ChatEntry::Notice(text));
+                    self.follow_tail = true;
+                }
             }
             AgentEvent::Compacted { summary, removed } => {
                 self.seal_streams();
@@ -932,6 +1026,32 @@ impl App {
             }
         }
 
+        if self.pending_question.is_none() && self.mention_menu_visible() {
+            match code {
+                KeyCode::Up => {
+                    self.mention_selected = self.mention_selected.saturating_sub(1);
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    let count = self.mention_matches().len();
+                    if count > 0 {
+                        self.mention_selected = (self.mention_selected + 1).min(count - 1);
+                    }
+                    return Action::None;
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    let selected = self.mention_selected;
+                    self.apply_mention(selected);
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    self.mention_dismissed = true;
+                    return Action::None;
+                }
+                _ => {}
+            }
+        }
+
         if code == KeyCode::Esc && self.busy {
             if self.stop_armed
                 && self.stop_deadline.is_some_and(|deadline| Instant::now() < deadline)
@@ -960,6 +1080,16 @@ impl App {
                 }
                 KeyCode::Char('t') => {
                     self.toggle_last_block();
+                    Action::None
+                }
+                KeyCode::Char('y') => {
+                    self.copy_selection();
+                    Action::None
+                }
+                KeyCode::Char('o') => {
+                    if !self.todo_lines.is_empty() {
+                        self.todos_open = !self.todos_open;
+                    }
                     Action::None
                 }
                 KeyCode::Char('b') => {
@@ -994,12 +1124,16 @@ impl App {
                 self.input.insert(character);
                 self.slash_dismissed = false;
                 self.slash_selected = 0;
+                self.mention_dismissed = false;
+                self.mention_selected = 0;
                 Action::None
             }
             KeyCode::Backspace => {
                 self.input.backspace();
                 self.slash_dismissed = false;
                 self.slash_selected = 0;
+                self.mention_dismissed = false;
+                self.mention_selected = 0;
                 Action::None
             }
             KeyCode::Delete => {
@@ -1234,6 +1368,75 @@ impl App {
             .collect()
     }
 
+    /// Active @mention query at the cursor (Some("src/ma") for "@src/ma").
+    /// The '@' must start the prompt or follow whitespace, and no whitespace
+    /// may follow it yet.
+    pub fn mention_query(&self) -> Option<String> {
+        let text = self.input.text();
+        let before: String = text.chars().take(self.input.cursor_pos()).collect();
+        let at = before.rfind('@')?;
+        let prefix_ok =
+            at == 0 || before[..at].chars().last().is_some_and(char::is_whitespace);
+        if !prefix_ok {
+            return None;
+        }
+        let query = &before[at + 1..];
+        if query.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(query.to_string())
+    }
+
+    /// Workspace files matching the active mention query (built once, cached).
+    pub fn mention_matches(&mut self) -> Vec<String> {
+        let Some(query) = self.mention_query() else {
+            return Vec::new();
+        };
+        if self.mention_files.is_none() {
+            self.mention_files = Some(collect_workspace_files(Path::new(&self.workspace)));
+        }
+        let needle = query.to_ascii_lowercase();
+        self.mention_files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|path| needle.is_empty() || path.to_ascii_lowercase().contains(&needle))
+            .cloned()
+            .collect()
+    }
+
+    pub fn mention_menu_visible(&mut self) -> bool {
+        !self.mention_dismissed
+            && self.overlay.is_none()
+            && self.pending_approval.is_none()
+            && self.pending_question.is_none()
+            && self.mention_query().is_some()
+            && !self.mention_matches().is_empty()
+    }
+
+    pub fn mention_selected_clamped(&self, len: usize) -> usize {
+        self.mention_selected.min(len.saturating_sub(1))
+    }
+
+    fn apply_mention(&mut self, index: usize) {
+        let Some(query) = self.mention_query() else {
+            return;
+        };
+        let Some(path) = self.mention_matches().get(index).cloned() else {
+            return;
+        };
+        for _ in 0..query.chars().count() + 1 {
+            self.input.backspace();
+        }
+        for character in format!("@{path}").chars() {
+            self.input.insert(character);
+        }
+        if self.input.cursor_pos() >= self.input.len_chars() {
+            self.input.insert(' ');
+        }
+        self.mention_selected = 0;
+    }
+
     pub fn slash_selected(&self) -> usize {
         self.slash_selected.min(self.slash_matches().len().saturating_sub(1))
     }
@@ -1266,6 +1469,7 @@ impl App {
             selected: 0,
             rename_input: None,
             delete_armed: false,
+            query: None,
         }));
     }
 
@@ -1438,6 +1642,17 @@ impl App {
                 }
                 self.activate_overlay(KeyCode::Enter)
             }
+            ClickAction::ToggleTodos => {
+                if !self.todo_lines.is_empty() {
+                    self.todos_open = !self.todos_open;
+                }
+                Action::None
+            }
+            ClickAction::Mention(index) => {
+                self.mention_selected = index;
+                self.apply_mention(index);
+                Action::None
+            }
             ClickAction::Checkpoint(index) => {
                 if let Some(Overlay::Checkpoints(modal)) = &mut self.overlay {
                     modal.selected = index;
@@ -1543,7 +1758,7 @@ impl App {
             }
             Overlay::Sessions(modal) => {
                 if modal.rename_input.is_none() {
-                    step(&mut modal.selected, modal.entries.len());
+                    step(&mut modal.selected, session_filter(&modal.entries, modal.query.as_deref()).len());
                 }
             }
             Overlay::Checkpoints(modal) => step(&mut modal.selected, modal.entries.len()),
@@ -1927,6 +2142,17 @@ impl App {
                 _ => (Some(Overlay::Inspector(id)), Action::None),
             },
             Overlay::Sessions(mut modal) => {
+                if modal.rename_input.is_none() && !modal.delete_armed {
+                    if code == KeyCode::Esc && modal.query.is_some() {
+                        modal.query = None;
+                        modal.selected = 0;
+                        return (Some(Overlay::Sessions(modal)), Action::None);
+                    }
+                    if Self::filter_key(&mut modal.query, code, modifiers) {
+                        modal.selected = 0;
+                        return (Some(Overlay::Sessions(modal)), Action::None);
+                    }
+                }
                 if let Some(mut input) = modal.rename_input.take() {
                     if code == KeyCode::Esc {
                         return (Some(Overlay::Sessions(modal)), Action::None);
@@ -1937,7 +2163,7 @@ impl App {
                             modal.rename_input = Some(input);
                             return (Some(Overlay::Sessions(modal)), Action::None);
                         }
-                        if let Some(id) = modal.entries.get(modal.selected).map(|entry| entry.id.clone()) {
+                        if let Some(id) = session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).and_then(|&index| modal.entries.get(index)).map(|entry| entry.id.clone()) {
                             return (None, Action::RenameSession { id, title });
                         }
                         return (None, Action::None);
@@ -1949,7 +2175,7 @@ impl App {
                 if modal.delete_armed {
                     match code {
                         KeyCode::Enter => {
-                            if let Some(id) = modal.entries.get(modal.selected).map(|entry| entry.id.clone()) {
+                            if let Some(id) = session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).and_then(|&index| modal.entries.get(index)).map(|entry| entry.id.clone()) {
                                 return (None, Action::DeleteSession(id));
                             }
                             return (None, Action::None);
@@ -1962,20 +2188,21 @@ impl App {
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
                     KeyCode::Down => {
-                        modal.selected = (modal.selected + 1).min(modal.entries.len().saturating_sub(1));
+                        let count = session_filter(&modal.entries, modal.query.as_deref()).len();
+                        modal.selected = (modal.selected + 1).min(count.saturating_sub(1));
                     }
                     KeyCode::Enter => {
-                        if let Some(id) = modal.entries.get(modal.selected).map(|entry| entry.id.clone()) {
+                        if let Some(id) = session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).and_then(|&index| modal.entries.get(index)).map(|entry| entry.id.clone()) {
                             return (None, Action::ResumeSession(id));
                         }
                     }
                     KeyCode::Char('d' | 'D') | KeyCode::Delete => {
-                        if !modal.entries.is_empty() {
+                        if session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).is_some() {
                             modal.delete_armed = true;
                         }
                     }
                     KeyCode::Char('r' | 'R') => {
-                        if let Some(entry) = modal.entries.get(modal.selected) {
+                        if let Some(entry) = session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).and_then(|&index| modal.entries.get(index)) {
                             let title = entry.title.clone().unwrap_or_default();
                             modal.rename_input = Some(InputEditor::from_text(title));
                         }
@@ -2685,6 +2912,64 @@ impl App {
         if let Some(id) = self.block_ids().pop() {
             self.select_block(&id);
         }
+    }
+
+    /// Ctrl+Y: queue an OSC 52 copy of the focused/expanded block when one
+    /// is open, otherwise of the last assistant reply. The CLI flushes
+    /// `pending_copy` to the terminal after the next draw.
+    fn copy_selection(&mut self) {
+        let text = self
+            .focused_block
+            .as_deref()
+            .and_then(|id| self.block_copy_text(id))
+            .or_else(|| {
+                self.entries.iter().rev().find_map(|entry| match entry {
+                    ChatEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                        Some(text.trim().to_string())
+                    }
+                    _ => None,
+                })
+            });
+        match text {
+            Some(text) => {
+                self.set_footer(
+                    "copied to clipboard".to_string(),
+                    FooterTone::Success,
+                    Some(Duration::from_secs(3)),
+                );
+                self.pending_copy = Some(text);
+            }
+            None => self.set_footer(
+                "nothing to copy yet".to_string(),
+                FooterTone::Info,
+                Some(Duration::from_secs(3)),
+            ),
+        }
+    }
+
+    fn block_copy_text(&self, id: &str) -> Option<String> {
+        for entry in &self.entries {
+            match entry {
+                ChatEntry::Tool(block) if block.id == id && block.expanded => {
+                    return block
+                        .output
+                        .as_ref()
+                        .map(|output| output.text.clone())
+                        .or_else(|| serde_json::to_string_pretty(&block.arguments).ok());
+                }
+                ChatEntry::Thinking { id: block_id, text, expanded, .. }
+                    if block_id == id && *expanded =>
+                {
+                    return Some(text.clone());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn take_pending_copy(&mut self) -> Option<String> {
+        self.pending_copy.take()
     }
 
     fn toggle_focused_block(&mut self) {
@@ -3729,6 +4014,108 @@ mod tests {
         ));
         let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(action, Action::ConnectProvider(ref connection) if connection.model == "zai-org/GLM-5"));
+    }
+
+    #[test]
+    fn at_mention_completes_workspace_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!(
+            "gonka-mention-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::write(workspace.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(workspace.join("README.md"), "hi").unwrap();
+        std::fs::create_dir_all(workspace.join("target")).unwrap();
+        std::fs::write(workspace.join("target/skip.rs"), "").unwrap();
+
+        let mut app = App::new("mock", "mock", 0, None);
+        app.workspace = workspace.to_string_lossy().to_string();
+        for character in "@ma".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(app.mention_query().as_deref(), Some("ma"));
+        assert_eq!(app.mention_matches(), vec!["src/main.rs".to_string()]);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "@src/main.rs ");
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn ctrl_y_copies_last_reply_or_focused_block() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.take_pending_copy(), None);
+
+        app.entries.push(ChatEntry::Assistant {
+            text: "final answer".into(),
+            streaming: false,
+        });
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.take_pending_copy().as_deref(), Some("final answer"));
+
+        // An expanded focused block wins over the last reply.
+        app.entries.push(ChatEntry::Tool(ToolBlock {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({ "path": "a.txt" }),
+            output: Some(ToolOutput { text: "file contents".into(), is_error: false }),
+            expanded: true,
+            started_at: Instant::now(),
+            duration: None,
+        }));
+        app.focused_block = Some("call-1".into());
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.take_pending_copy().as_deref(), Some("file contents"));
+    }
+
+    #[test]
+    fn sessions_search_filters_by_title_and_id() {
+        let entries = vec![
+            SessionSummary { id: "111".into(), title: Some("Fix parser".into()), messages: 1 },
+            SessionSummary { id: "222".into(), title: Some("Other work".into()), messages: 1 },
+        ];
+        assert_eq!(session_filter(&entries, Some("parser")), vec![0]);
+        assert_eq!(session_filter(&entries, Some("222")), vec![1]);
+
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_sessions(entries);
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        for character in "parser".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::ResumeSession("111".to_string())
+        );
+    }
+
+    #[test]
+    fn ctrl_o_toggles_the_pinned_todos_panel() {
+        let mut app = App::new("mock", "mock", 0, None);
+        // With no todos yet, Ctrl+O is a no-op.
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(!app.todos_open);
+
+        app.handle_event(AgentEvent::TodosUpdated {
+            lines: vec!["[ ] one".into(), "[~] two".into()],
+        });
+        assert_eq!(app.todo_lines.len(), 2);
+        // The first todos open the panel by themselves.
+        assert!(app.todos_open);
+
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(!app.todos_open);
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.todos_open);
+
+        // Clearing the list collapses the panel again.
+        app.handle_event(AgentEvent::TodosUpdated { lines: Vec::new() });
+        assert!(app.todo_lines.is_empty());
+        assert!(!app.todos_open);
     }
 
     #[test]

@@ -261,6 +261,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             terminal::record_viewport_bottom(frame.area().bottom());
             ui::draw(frame, &mut app);
         })?;
+        if let Some(text) = app.take_pending_copy() {
+            use std::io::Write as _;
+            let mut backend = terminal.backend_mut();
+            let _ = backend.write_all(osc52_sequence(&text).as_bytes());
+            let _ = backend.flush();
+        }
         tokio::select! {
             biased;
             terminal_event = key_events.next() => {
@@ -636,6 +642,28 @@ fn reopen_sessions(app: &mut App, runtime: &Runtime) {
         }
         Err(error) => app.push_notice(format!("could not list sessions: {error}")),
     }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = *chunk.get(1).unwrap_or(&0) as u32;
+        let third = *chunk.get(2).unwrap_or(&0) as u32;
+        let combined = (first << 16) | (second << 8) | third;
+        out.push(TABLE[(combined >> 18) as usize & 63] as char);
+        out.push(TABLE[(combined >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(combined >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[combined as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// OSC 52 clipboard escape: terminals forward the payload to the local
+/// clipboard, including over SSH, with no extra crate.
+fn osc52_sequence(text: &str) -> String {
+    format!("\u{1b}]52;c;{}\u{7}", base64_encode(text.as_bytes()))
 }
 
 fn run_git(workspace: &PathBuf, args: &[&str]) -> Option<String> {

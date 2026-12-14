@@ -15,7 +15,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     app::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
-        provider_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal, Overlay,
+        provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
+        Overlay,
         PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ACCENT, OUR_TEXT,
     },
     input::InputEditor,
@@ -68,6 +69,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         .as_ref()
         .map(|request| approval_panel_height(request, app, area.height))
         .unwrap_or(0);
+    let todo_max = if compact { 3 } else { 6 };
+    let todo_panel_height = if app.todos_open && !app.todo_lines.is_empty() {
+        let shown = app.todo_lines.len().min(todo_max);
+        (shown + usize::from(app.todo_lines.len() > todo_max)) as u16
+    } else {
+        0
+    };
     let mut constraints = vec![Constraint::Length(if compact { 1 } else { 6 })];
     constraints.push(Constraint::Min(1)); // transcript
     if !compact {
@@ -75,6 +83,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if approval.is_some() {
         constraints.push(Constraint::Length(approval_height)); // inline approval
+    }
+    if todo_panel_height > 0 {
+        constraints.push(Constraint::Length(todo_panel_height)); // pinned todos
     }
     constraints.push(Constraint::Length(1)); // rule above the composer
     constraints.push(Constraint::Length(1)); // permission mode + status
@@ -113,6 +124,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         render_approval_inline(frame, chunks[index], request, app);
         index += 1;
     }
+    if todo_panel_height > 0 {
+        render_todos_panel(frame, chunks[index], app, todo_max);
+        index += 1;
+    }
     render_rule(frame, chunks[index]);
     index += 1;
     render_status_row(frame, chunks[index], app);
@@ -133,6 +148,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
     if app.slash_menu_visible() {
         render_slash_menu(frame, input_area, app);
+    } else if app.mention_menu_visible() {
+        render_mention_menu(frame, input_area, app);
     }
     if app.overlay.is_some() {
         render_overlay(frame, area, app);
@@ -357,7 +374,46 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
 }
 
-fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &App) {
+fn render_todos_panel(frame: &mut Frame<'_>, area: Rect, app: &App, max_shown: usize) {
+    let shown = app.todo_lines.len().min(max_shown);
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    for line in app.todo_lines.iter().take(shown) {
+        let (marker, text) = if let Some(rest) = line.strip_prefix("[x] ") {
+            ("[x]", rest)
+        } else if let Some(rest) = line.strip_prefix("[~] ") {
+            ("[~]", rest)
+        } else if let Some(rest) = line.strip_prefix("[ ] ") {
+            ("[ ]", rest)
+        } else {
+            ("", line.as_str())
+        };
+        let (marker_style, text_style) = if marker == "[x]" {
+            (Style::default().fg(DIM), Style::default().fg(DIM))
+        } else if marker == "[~]" {
+            (
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (Style::default().fg(DIM), Style::default().fg(TEXT))
+        };
+        let mut spans = Vec::new();
+        if !marker.is_empty() {
+            spans.push(Span::styled(format!("{marker} "), marker_style));
+        }
+        spans.push(Span::styled(text.to_string(), text_style));
+        lines.push(Line::from(spans));
+    }
+    if app.todo_lines.len() > shown {
+        lines.push(Line::from(Span::styled(
+            format!("  +{} more", app.todo_lines.len() - shown),
+            Style::default().fg(DIM),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let dir = short_dir(&app.workspace, (area.width / 3).max(8) as usize);
     let percent = app.context_percent();
     let filled = percent as usize * CTX_BAR_CELLS / 100;
@@ -366,26 +422,42 @@ fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &App) {
         "▓".repeat(filled),
         "░".repeat(CTX_BAR_CELLS - filled)
     );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                app.model.clone(),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" • {}", app.effort_label()),
-                Style::default()
-                    .fg(app.effort_color())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ·  ctx ", Style::default().fg(DIM)),
-            Span::styled(bar, Style::default().fg(DIM)),
-            Span::styled(format!(" {percent}%"), Style::default().fg(DIM)),
-            Span::styled(" · ", Style::default().fg(DIM)),
-            Span::styled(dir, Style::default().fg(DIM)),
-        ])),
-        area,
-    );
+    let mut spans = vec![
+        Span::styled(
+            app.model.clone(),
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" • {}", app.effort_label()),
+            Style::default()
+                .fg(app.effort_color())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ctx ", Style::default().fg(DIM)),
+        Span::styled(bar, Style::default().fg(DIM)),
+        Span::styled(format!(" {percent}%"), Style::default().fg(DIM)),
+    ];
+    let mut hint_rect: Option<Rect> = None;
+    if !app.todo_lines.is_empty() {
+        let hint = " · Ctrl+O todos";
+        let start_width: usize = spans.iter().map(|span| span.content.as_ref().width()).sum();
+        let start_x = area.x.saturating_add(start_width.min(u16::MAX as usize) as u16);
+        if start_x < area.right() {
+            hint_rect = Some(Rect {
+                x: start_x,
+                y: area.y,
+                width: (hint.width() as u16).min(area.right() - start_x),
+                height: 1,
+            });
+        }
+        spans.push(Span::styled(hint, Style::default().fg(DIM)));
+    }
+    spans.push(Span::styled(" · ", Style::default().fg(DIM)));
+    spans.push(Span::styled(dir, Style::default().fg(DIM)));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if let Some(rect) = hint_rect {
+        app.click_targets.push(ClickTarget { rect, action: ClickAction::ToggleTodos });
+    }
 }
 
 fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
@@ -508,6 +580,74 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
     }
 }
 
+fn render_mention_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
+    let matches = app.mention_matches();
+    if matches.is_empty() {
+        return;
+    }
+    const MAX_MENTION_ROWS: usize = 6;
+    let truncated = matches.len() > MAX_MENTION_ROWS;
+    let data_rows = if truncated { MAX_MENTION_ROWS - 1 } else { matches.len() };
+    let height = (data_rows as u16 + if truncated { 1 } else { 0 } + 1).min(input_area.y);
+    if height < 2 {
+        return;
+    }
+    let width = input_area.width.min(96);
+    if width < 10 {
+        return;
+    }
+    let menu_area = Rect { x: input_area.x, y: input_area.y.saturating_sub(height), width, height };
+    app.modal_area = menu_area;
+    frame.render_widget(Clear, menu_area);
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(ACCENT))
+        .padding(Padding::new(1, 1, 0, 0));
+    let inner = block.inner(menu_area);
+    frame.render_widget(block, menu_area);
+    let selected = app.mention_selected_clamped(matches.len());
+    let start = selected
+        .saturating_sub(data_rows / 2)
+        .min(matches.len().saturating_sub(data_rows));
+    let mut lines: Vec<Line<'_>> = matches
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(data_rows.max(1))
+        .map(|(index, path)| {
+            let active = index == selected;
+            Line::from(vec![
+                Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    format!("@{path}"),
+                    Style::default()
+                        .fg(if active { ACCENT } else { TEXT })
+                        .add_modifier(if active { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+            ])
+        })
+        .collect();
+    if truncated {
+        let above = start;
+        let below = matches.len().saturating_sub(start + data_rows);
+        let hint = if above > 0 && below > 0 {
+            format!("  ↑ {above} above · ↓ {below} more · {}/{}", selected + 1, matches.len())
+        } else if below > 0 {
+            format!("  ↓ {below} more · {}/{}", selected + 1, matches.len())
+        } else {
+            format!("  ↑ {above} above · {}/{}", selected + 1, matches.len())
+        };
+        lines.push(Line::from(Span::styled(hint, Style::default().fg(DIM))));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+    for offset in 0..data_rows.min(matches.len().saturating_sub(start)) {
+        app.click_targets.push(ClickTarget {
+            rect: Rect { x: inner.x, y: inner.y + offset as u16, width: inner.width, height: 1 },
+            action: ClickAction::Mention(start + offset),
+        });
+    }
+}
+
 fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let overlay = app.overlay.clone();
     let model_picker = matches!(overlay, Some(Overlay::Models(ModelModal::Models { manual: false, .. })));
@@ -537,7 +677,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Models(ModelModal::ApiKey { .. })) => 1 + 1 + 3 + 1 + 1 + 1,
             Some(Overlay::Models(ModelModal::Loading { .. })) => 2,
             Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => 5,
-            Some(Overlay::Sessions(modal)) => 1 + modal.entries.len().max(1) as u16 * 2 + 1,
+            Some(Overlay::Sessions(modal)) => 1 + 1 + modal.entries.len().max(1) as u16 * 2 + 1,
             Some(Overlay::Git(modal)) => 1 + git_modal_line_count(modal) as u16 + 1,
             Some(Overlay::Checkpoints(modal)) => {
                 1 + modal.entries.len().max(1) as u16 * 2 + 1
@@ -888,9 +1028,16 @@ fn render_tabs(frame: &mut Frame<'_>, area: Rect, tabs: &[&str], active: usize) 
 fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &crate::app::SessionsModal) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(area);
-    let count = modal.entries.len();
+    let filtered = session_filter(&modal.entries, modal.query.as_deref());
+    let count = filtered.len();
+    let total = modal.entries.len();
     render_title(
         frame,
         chunks[0],
@@ -898,13 +1045,18 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
             "Rename session".to_string()
         } else if modal.delete_armed {
             "Delete session?".to_string()
-        } else if count == 0 {
+        } else if modal.query.is_some() {
+            format!("Sessions — {count} of {total} matching")
+        } else if total == 0 {
             "Sessions".to_string()
         } else {
-            format!("Sessions — {count} in this workspace")
+            format!("Sessions — {total} in this workspace")
         },
     );
-    let list_height = chunks[1].height as usize;
+    if modal.rename_input.is_none() && !modal.delete_armed {
+        render_search_line(frame, chunks[1], modal.query.as_deref(), "press / then type to filter sessions");
+    }
+    let list_height = chunks[2].height as usize;
     let per_page = (list_height / 2).max(1);
     let start = modal
         .selected
@@ -917,17 +1069,18 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
             "No saved sessions yet. Chats are recorded once you send a prompt.",
             Style::default().fg(DIM),
         )));
+    } else if filtered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("No sessions match \"{}\"", modal.query.as_deref().unwrap_or_default()),
+            Style::default().fg(DIM),
+        )));
     } else {
-        // Two rows per entry: title, then id · message count · age.
-        for (index, entry) in modal
-            .entries
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(per_page)
-        {
-            let is_selected = index == modal.selected;
-            lines.push(Line::from(vec![
+        // Two rows per entry: title (with a current marker), then id · count · age.
+        for (position, &index) in filtered.iter().enumerate().skip(start).take(per_page) {
+            let entry = &modal.entries[index];
+            let is_selected = position == modal.selected;
+            let is_current = app.session_id.as_deref() == Some(entry.id.as_str());
+            let mut title_spans = vec![
                 Span::styled(
                     if is_selected { "› " } else { "  " },
                     Style::default().fg(ACCENT),
@@ -945,7 +1098,11 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
                             Modifier::empty()
                         }),
                 ),
-            ]));
+            ];
+            if is_current {
+                title_spans.push(Span::styled(" current", Style::default().fg(ACCENT)));
+            }
+            lines.push(Line::from(title_spans));
             lines.push(Line::from(Span::styled(
                 format!(
                     "    {} · {} message{} · {}",
@@ -958,24 +1115,26 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
             )));
         }
     }
-    frame.render_widget(Paragraph::new(lines), chunks[1]);
+    frame.render_widget(Paragraph::new(lines), chunks[2]);
     // Click targets line up with the title rows (every second line) that were
-    // actually rendered, so a click maps to the entry under the cursor.
-    for (offset, index) in (start..end).enumerate() {
-        let y = chunks[1].y + (offset * 2) as u16;
+    // actually rendered, so a click maps to the filtered row under the cursor.
+    for (offset, position) in (start..end).enumerate() {
+        let y = chunks[2].y + (offset * 2) as u16;
         app.click_targets.push(ClickTarget {
-            rect: Rect { x: chunks[1].x, y, width: chunks[1].width, height: 2 },
-            action: ClickAction::Session(index),
+            rect: Rect { x: chunks[2].x, y, width: chunks[2].width, height: 2 },
+            action: ClickAction::Session(position),
         });
     }
     let footer = if let Some(input) = &modal.rename_input {
         format!("› {}▌ · Enter save · Esc cancel", input.text())
     } else if modal.delete_armed {
         "Delete this session? Enter confirm · Esc cancel".to_string()
+    } else if modal.query.is_some() {
+        "type to filter · ↑/↓ select · Enter resume · Esc clear search".to_string()
     } else {
-        "↑/↓ select · Enter resume · r rename · d delete · Esc close".to_string()
+        "↑/↓ select · Enter resume · / search · r rename · d delete · Esc close".to_string()
     };
-    render_footer_line(frame, chunks[2], &footer);
+    render_footer_line(frame, chunks[3], &footer);
 }
 
 /// Human age of a session, parsed from the millisecond timestamp in its id.
@@ -1687,6 +1846,36 @@ mod tests {
             app.overlay,
             Some(Overlay::Models(ModelModal::Providers { .. }))
         ));
+    }
+
+    #[test]
+    fn sessions_picker_shows_current_marker_and_search_hint() {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock", 0, None);
+        app.session_id = Some("111".into());
+        app.open_sessions(vec![
+            gonka_core::SessionSummary { id: "111".into(), title: Some("Fix parser".into()), messages: 2 },
+            gonka_core::SessionSummary { id: "222".into(), title: Some("Other work".into()), messages: 1 },
+        ]);
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("current"), "current marker missing:\n{text}");
+        assert!(text.contains("/ search"), "search hint missing:\n{text}");
+    }
+
+    #[test]
+    fn pinned_todos_panel_and_context_hint_render() {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock", 0, None);
+        app.workspace = "/tmp/demo".into();
+        app.todo_lines = vec!["[x] first".into(), "[~] write tests".into(), "[ ] ship it".into()];
+        app.todos_open = true;
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("[~] write tests"), "panel missing:\n{text}");
+        assert!(text.contains("Ctrl+O todos"), "context hint missing:\n{text}");
     }
 
     #[test]
