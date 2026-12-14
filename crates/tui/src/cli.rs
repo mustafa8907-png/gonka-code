@@ -34,14 +34,14 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /model      connect a provider and choose a model\n\
   /disconnect remove the saved provider connection\n\
   /update     check for and install the latest release\n\
-  /thinking   select thinking effort (Auto/Low/Medium/High)\n\
+  /thinking   select thinking effort (Auto/Low/Medium/High/XHigh/Max)\n\
   /effort     alias for /thinking\n\
   /quit       exit (also /q)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
   Shift+Tab switches the permission mode; ? lists shortcuts.\n\
   PgUp/PgDn or mouse wheel scroll the chat.\n\
-  Click a tool/thinking block, or press Ctrl+t, to expand it.\n\
+  Click a tool or thinking block to expand/collapse it in the chat. Ctrl+t toggles the latest block.\n\
   Press Esc once, then Esc again, to stop the active model.\n\
   Approvals: ↑/↓ picks Allow, Allow for this session, Deny or Deny for a reason.\n\
   Questions: ↑/↓ picks an option or Write an answer; Enter confirms.\n\
@@ -301,8 +301,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         MouseEventKind::ScrollUp => {
                             if app.modal_area.contains((mouse.column, mouse.row).into()) {
                                 app.scroll_overlay(-1);
-                            } else if app.inspector_area.contains((mouse.column, mouse.row).into()) {
-                                app.scroll_inspector(-3);
                             } else {
                                 app.scroll_chat(-3);
                             }
@@ -310,8 +308,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         MouseEventKind::ScrollDown => {
                             if app.modal_area.contains((mouse.column, mouse.row).into()) {
                                 app.scroll_overlay(1);
-                            } else if app.inspector_area.contains((mouse.column, mouse.row).into()) {
-                                app.scroll_inspector(3);
                             } else {
                                 app.scroll_chat(3);
                             }
@@ -463,12 +459,7 @@ async fn handle_action(
                 connection.thinking_effort = effort;
                 switch_provider(app, runtime, connection, SwitchKind::Thinking).await?;
             }
-            let label = match effort {
-                Some(ThinkingEffort::Low) => "low",
-                Some(ThinkingEffort::Medium) => "medium",
-                Some(ThinkingEffort::High) => "high",
-                None => "auto (provider default)",
-            };
+            let label = effort.map_or("auto (provider default)", ThinkingEffort::as_str);
             app.push_notice(format!("thinking effort: {label}"));
         }
         Action::ConnectProvider(connection) => {
@@ -1114,7 +1105,7 @@ fn print_help() {
               GONKA_CONTEXT_WINDOW (tokens, drives the ctx gauge)\n\
               GONKA_PRUNE_AFTER_TURNS, GONKA_PRUNE_MIN_CHARS\n\
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
-              GONKA_THINKING_EFFORT=auto|low|medium|high\n\
+              GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max\n\
          \n\
          commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -36,6 +37,11 @@ const TOOL: Color = Color::White;
 const THINKING: Color = Color::Gray;
 const WARNING: Color = Color::Gray;
 const ERROR: Color = Color::White;
+pub const DIFF_REMOVED: Color = Color::Rgb(248, 113, 113);
+pub const DIFF_ADDED: Color = Color::Rgb(90, 196, 126);
+const USER_BOX_BG: Color = Color::Rgb(48, 48, 48);
+const USER_BOX_BORDER: Color = Color::Rgb(148, 148, 148);
+const USER_BOX_TEXT: Color = Color::Rgb(237, 237, 237);
 /// Subtle accent for Gonka Code's own copy (branding, notices, onboarding),
 /// so our text reads as ours without breaking the monochrome terminal theme.
 pub const OUR_TEXT: Color = Color::Rgb(164, 198, 228);
@@ -94,7 +100,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("/ or Ctrl+F", "Search providers, brokers and models in picker lists"),
     ("r / d in Sessions", "Rename / delete the selected session"),
     ("Enter in Checkpoints", "Rewind files to the selected checkpoint"),
-    ("Click Ctrl+t", "Expand a tool or thinking block"),
+    ("Click / Ctrl+T", "Expand or collapse a tool or thinking block in the chat"),
     ("Ctrl+O", "Toggle the pinned todo panel above the prompt"),
     ("Ctrl+Y", "Copy the last reply or the focused block"),
     ("@ in prompt", "Mention a workspace file"),
@@ -128,6 +134,13 @@ pub struct QuestionRequest {
 struct ToolOutput {
     text: String,
     is_error: bool,
+    finished: bool,
+}
+
+impl ToolOutput {
+    fn finished(text: String, is_error: bool) -> Self {
+        Self { text, is_error, finished: true }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +194,6 @@ pub enum ClickAction {
     Thinking(usize),
     Approval { choice: usize },
     Question { choice: usize },
-    CloseOverlay,
     /// The `? for shortcuts` hint in the transcript footer.
     OpenShortcuts,
 }
@@ -204,7 +216,6 @@ pub enum Overlay {
     Models(ModelModal),
     Sessions(SessionsModal),
     Thinking(ThinkingModal),
-    Inspector(String),
     Git(GitModal),
     Checkpoints(CheckpointsModal),
     /// Key reference opened with `?`.
@@ -396,12 +407,7 @@ pub struct App {
     pub chat_width: u16,
     pub input: InputEditor,
     pub click_targets: Vec<ClickTarget>,
-    pub inspector_area: Rect,
     pub modal_area: Rect,
-    pub inspector_scroll: u16,
-    pub inspector_viewport: u16,
-    pub inspector_width: u16,
-    pub inspector_persistent: bool,
     pub animation_frame: u64,
     pub footer: Option<FooterStatus>,
     pub tmux: bool,
@@ -635,12 +641,7 @@ impl App {
             chat_width: 40,
             input: InputEditor::default(),
             click_targets: Vec::new(),
-            inspector_area: Rect::default(),
             modal_area: Rect::default(),
-            inspector_scroll: 0,
-            inspector_viewport: 1,
-            inspector_width: 40,
-            inspector_persistent: false,
             animation_frame: 0,
             footer: None,
             tmux: false,
@@ -689,16 +690,13 @@ impl App {
                     let matched = message
                         .tool_call_id
                         .as_deref()
-                        .is_some_and(|id| self.set_tool_output(id, output.clone(), false));
+                        .is_some_and(|id| self.set_tool_output(id, output.clone(), None));
                     if !matched {
                         self.entries.push(ChatEntry::Tool(ToolBlock {
                             id: message.tool_call_id.clone().unwrap_or_default(),
                             name: "tool".into(),
                             arguments: Value::Null,
-                            output: Some(ToolOutput {
-                                text: output,
-                                is_error: false,
-                            }),
+                            output: Some(ToolOutput::finished(output, false)),
                             expanded: false,
                             started_at: Instant::now(),
                             duration: None,
@@ -861,7 +859,6 @@ impl App {
                         expanded: false,
                     });
                     self.focused_block = Some(id);
-                    self.inspector_scroll = 0;
                 }
             }
             AgentEvent::ToolCall {
@@ -880,7 +877,6 @@ impl App {
                     duration: None,
                 }));
                 self.focused_block = Some(id);
-                self.inspector_scroll = 0;
             }
             AgentEvent::ToolResult {
                 id,
@@ -889,15 +885,12 @@ impl App {
                 is_error,
             } => {
                 self.seal_streams();
-                if !self.set_tool_output(&id, output.clone(), is_error) {
+                if !self.set_tool_output(&id, output.clone(), Some(is_error)) {
                     self.entries.push(ChatEntry::Tool(ToolBlock {
                         id,
                         name,
                         arguments: Value::Null,
-                        output: Some(ToolOutput {
-                            text: output,
-                            is_error,
-                        }),
+                        output: Some(ToolOutput::finished(output, is_error)),
                         expanded: false,
                         started_at: Instant::now(),
                         duration: None,
@@ -938,9 +931,13 @@ impl App {
                 } else {
                     None
                 };
-                // Keep the full question in the transcript if it is longer than
-                // the inline panel's preview, and as a record after answering.
-                self.entries.push(ChatEntry::Notice(format!("? {question}")));
+                // The tool entry shows the full question and its answer together.
+                // Keep a notice if the client did not receive a matching tool call.
+                if !self.entries.iter().rev().any(|entry| {
+                    matches!(entry, ChatEntry::Tool(tool) if tool.id == id && tool.name == "ask_user")
+                }) {
+                    self.entries.push(ChatEntry::Notice(format!("? {question}")));
+                }
                 self.follow_tail = true;
                 self.pending_question = Some(QuestionRequest { id, question, options });
             }
@@ -968,14 +965,8 @@ impl App {
                 self.follow_tail = true;
             }
             AgentEvent::PermissionModeChanged { mode } => {
-                self.seal_streams();
                 self.auto_approve_session = false;
                 self.permission_mode = mode;
-                self.entries.push(ChatEntry::Notice(format!(
-                    "permission mode: {}",
-                    mode.label()
-                )));
-                self.follow_tail = true;
             }
             AgentEvent::TodosUpdated { lines } => {
                 self.seal_streams();
@@ -1620,12 +1611,7 @@ impl App {
     }
 
     pub fn open_thinking(&mut self) {
-        let selected = match self.thinking_effort {
-            None => 0,
-            Some(ThinkingEffort::Low) => 1,
-            Some(ThinkingEffort::Medium) => 2,
-            Some(ThinkingEffort::High) => 3,
-        };
+        let selected = effort_index(self.thinking_effort);
         self.overlay = Some(Overlay::Thinking(ThinkingModal { selected }));
     }
 
@@ -1815,11 +1801,9 @@ impl App {
         };
         match target.action.clone() {
             ClickAction::ToggleBlock(id) => {
-                self.select_block(&id);
-                Action::None
-            }
-            ClickAction::CloseOverlay => {
-                self.overlay = None;
+                if self.overlay.is_none() {
+                    self.toggle_block(&id);
+                }
                 Action::None
             }
             ClickAction::OpenShortcuts => {
@@ -1944,19 +1928,6 @@ impl App {
         }
     }
 
-    pub fn scroll_inspector(&mut self, delta: i32) {
-        let total = self.render_inspector(self.inspector_width).len() as u32;
-        let viewport = self.inspector_viewport.max(1) as u32;
-        let maximum = total.saturating_sub(viewport);
-        let current = self.inspector_scroll as u32;
-        let next = if delta < 0 {
-            current.saturating_sub(delta.unsigned_abs())
-        } else {
-            current.saturating_add(delta as u32).min(maximum)
-        };
-        self.inspector_scroll = next.min(u16::MAX as u32) as u16;
-    }
-
     pub fn scroll_overlay(&mut self, delta: i32) {
         if self.overlay.is_none() && self.slash_menu_visible() {
             let count = self.slash_matches().len();
@@ -1967,10 +1938,6 @@ impl App {
                     self.slash_selected = (self.slash_selected + delta as usize).min(count - 1);
                 }
             }
-            return;
-        }
-        if matches!(self.overlay, Some(Overlay::Inspector(_))) {
-            self.scroll_inspector(delta);
             return;
         }
         let Some(overlay) = &mut self.overlay else {
@@ -2005,7 +1972,7 @@ impl App {
                 }
             }
             Overlay::Checkpoints(modal) => step(&mut modal.selected, modal.entries.len()),
-            Overlay::Thinking(modal) => step(&mut modal.selected, 4),
+            Overlay::Thinking(modal) => step(&mut modal.selected, THINKING_EFFORTS.len()),
             Overlay::Welcome(modal) => step(&mut modal.selected, 3),
             _ => {}
         }
@@ -2052,17 +2019,17 @@ impl App {
         }
     }
 
-    /// Accent color for the current permission mode (monochrome theme).
+    /// Accent for the status bar only; changing modes doesn't add a chat entry.
     pub fn permission_color(&self) -> Color {
         if self.auto_approve_session {
-            return Color::White;
+            return Color::Rgb(252, 165, 165);
         }
         match self.permission_mode {
-            PermissionMode::Ask => Color::Gray,
-            PermissionMode::Plan => Color::Rgb(96, 165, 250),
-            PermissionMode::AcceptEdits => Color::White,
+            PermissionMode::Ask => Color::Rgb(96, 165, 250),
+            PermissionMode::Plan => Color::Rgb(251, 146, 60),
+            PermissionMode::AcceptEdits => Color::Rgb(74, 222, 128),
             PermissionMode::Auto => Color::Gray,
-            PermissionMode::Yolo => Color::White,
+            PermissionMode::Yolo => Color::Rgb(252, 165, 165),
         }
     }
 
@@ -2152,23 +2119,23 @@ impl App {
     }
 
     pub fn render_chat(&self, width: u16) -> RenderedChat {
+        let message_width = usize::from(width);
         let width = width.max(20) as usize;
         let mut lines = Vec::new();
         let mut blocks = Vec::new();
-        for (index, entry) in self.entries.iter().enumerate() {
-            if index > 0 {
+        let mut previous_compact = false;
+        for entry in &self.entries {
+            let compact = match entry {
+                ChatEntry::Thinking { expanded, .. } => !*expanded,
+                ChatEntry::Tool(tool) => !tool.expanded && tool.name != "ask_user",
+                _ => false,
+            };
+            if !lines.is_empty() && !(previous_compact && compact) {
                 lines.push(Line::from(""));
             }
+            previous_compact = compact;
             match entry {
-                ChatEntry::User(text) => {
-                    push_prefixed(
-                        &mut lines,
-                        text,
-                        width,
-                        "› ",
-                        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                    );
-                }
+                ChatEntry::User(text) => push_user_box(&mut lines, text, message_width),
                 ChatEntry::Assistant { text, streaming } => {
                     let marker = if *streaming { "◆ " } else { "  " };
                     let rendered = crate::markdown::render(text, width.saturating_sub(2).max(1));
@@ -2201,8 +2168,10 @@ impl App {
                 } => {
                     let start = lines.len();
                     let selected = self.focused_block.as_deref() == Some(id.as_str());
-                    let mut spans = Vec::new();
-                    spans.push(Span::styled("› ", Style::default().fg(BORDER)));
+                    let mut spans = vec![Span::styled(
+                        if *expanded { "▾ " } else { "▸ " },
+                        Style::default().fg(BORDER),
+                    )];
                     if *streaming {
                         // Animated: a black↔white gradient band scrolls across
                         // the whole label — the moving, spreading gradient.
@@ -2220,12 +2189,8 @@ impl App {
                         if selected {
                             style = style.add_modifier(Modifier::UNDERLINED);
                         }
-                        spans.push(Span::styled("Thinking", style));
+                        spans.push(Span::styled("Thought", style));
                     }
-                    spans.push(Span::styled(
-                        if *expanded { " [-]" } else { " [+]" },
-                        Style::default().fg(BORDER),
-                    ));
                     if *streaming {
                         spans.push(Span::styled(
                             format!(" {}", self.spinner()),
@@ -2251,7 +2216,16 @@ impl App {
                 ChatEntry::Tool(tool) => {
                     let start = lines.len();
                     let selected = self.focused_block.as_deref() == Some(tool.id.as_str());
-                    render_tool_compact(&mut lines, tool, width, selected);
+                    if tool.name == "ask_user" {
+                        // The question and answer are already shown in full.
+                        render_question_tool(&mut lines, tool, message_width, selected);
+                        continue;
+                    }
+                    if tool.expanded {
+                        render_tool_expanded(&mut lines, tool, message_width, selected);
+                    } else {
+                        render_tool_compact(&mut lines, tool, message_width, selected);
+                    }
                     blocks.push(BlockRange {
                         id: tool.id.clone(),
                         start,
@@ -2308,37 +2282,6 @@ impl App {
         RenderedChat { lines, blocks }
     }
 
-    pub fn render_inspector(&self, width: u16) -> Vec<Line<'static>> {
-        let width = width.max(20) as usize;
-        let Some(id) = &self.focused_block else {
-            return vec![
-                Line::from(Span::styled("Inspector", Style::default().fg(TOOL).add_modifier(Modifier::BOLD))),
-                Line::from(""),
-                Line::from(Span::styled("Select a tool or thinking chip.", Style::default().fg(BORDER))),
-            ];
-        };
-        let mut lines = Vec::new();
-        for entry in &self.entries {
-            match entry {
-                ChatEntry::Thinking { id: block_id, text, .. } if block_id == id => {
-                    lines.push(border_line(width, "thinking", '┌', '┐', THINKING));
-                    for line in crate::markdown::render(text, width.saturating_sub(6).max(8)) {
-                        push_spans_wrapped(&mut lines, line.spans, width, "", true);
-                    }
-                    lines.push(border_line(width, "", '└', '┘', THINKING));
-                    return lines;
-                }
-                ChatEntry::Tool(tool) if &tool.id == id => {
-                    render_tool_detail(&mut lines, tool, width);
-                    return lines;
-                }
-                _ => {}
-            }
-        }
-        lines.push(Line::from(Span::styled("Selection no longer available.", Style::default().fg(BORDER))));
-        lines
-    }
-
     fn handle_overlay(
         &mut self,
         overlay: Overlay,
@@ -2372,18 +2315,6 @@ impl App {
                 }
                 (Some(Overlay::Welcome(modal)), Action::None)
             }
-            Overlay::Inspector(id) => match code {
-                KeyCode::Up | KeyCode::PageUp => {
-                    self.scroll_inspector(-3);
-                    (Some(Overlay::Inspector(id)), Action::None)
-                }
-                KeyCode::Down | KeyCode::PageDown => {
-                    self.scroll_inspector(3);
-                    (Some(Overlay::Inspector(id)), Action::None)
-                }
-                KeyCode::Esc => (None, Action::None),
-                _ => (Some(Overlay::Inspector(id)), Action::None),
-            },
             Overlay::Sessions(mut modal) => {
                 if modal.rename_input.is_none() && !modal.delete_armed {
                     if code == KeyCode::Esc && modal.query.is_some() {
@@ -2487,15 +2418,11 @@ impl App {
             Overlay::Thinking(mut modal) => {
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
-                    KeyCode::Down => modal.selected = (modal.selected + 1).min(3),
+                    KeyCode::Down => {
+                        modal.selected = (modal.selected + 1).min(THINKING_EFFORTS.len() - 1);
+                    }
                     KeyCode::Enter => {
-                        let effort = match modal.selected {
-                            1 => Some(ThinkingEffort::Low),
-                            2 => Some(ThinkingEffort::Medium),
-                            3 => Some(ThinkingEffort::High),
-                            _ => None,
-                        };
-                        return (None, Action::SetThinking(effort));
+                        return (None, Action::SetThinking(THINKING_EFFORTS[modal.selected].0));
                     }
                     KeyCode::Esc => return (None, Action::None),
                     _ => {}
@@ -3224,15 +3151,25 @@ impl App {
         }
     }
 
-    fn set_tool_output(&mut self, id: &str, output: String, is_error: bool) -> bool {
+    fn set_tool_output(&mut self, id: &str, output: String, live_error: Option<bool>) -> bool {
         for entry in self.entries.iter_mut().rev() {
             if let ChatEntry::Tool(tool) = entry {
                 if tool.id == id {
-                    tool.duration = Some(Instant::now().saturating_duration_since(tool.started_at));
-                    tool.output = Some(ToolOutput {
-                        text: output,
-                        is_error,
+                    tool.duration = live_error.map(|_| tool.started_at.elapsed());
+                    // A saved tool message has no error flag. For file edits,
+                    // recognize the success receipts so a failed write never
+                    // comes back as "Wrote" when a session is resumed.
+                    let is_error = live_error.unwrap_or_else(|| {
+                        if output.starts_with("[Pruned:") {
+                            return false;
+                        }
+                        match tool.name.as_str() {
+                            "create_file" => !output.starts_with("created "),
+                            "patch_file" => !output.starts_with("ok ("),
+                            _ => output == "interrupted by user",
+                        }
                     });
+                    tool.output = Some(ToolOutput::finished(output, is_error));
                     return true;
                 }
             }
@@ -3243,7 +3180,6 @@ impl App {
     /// Appends one streamed chunk to a still-running exec block. The final
     /// `ToolResult` later replaces this growing buffer.
     fn append_tool_output(&mut self, id: &str, chunk: String) {
-        self.follow_tail = true;
         for entry in self.entries.iter_mut().rev() {
             if let ChatEntry::Tool(tool) = entry {
                 if tool.id == id {
@@ -3253,6 +3189,7 @@ impl App {
                             tool.output = Some(ToolOutput {
                                 text: chunk,
                                 is_error: false,
+                                finished: false,
                             });
                         }
                     }
@@ -3267,30 +3204,33 @@ impl App {
             .iter()
             .filter_map(|entry| match entry {
                 ChatEntry::Thinking { id, .. } => Some(id.clone()),
-                ChatEntry::Tool(tool) => Some(tool.id.clone()),
+                ChatEntry::Tool(tool) if tool.name != "ask_user" => Some(tool.id.clone()),
                 _ => None,
             })
             .collect()
     }
 
-    fn select_block(&mut self, id: &str) {
-        self.focused_block = Some(id.to_string());
-        for entry in &mut self.entries {
-            if let ChatEntry::Thinking {
-                id: block_id,
-                expanded,
-                ..
-            } = entry
-            {
-                if block_id.as_str() == id {
-                    *expanded = !*expanded;
-                    return;
-                }
-            }
-        }
-        self.inspector_scroll = 0;
-        if !self.inspector_persistent {
-            self.overlay = Some(Overlay::Inspector(id.to_string()));
+    fn toggle_block(&mut self, id: &str) {
+        // Anchor the expanded block before its new lines can push its header
+        // off screen. Leave room below it for the output, even at the tail.
+        let anchor = {
+            let chat = self.render_chat(self.chat_width);
+            let Some(block) = chat.blocks.iter().find(|block| block.id == id) else {
+                return;
+            };
+            let scroll = usize::from(self.current_scroll(chat.lines.len()));
+            let row = block.start.saturating_sub(scroll).min(usize::from(self.chat_viewport) / 2);
+            block.start.saturating_sub(row).min(u16::MAX as usize) as u16
+        };
+        if let Some(expanded) = self.entries.iter_mut().find_map(|entry| match entry {
+            ChatEntry::Thinking { id: block_id, expanded, .. } if block_id.as_str() == id => Some(expanded),
+            ChatEntry::Tool(tool) if tool.id == id => Some(&mut tool.expanded),
+            _ => None,
+        }) {
+            *expanded = !*expanded;
+            self.focused_block = Some(id.to_string());
+            self.follow_tail = false;
+            self.chat_scroll = anchor;
         }
     }
 
@@ -3309,12 +3249,12 @@ impl App {
             None => 0,
         };
         let id = ids[next].clone();
-        self.select_block(&id);
+        self.toggle_block(&id);
     }
 
     fn toggle_last_block(&mut self) {
         if let Some(id) = self.block_ids().pop() {
-            self.select_block(&id);
+            self.toggle_block(&id);
         }
     }
 
@@ -3378,7 +3318,7 @@ impl App {
 
     fn toggle_focused_block(&mut self) {
         if let Some(id) = self.focused_block.clone() {
-            self.select_block(&id);
+            self.toggle_block(&id);
         }
     }
 }
@@ -3403,7 +3343,7 @@ pub fn approval_preview(request: &ApprovalRequest) -> Vec<String> {
 
 fn create_preview(arguments: &Value) -> Vec<String> {
     let path = string_argument(arguments, "path").unwrap_or("?");
-    let mut lines = vec![format!("create_file {path}")];
+    let mut lines = vec![format!("Write {path}")];
     if let Some(content) = string_argument(arguments, "content") {
         lines.extend(content.lines().map(|line| format!("+ {line}")));
     }
@@ -3412,7 +3352,7 @@ fn create_preview(arguments: &Value) -> Vec<String> {
 
 fn patch_preview(arguments: &Value) -> Vec<String> {
     let path = string_argument(arguments, "path").unwrap_or("?");
-    let mut lines = vec![format!("patch_file {path}")];
+    let mut lines = vec![format!("Edit {path}")];
     if let Some(patches) = arguments.get("patches").and_then(Value::as_array) {
         if patches.len() > 1 {
             lines.push(format!("{} patches", patches.len()));
@@ -3456,37 +3396,36 @@ fn string_argument<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
     arguments.get(key).and_then(Value::as_str)
 }
 
-fn render_tool_detail(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize) {
-    let mut detail = tool.clone();
-    detail.expanded = true;
-    render_tool(lines, &detail, width, None);
+pub const THINKING_EFFORTS: &[(Option<ThinkingEffort>, &str, &str)] = &[
+    (None, "Auto", "Keep the provider default"),
+    (Some(ThinkingEffort::Low), "Low", "Low reasoning budget"),
+    (Some(ThinkingEffort::Medium), "Medium", "Balanced reasoning budget"),
+    (Some(ThinkingEffort::High), "High", "High reasoning budget"),
+    (Some(ThinkingEffort::XHigh), "XHigh", "Extra high (model-dependent)"),
+    (Some(ThinkingEffort::Max), "Max", "Maximum (model-dependent)"),
+];
+
+fn effort_index(effort: Option<ThinkingEffort>) -> usize {
+    THINKING_EFFORTS.iter().position(|row| row.0 == effort).unwrap_or(0)
 }
 
 pub fn effort_label(effort: Option<ThinkingEffort>) -> &'static str {
-    match effort {
-        None => "auto",
-        Some(ThinkingEffort::Low) => "low",
-        Some(ThinkingEffort::Medium) => "medium",
-        Some(ThinkingEffort::High) => "high",
-    }
+    effort.map_or("auto", ThinkingEffort::as_str)
 }
 
 pub fn effort_color(effort: Option<ThinkingEffort>) -> Color {
     match effort {
         None => Color::DarkGray,
-        Some(ThinkingEffort::Low) => Color::Gray,
-        Some(ThinkingEffort::Medium) => Color::White,
-        Some(ThinkingEffort::High) => Color::White,
+        Some(ThinkingEffort::Low) => Color::Rgb(94, 207, 170),
+        Some(ThinkingEffort::Medium) => Color::Rgb(245, 183, 83),
+        Some(ThinkingEffort::High) => Color::Rgb(245, 104, 111),
+        Some(ThinkingEffort::XHigh) => Color::Rgb(223, 170, 253),
+        Some(ThinkingEffort::Max) => Color::Rgb(174, 119, 249),
     }
 }
 
 pub fn next_effort(effort: Option<ThinkingEffort>) -> Option<ThinkingEffort> {
-    match effort {
-        None => Some(ThinkingEffort::Low),
-        Some(ThinkingEffort::Low) => Some(ThinkingEffort::Medium),
-        Some(ThinkingEffort::Medium) => Some(ThinkingEffort::High),
-        Some(ThinkingEffort::High) => None,
-    }
+    THINKING_EFFORTS[(effort_index(effort) + 1) % THINKING_EFFORTS.len()].0
 }
 
 /// Dark end of the Pondering/Thinking gradient; the crest eases toward white,
@@ -3519,17 +3458,21 @@ fn line_style(selected: bool, color: Color) -> Style {
     }
 }
 
-/// Status mark for a tool title: running, succeeded or failed.
+/// Status mark for a tool title. The text is available when the block opens.
 fn tool_mark(tool: &ToolBlock) -> &'static str {
     match &tool.output {
-        None => "⏳",
-        Some(output) => {
-            if output.is_error {
-                "✗"
+        Some(output) if output.finished && output.is_error => "✗",
+        Some(output) if output.finished && output.text.starts_with("[Pruned:") => "·",
+        Some(output) if output.finished => {
+            if matches!(tool.name.as_str(), "create_file" | "patch_file")
+                && output.text.lines().skip(1).any(|line| line.starts_with("warning: "))
+            {
+                "⚠"
             } else {
                 "✓"
             }
         }
+        _ => "⏳",
     }
 }
 
@@ -3559,8 +3502,6 @@ fn push_diff_block(
     search: &str,
     replace: &str,
     width: usize,
-    indent: &str,
-    boxed: bool,
     limit: usize,
 ) {
     let old: Vec<&str> = search.lines().collect();
@@ -3575,29 +3516,25 @@ fn push_diff_block(
         if index < pairs {
             let remaining = limit - shown;
             if remaining >= 2 {
-                push_diff_pair(lines, old[index], new[index], width, indent, boxed, ERROR, ASSISTANT);
+                push_diff_pair(lines, old[index], new[index], width);
                 shown += 2;
             } else {
                 // Only one slot left: show the removal plainly.
-                push_single_diff_line(lines, true, old[index], width, indent, boxed);
+                push_single_diff_line(lines, true, old[index], width);
                 shown += 1;
             }
         } else if index < old.len() {
-            push_single_diff_line(lines, true, old[index], width, indent, boxed);
+            push_single_diff_line(lines, true, old[index], width);
             shown += 1;
         } else {
-            push_single_diff_line(lines, false, new[index], width, indent, boxed);
+            push_single_diff_line(lines, false, new[index], width);
             shown += 1;
         }
     }
-    if total > shown {
-        let extra = total - shown;
-        let note = format!("… {} more diff lines", extra);
-        if boxed {
-            push_box_line(lines, &note, width, Style::default().fg(BORDER));
-        } else {
-            push_prefixed(lines, &note, width, indent, Style::default().fg(BORDER));
-        }
+    let extra = old.len() + new.len() - shown;
+    if extra > 0 {
+        let note = format!("… {extra} more diff lines");
+        push_box_line(lines, &note, width, Style::default().fg(BORDER));
     }
 }
 
@@ -3606,31 +3543,17 @@ fn push_single_diff_line(
     removal: bool,
     text: &str,
     width: usize,
-    indent: &str,
-    boxed: bool,
 ) {
     let line = format!("{} {text}", if removal { "-" } else { "+" });
-    let color = if removal { ERROR } else { ASSISTANT };
-    if boxed {
-        push_box_line(lines, &line, width, Style::default().fg(color));
-    } else {
-        push_prefixed(lines, &line, width, indent, Style::default().fg(color));
-    }
+    let color = if removal { DIFF_REMOVED } else { DIFF_ADDED };
+    push_box_line(lines, &line, width, Style::default().fg(color));
 }
 
 /// Renders a paired `-`/`+` diff line set with the unchanged prefix and
-/// suffix kept normal and only the truly changed middle in bold. `boxed`
-/// selects the inspector box layout; otherwise the compact indent is used.
-fn push_diff_pair(
-    lines: &mut Vec<Line<'static>>,
-    old: &str,
-    new: &str,
-    width: usize,
-    indent: &str,
-    boxed: bool,
-    remove_color: Color,
-    add_color: Color,
-) {
+/// suffix kept normal and only the changed middle in bold.
+fn push_diff_pair(lines: &mut Vec<Line<'static>>, old: &str, new: &str, width: usize) {
+    let remove_color = DIFF_REMOVED;
+    let add_color = DIFF_ADDED;
     let old_chars: Vec<char> = old.chars().collect();
     let new_chars: Vec<char> = new.chars().collect();
     let mut prefix = 0;
@@ -3680,51 +3603,33 @@ fn push_diff_pair(
         addition.push(segment(&new_chars, (new_chars.len() - suffix, new_chars.len()), add_color, false));
     }
 
-    push_spans_wrapped(lines, removal, width, indent, boxed);
-    push_spans_wrapped(lines, addition, width, indent, boxed);
+    push_spans_wrapped(lines, removal, width);
+    push_spans_wrapped(lines, addition, width);
 }
 
-/// Wraps a styled span list as one logical line, in the box (`│ … │`) or
-/// compact-indent layout.
-fn push_spans_wrapped(
-    lines: &mut Vec<Line<'static>>,
-    spans: Vec<Span<'static>>,
-    width: usize,
-    indent: &str,
-    boxed: bool,
-) {
-    let content_width = if boxed {
-        width.saturating_sub(4).max(1)
-    } else {
-        width.saturating_sub(indent.width() + 2).max(1)
-    };
+/// Wraps a styled line inside the expanded diff box.
+fn push_spans_wrapped(lines: &mut Vec<Line<'static>>, spans: Vec<Span<'static>>, width: usize) {
+    let content_width = width.saturating_sub(4).max(1);
     let flat: Vec<(char, Style)> = spans
         .iter()
         .flat_map(|span| span.content.chars().map(move |c| (c, span.style)))
         .collect();
     for chunk in chunk_chars(&flat, content_width) {
-        let mut row = Vec::new();
-        if boxed {
-            row.push(Span::styled("│ ".to_string(), Style::default().fg(BORDER)));
-        } else {
-            row.push(Span::styled(indent.to_string(), Style::default().fg(BORDER)));
-        }
+        let mut row = vec![Span::styled("│ ", Style::default().fg(BORDER))];
         row.extend(
             chunk
                 .iter()
                 .map(|(character, style)| Span::styled(character.to_string(), *style)),
         );
-        if boxed {
-            let used: usize = chunk
-                .iter()
-                .map(|(character, _)| UnicodeWidthChar::width(*character).unwrap_or(0))
-                .sum();
-            let padding = content_width.saturating_sub(used);
-            row.push(Span::styled(
-                format!("{} │", " ".repeat(padding)),
-                Style::default().fg(BORDER),
-            ));
-        }
+        let used: usize = chunk
+            .iter()
+            .map(|(character, _)| UnicodeWidthChar::width(*character).unwrap_or(0))
+            .sum();
+        let padding = content_width.saturating_sub(used);
+        row.push(Span::styled(
+            format!("{} │", " ".repeat(padding)),
+            Style::default().fg(BORDER),
+        ));
         lines.push(Line::from(row));
     }
 }
@@ -3749,7 +3654,7 @@ fn chunk_chars(chars: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>>
 }
 
 /// Splits one `NNN | content` read-output line into dim number, border pipe
-/// and text-content spans so the inspector has a clear contrast hierarchy.
+/// and text-content spans for both compact and expanded file output.
 fn read_line_spans(source: &str, base_color: Color) -> Vec<Span<'static>> {
     if let Some(position) = source.find(" | ") {
         let (number, rest) = source.split_at(position);
@@ -3806,36 +3711,115 @@ fn push_read_box_line(lines: &mut Vec<Line<'static>>, source: &str, width: usize
     }
 }
 
-/// Compact transcript read line with the same number/pipe/content hierarchy.
-fn push_read_compact_line(
+fn render_question_tool(
     lines: &mut Vec<Line<'static>>,
-    source: &str,
+    tool: &ToolBlock,
     width: usize,
-    indent: &str,
+    selected: bool,
 ) {
-    let spans = read_line_spans(source, TEXT);
-    if spans.len() == 1 {
-        push_prefixed(lines, source, width, indent, Style::default().fg(BORDER));
-        return;
+    let question = string_argument(&tool.arguments, "question")
+        .map(str::trim)
+        .filter(|question| !question.is_empty());
+    if let Some(question) = question {
+        push_prefixed(lines, question, width, "? ", line_style(selected, OUR_TEXT));
+    } else {
+        push_prefixed(lines, "Question", width, "? ", line_style(selected, TOOL));
     }
-    let number_width = spans[0].content.width();
-    let content_width = width
-        .saturating_sub(indent.width() + number_width + 3)
-        .max(1);
-    let wrapped = hard_wrap(&spans[2].content, content_width);
-    for (index, line) in wrapped.iter().enumerate() {
-        let mut row = vec![Span::styled(indent.to_string(), Style::default().fg(BORDER))];
-        if index == 0 {
-            row.push(spans[0].clone());
-            row.push(Span::styled(" | ", Style::default().fg(BORDER)));
+    if let Some(output) = &tool.output {
+        // Restored sessions currently don't carry the tool's error flag.
+        if output.is_error
+            || question.is_none()
+            || output.text.starts_with("[Pruned:")
+            || matches!(output.text.as_str(), "interrupted by user" | "the user did not answer")
+        {
+            push_prefixed(lines, &output.text, width, "  ", Style::default().fg(DIM));
         } else {
-            row.push(Span::styled(
-                " ".repeat(number_width + 3),
-                Style::default().fg(BORDER),
-            ));
+            push_user_box(lines, &output.text, width);
         }
-        row.push(Span::styled(line.clone(), Style::default().fg(TEXT)));
-        lines.push(Line::from(row));
+    }
+}
+
+/// User-facing labels only. Tool IDs and arguments on the wire stay unchanged.
+pub fn tool_display_name(name: &str, completed: bool) -> Cow<'static, str> {
+    let label = match name {
+        "read" | "read_lines" => "Read",
+        "exec" => "Execute",
+        "create_file" if completed => "Wrote",
+        "create_file" => "Write",
+        "patch_file" if completed => "Edited",
+        "patch_file" => "Edit",
+        "grep" => "Search",
+        "glob" => "Find Files",
+        "git_status" => "Git Status",
+        "git_diff" => "Git Diff",
+        "git_log" => "Git History",
+        "todo" => "Tasks",
+        "ask_user" => "Question",
+        "use_skill" => "Load Skill",
+        "spawn_agent" => "Run Agent",
+        "spawn_agents" => "Run Agents",
+        "tool" | "" => "Tool",
+        other => {
+            let title = other
+                .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+                .filter_map(|word| {
+                    let mut chars = word.chars();
+                    let first = chars.next()?;
+                    Some(first.to_uppercase().chain(chars).collect::<String>())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            return if title.is_empty() { Cow::Borrowed("Tool") } else { Cow::Owned(title) };
+        }
+    };
+    Cow::Borrowed(label)
+}
+
+fn tool_subject(tool: &ToolBlock) -> Option<&str> {
+    let args = &tool.arguments;
+    match tool.name.as_str() {
+        "read" | "read_lines" | "create_file" | "patch_file" | "git_diff" | "git_log" => {
+            string_argument(args, "path")
+        }
+        "exec" => string_argument(args, "cmd").or_else(|| string_argument(args, "command")),
+        "grep" | "glob" => string_argument(args, "pattern"),
+        "use_skill" | "spawn_agent" => string_argument(args, "name"),
+        _ => None,
+    }
+}
+
+fn tool_heading(tool: &ToolBlock, expanded: bool) -> String {
+    let completed = tool.output.as_ref().is_some_and(|output| {
+        output.finished && !output.is_error && !output.text.starts_with("[Pruned:")
+    });
+    let mut title = format!("{} {}", tool_mark(tool), tool_display_name(&tool.name, completed));
+    if let Some(subject) = tool_subject(tool).map(str::trim).filter(|text| !text.is_empty()) {
+        let mut rows = subject.lines();
+        if let Some(line) = rows.next() {
+            let clean: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            title.push(' ');
+            title.push_str(&truncate_width(&clean, 96));
+            if rows.next().is_some() && !title.ends_with('…') {
+                title.push('…');
+            }
+        }
+    }
+    if expanded {
+        title.push_str(&tool_time(tool));
+    }
+    title
+}
+
+fn patch_pairs(arguments: &Value) -> Vec<(&str, &str)> {
+    fn pair(patch: &Value) -> Option<(&str, &str)> {
+        let search = string_argument(patch, "search").or_else(|| string_argument(patch, "old_text"));
+        let replace = string_argument(patch, "replace").or_else(|| string_argument(patch, "new_text"));
+        search.zip(replace)
+    }
+    if let Some(patches) = arguments.get("patches").and_then(Value::as_array) {
+        patches.iter().filter_map(pair).collect()
+    } else {
+        pair(arguments).into_iter().collect()
     }
 }
 
@@ -3845,198 +3829,66 @@ fn render_tool_compact(
     width: usize,
     selected: bool,
 ) {
-    let indent = "  ";
+    lines.push(Line::from(vec![
+        Span::styled("▸ ", Style::default().fg(BORDER)),
+        Span::styled(
+            truncate_width(&tool_heading(tool, false), width.saturating_sub(2)),
+            line_style(selected, TOOL),
+        ),
+    ]));
+}
+
+const TOOL_DETAIL_LIMIT: usize = 500;
+
+fn render_tool_expanded(
+    lines: &mut Vec<Line<'static>>,
+    tool: &ToolBlock,
+    width: usize,
+    selected: bool,
+) {
+    lines.push(
+        border_line(width, &format!("▾ {}", tool_heading(tool, true)), '┌', '┐', TOOL)
+            .style(line_style(selected, TOOL)),
+    );
     match tool.name.as_str() {
-        "read" | "read_lines" => {
-            let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-            let start = tool.arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
-            let end = tool
-                .arguments
-                .get("end")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| start.saturating_add(199));
-            lines.push(Line::from(Span::styled(
-                format!("› {} read {path}:{start}-{end}{}", tool_mark(tool), tool_time(tool)),
-                line_style(selected, TOOL),
-            )));
-            if let Some(output) = &tool.output {
-                if output.text.starts_with("[Pruned:") {
-                    push_prefixed(lines, &output.text, width, indent, Style::default().fg(WARNING));
-                } else {
-                    // Tool output already carries true line numbers.
-                    let shown: Vec<&str> = output.text.lines().take(5).collect();
-                    for source in &shown {
-                        push_read_compact_line(lines, source, width, indent);
-                    }
-                    let total = output.text.lines().count();
-                    if total > shown.len() {
-                        push_prefixed(
-                            lines,
-                            &format!("… {} more lines", total - shown.len()),
-                            width,
-                            indent,
-                            Style::default().fg(BORDER),
-                        );
-                    }
-                }
+        "read" | "read_lines" => render_read_detail(lines, tool, width),
+        "patch_file" => {
+            let pairs = patch_pairs(&tool.arguments);
+            if pairs.is_empty() {
+                push_tool_arguments(lines, tool, width);
+            }
+            for (search, replace) in pairs {
+                push_diff_block(lines, search, replace, width, TOOL_DETAIL_LIMIT);
             }
         }
         "create_file" => {
-            let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-            lines.push(Line::from(Span::styled(
-                format!("› {} create_file {path}{}", tool_mark(tool), tool_time(tool)),
-                line_style(selected, TOOL),
-            )));
             if let Some(content) = string_argument(&tool.arguments, "content") {
-                let limit = if tool.expanded { 500 } else { 6 };
-                push_diff_block(lines, "", &content, width, indent, false, limit);
+                push_diff_block(lines, "", content, width, TOOL_DETAIL_LIMIT);
             }
-            push_compact_status(lines, tool, width, indent);
-        }
-        "patch_file" => {
-            let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-            lines.push(Line::from(Span::styled(
-                format!("› {} patch_file {path}{}", tool_mark(tool), tool_time(tool)),
-                line_style(selected, TOOL),
-            )));
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-            if let Some(patches) = tool.arguments.get("patches").and_then(Value::as_array) {
-                for patch in patches {
-                    if let (Some(search), Some(replace)) = (
-                        string_argument(patch, "search"),
-                        string_argument(patch, "replace"),
-                    ) {
-                        pairs.push((search, replace));
-                    }
-                }
-            } else if let (Some(search), Some(replace)) = (
-                string_argument(&tool.arguments, "search"),
-                string_argument(&tool.arguments, "replace"),
-            ) {
-                pairs.push((search, replace));
-            }
-            for (search, replace) in pairs {
-                push_diff_block(lines, search, replace, width, indent, false, 6);
-            }
-            push_compact_status(lines, tool, width, indent);
         }
         "exec" => {
-            lines.push(Line::from(Span::styled(
-                format!("› {} exec{}", tool_mark(tool), tool_time(tool)),
-                line_style(selected, TOOL),
-            )));
             let command = string_argument(&tool.arguments, "cmd")
                 .or_else(|| string_argument(&tool.arguments, "command"))
                 .unwrap_or("?");
-            push_prefixed(lines, &format!("$ {command}"), width, indent, Style::default().fg(USER));
-            push_compact_output(lines, tool, width, indent, 2);
-            push_compact_status(lines, tool, width, indent);
+            for line in hard_wrap(&format!("$ {command}"), width.saturating_sub(4).max(1)) {
+                push_box_line(lines, &line, width, Style::default().fg(USER));
+            }
         }
-        _ => {
-            lines.push(Line::from(Span::styled(
-                format!("› {} {}{}", tool_mark(tool), tool.name, tool_time(tool)),
-                line_style(selected, TOOL),
-            )));
-            push_prefixed(
-                lines,
-                &tool_summary(&tool.name, &tool.arguments),
-                width,
-                indent,
-                Style::default().fg(BORDER),
-            );
-            push_compact_output(lines, tool, width, indent, 2);
-            push_compact_status(lines, tool, width, indent);
-        }
+        _ => push_tool_arguments(lines, tool, width),
     }
+    if !matches!(tool.name.as_str(), "read" | "read_lines") {
+        push_tool_output(lines, tool, width, TOOL_DETAIL_LIMIT);
+    }
+    lines.push(border_line(width, "", '└', '┘', TOOL));
 }
 
-fn push_compact_output(
-    lines: &mut Vec<Line<'static>>,
-    tool: &ToolBlock,
-    width: usize,
-    indent: &str,
-    limit: usize,
-) {
-    let Some(output) = &tool.output else {
-        return;
-    };
-    if output.text.starts_with("[Pruned:") {
-        push_prefixed(lines, &output.text, width, indent, Style::default().fg(WARNING));
-        return;
-    }
-    let color = if output.is_error { ERROR } else { ASSISTANT };
-    let content_width = width.saturating_sub(indent.width()).max(1);
-    let wrapped = hard_wrap(&output.text, content_width);
-    for line in wrapped.iter().take(limit) {
-        push_prefixed(lines, line, width, indent, Style::default().fg(color));
-    }
-    if wrapped.len() > limit {
-        push_prefixed(
-            lines,
-            &format!("… {} more output lines", wrapped.len() - limit),
-            width,
-            indent,
-            Style::default().fg(BORDER),
-        );
-    }
-}
-
-fn push_compact_status(
-    lines: &mut Vec<Line<'static>>,
-    tool: &ToolBlock,
-    width: usize,
-    indent: &str,
-) {
-    let Some(output) = &tool.output else {
-        return;
-    };
-    if output.text.starts_with("[Pruned:") {
-        return;
-    }
-    let (label, color) = if output.is_error {
-        ("error", ERROR)
-    } else {
-        ("ok", ASSISTANT)
-    };
-    push_prefixed(lines, label, width, indent, Style::default().fg(color));
-}
-
-fn render_tool(
-    lines: &mut Vec<Line<'static>>,
-    tool: &ToolBlock,
-    width: usize,
-    focused: Option<&str>,
-) {
-    let color = if focused == Some(tool.id.as_str()) {
-        Color::White
-    } else {
-        TOOL
-    };
-    match tool.name.as_str() {
-        "read" | "read_lines" => render_read_tool(lines, tool, width, color),
-        "patch_file" => render_patch_tool(lines, tool, width, color),
-        "create_file" => render_create_tool(lines, tool, width, color),
-        "exec" => render_exec_tool(lines, tool, width, color),
-        _ => render_generic_tool(lines, tool, width, color),
-    }
-}
-
-fn render_read_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-    let start = tool.arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
-    let end = tool
-        .arguments
-        .get("end")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| start.saturating_add(199));
-    let title = format!("{} read {path}:{start}-{end}{}", tool_mark(tool), tool_time(tool));
-    lines.push(border_line(width, &title, '┌', '┐', color));
+fn render_read_detail(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize) {
     if let Some(output) = &tool.output {
         if output.text.starts_with("[Pruned:") {
             push_box_line(lines, &output.text, width, Style::default().fg(WARNING));
         } else {
             // Tool output already carries true line numbers and a header.
-            let shown: Vec<&str> = output.text.lines().take(if tool.expanded { 500 } else { 4 }).collect();
+            let shown: Vec<&str> = output.text.lines().take(TOOL_DETAIL_LIMIT).collect();
             for source in &shown {
                 push_read_box_line(lines, source, width);
             }
@@ -4053,75 +3905,18 @@ fn render_read_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usi
     } else {
         push_box_line(lines, "reading…", width, Style::default().fg(BORDER));
     }
-    lines.push(border_line(width, "", '└', '┘', color));
 }
 
-fn render_patch_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-    let title = format!("{} patch_file {path}{}", tool_mark(tool), tool_time(tool));
-    lines.push(border_line(width, &title, '┌', '┐', color));
-    let search = string_argument(&tool.arguments, "search")
-        .or_else(|| string_argument(&tool.arguments, "old_text"));
-    let replace = string_argument(&tool.arguments, "replace")
-        .or_else(|| string_argument(&tool.arguments, "new_text"));
-    let limit = if tool.expanded { 500 } else { 8 };
-    match (search, replace) {
-        (Some(search), Some(replace)) => {
-            push_diff_block(lines, &search, &replace, width, "", true, limit);
+fn push_tool_arguments(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize) {
+    if let Ok(pretty) = serde_json::to_string_pretty(&tool.arguments) {
+        let wrapped = hard_wrap(&pretty, width.saturating_sub(4).max(1));
+        for line in wrapped.iter().take(TOOL_DETAIL_LIMIT) {
+            push_box_line(lines, line, width, Style::default().fg(BORDER));
         }
-        _ => {
-            if let Ok(pretty) = serde_json::to_string_pretty(&tool.arguments) {
-                for line in hard_wrap(&pretty, width.saturating_sub(4).max(1)).iter().take(limit) {
-                    push_box_line(lines, line, width, Style::default().fg(BORDER));
-                }
-            }
+        if wrapped.len() > TOOL_DETAIL_LIMIT {
+            push_box_line(lines, "… more arguments", width, Style::default().fg(BORDER));
         }
     }
-    push_tool_status(lines, tool, width);
-    lines.push(border_line(width, "", '└', '┘', color));
-}
-
-fn render_create_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    let path = string_argument(&tool.arguments, "path").unwrap_or("?");
-    let title = format!("{} create_file {path}{}", tool_mark(tool), tool_time(tool));
-    lines.push(border_line(width, &title, '┌', '┐', color));
-    let limit = if tool.expanded { 500 } else { 8 };
-    if let Some(content) = string_argument(&tool.arguments, "content") {
-        push_diff_block(lines, "", &content, width, "", true, limit);
-    }
-    push_tool_status(lines, tool, width);
-    lines.push(border_line(width, "", '└', '┘', color));
-}
-
-fn render_exec_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    lines.push(border_line(width, &format!("{} exec{}", tool_mark(tool), tool_time(tool)), '┌', '┐', color));
-    let command = string_argument(&tool.arguments, "cmd")
-        .or_else(|| string_argument(&tool.arguments, "command"))
-        .unwrap_or("?");
-    for line in hard_wrap(&format!("$ {command}"), width.saturating_sub(4).max(1)) {
-        push_box_line(lines, &line, width, Style::default().fg(USER));
-    }
-    push_tool_output(lines, tool, width, if tool.expanded { 500 } else { 2 });
-    push_tool_status(lines, tool, width);
-    lines.push(border_line(width, "", '└', '┘', color));
-}
-
-fn render_generic_tool(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, color: Color) {
-    lines.push(border_line(width, &format!("{} {}{}", tool_mark(tool), tool.name, tool_time(tool)), '┌', '┐', color));
-    let summary = tool_summary(&tool.name, &tool.arguments);
-    for line in hard_wrap(&summary, width.saturating_sub(4).max(1)) {
-        push_box_line(lines, &line, width, Style::default().fg(BORDER));
-    }
-    if tool.expanded {
-        if let Ok(pretty) = serde_json::to_string_pretty(&tool.arguments) {
-            for line in hard_wrap(&pretty, width.saturating_sub(4).max(1)).iter().take(40) {
-                push_box_line(lines, line, width, Style::default().fg(BORDER));
-            }
-        }
-    }
-    push_tool_output(lines, tool, width, if tool.expanded { 500 } else { 2 });
-    push_tool_status(lines, tool, width);
-    lines.push(border_line(width, "", '└', '┘', color));
 }
 
 fn push_tool_output(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize, limit: usize) {
@@ -4144,43 +3939,6 @@ fn push_tool_output(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usi
             width,
             Style::default().fg(BORDER),
         );
-    }
-}
-
-fn push_tool_status(lines: &mut Vec<Line<'static>>, tool: &ToolBlock, width: usize) {
-    let Some(output) = &tool.output else {
-        return;
-    };
-    if output.text.starts_with("[Pruned:") {
-        return;
-    }
-    let (label, color) = if output.is_error {
-        ("[err]", ERROR)
-    } else {
-        ("[ok]", ASSISTANT)
-    };
-    push_box_line(lines, label, width, Style::default().fg(color));
-}
-
-fn tool_summary(name: &str, arguments: &Value) -> String {
-    match name {
-        "read" | "read_lines" => {
-            let path = string_argument(arguments, "path").unwrap_or("?");
-            let start = arguments.get("start").and_then(Value::as_u64).unwrap_or(1);
-            let end = arguments
-                .get("end")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| start.saturating_add(199));
-            format!("{path}:{start}-{end}")
-        }
-        "patch_file" | "create_file" => string_argument(arguments, "path").unwrap_or("?").to_string(),
-        "exec" => format!(
-            "$ {}",
-            string_argument(arguments, "cmd")
-                .or_else(|| string_argument(arguments, "command"))
-                .unwrap_or("?")
-        ),
-        _ => serde_json::to_string(arguments).unwrap_or_else(|_| arguments.to_string()),
     }
 }
 
@@ -4220,7 +3978,36 @@ fn push_prefixed(
     }
 }
 
+fn push_user_box(lines: &mut Vec<Line<'static>>, text: &str, width: usize) {
+    let style = Style::default().fg(USER_BOX_TEXT).bg(USER_BOX_BG);
+    if width < 6 {
+        for row in hard_wrap(text, width) {
+            lines.push(Line::from(Span::styled(row, style)));
+        }
+        return;
+    }
+    let start = lines.len();
+    lines.push(border_line(width, "", '╭', '╮', USER_BOX_BORDER));
+    for row in hard_wrap(text, width - 4) {
+        push_styled_box_line(lines, &row, width, style, USER_BOX_BORDER);
+    }
+    lines.push(border_line(width, "", '╰', '╯', USER_BOX_BORDER));
+    for line in &mut lines[start..] {
+        line.style = line.style.bg(USER_BOX_BG);
+    }
+}
+
 fn push_box_line(lines: &mut Vec<Line<'static>>, content: &str, width: usize, style: Style) {
+    push_styled_box_line(lines, content, width, style, BORDER);
+}
+
+fn push_styled_box_line(
+    lines: &mut Vec<Line<'static>>,
+    content: &str,
+    width: usize,
+    style: Style,
+    border: Color,
+) {
     if width < 4 {
         lines.push(Line::from(Span::styled(content.to_string(), style)));
         return;
@@ -4229,11 +4016,11 @@ fn push_box_line(lines: &mut Vec<Line<'static>>, content: &str, width: usize, st
     let content = truncate_width(content, inner_width);
     let padding = inner_width.saturating_sub(content.width());
     lines.push(Line::from(vec![
-        Span::styled("│ ", Style::default().fg(BORDER)),
+        Span::styled("│ ", Style::default().fg(border)),
         Span::styled(content, style),
         Span::styled(
             format!("{} │", " ".repeat(padding)),
-            Style::default().fg(BORDER),
+            Style::default().fg(border),
         ),
     ]));
 }
@@ -4325,6 +4112,50 @@ mod tests {
 
     fn line_text(line: &Line<'_>) -> String {
         line.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn prompts_and_question_answers_render_in_gray_boxes() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.push_user("Change the layout".into());
+        app.handle_event(AgentEvent::ToolCall {
+            id: "q1".into(),
+            name: "ask_user".into(),
+            arguments: json!({"question": "Continue?"}),
+        });
+        app.handle_event(AgentEvent::QuestionRequired {
+            id: "q1".into(),
+            question: "Continue?".into(),
+            options: vec!["Yes".into(), "No".into()],
+        });
+        app.handle_event(AgentEvent::ToolResult {
+            id: "q1".into(),
+            name: "ask_user".into(),
+            output: "Yes".into(),
+            is_error: false,
+        });
+
+        let lines = app.chat_lines(24);
+        for text in ["Change the layout", "Yes"] {
+            let row = lines.iter().find(|line| line_text(line).contains(text)).unwrap();
+            assert!(line_text(row).starts_with("│ "));
+            assert_eq!(row.style.bg, Some(USER_BOX_BG));
+        }
+        assert_eq!(lines.iter().filter(|line| line_text(line).contains("Continue?")).count(), 1);
+    }
+
+    #[test]
+    fn permission_mode_updates_the_status_without_writing_a_notice() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::TokenStream("before ".into()));
+        app.follow_tail = false;
+        app.handle_event(AgentEvent::PermissionModeChanged { mode: PermissionMode::Plan });
+        assert_eq!(app.permission_mode_text(), "Plan");
+        assert_eq!(app.permission_color(), Color::Rgb(251, 146, 60));
+        assert!(!app.follow_tail);
+        app.handle_event(AgentEvent::TokenStream("after".into()));
+        assert_eq!(app.entries.len(), 1);
+        assert!(line_text(&app.chat_lines(40)[0]).contains("before after"));
     }
 
     #[test]
@@ -4466,7 +4297,7 @@ mod tests {
             id: "call-1".into(),
             name: "read".into(),
             arguments: serde_json::json!({ "path": "a.txt" }),
-            output: Some(ToolOutput { text: "file contents".into(), is_error: false }),
+            output: Some(ToolOutput::finished("file contents".into(), false)),
             expanded: true,
             started_at: Instant::now(),
             duration: None,
@@ -4655,17 +4486,13 @@ mod tests {
         let lines = app.chat_lines(60);
         assert!(lines.iter().any(|line| line_text(line).contains("⏳")));
 
-        app.set_tool_output("call_1", "done".into(), false);
-        let lines = app.chat_lines(60);
-        assert!(lines
-            .iter()
-            .any(|line| line_text(line).contains("✓ exec")));
+        app.append_tool_output("call_1", "partial output".into());
+        assert_eq!(render_text(&app, 60), "▸ ⏳ Execute ls");
+        app.set_tool_output("call_1", "done".into(), Some(false));
+        assert_eq!(render_text(&app, 60), "▸ ✓ Execute ls");
 
-        app.set_tool_output("call_1", "boom".into(), true);
-        let lines = app.chat_lines(60);
-        assert!(lines
-            .iter()
-            .any(|line| line_text(line).contains("✗ exec")));
+        app.set_tool_output("call_1", "boom".into(), Some(true));
+        assert_eq!(render_text(&app, 60), "▸ ✗ Execute ls");
 
         // Fixed duration renders as a human readable suffix.
         let mut app2 = App::new("mock", "mock", 0, None);
@@ -4673,15 +4500,61 @@ mod tests {
             id: "call_2".into(),
             name: "exec".into(),
             arguments: json!({"cmd":"ls"}),
-            output: Some(ToolOutput { text: "ok".into(), is_error: false }),
-            expanded: false,
+            output: Some(ToolOutput::finished("ok".into(), false)),
+            expanded: true,
             started_at: Instant::now(),
             duration: Some(Duration::from_millis(1200)),
         }));
         let lines = app2.chat_lines(60);
         assert!(lines
             .iter()
-            .any(|line| line_text(line).contains("✓ exec · 1.2s")));
+            .any(|line| line_text(line).contains("✓ Execute ls · 1.2s")));
+    }
+
+    #[test]
+    fn compact_activity_has_friendly_labels_and_no_argument_dump() {
+        let mut app = App::new("mock", "mock", 0, None);
+        for (id, name, arguments) in [
+            ("r", "read", json!({"path": "x.php", "start": 12})),
+            ("s", "grep", json!({"pattern": "needle", "include": "*.php"})),
+            ("g", "git_status", json!({})),
+        ] {
+            app.handle_event(AgentEvent::ToolCall { id: id.into(), name: name.into(), arguments });
+        }
+        assert_eq!(
+            render_text(&app, 80),
+            "▸ ⏳ Read x.php\n▸ ⏳ Search needle\n▸ ⏳ Git Status"
+        );
+        assert_eq!(tool_display_name("custom_lookup", false), "Custom Lookup");
+    }
+
+    #[test]
+    fn a_write_only_becomes_wrote_after_success() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::ToolCall {
+            id: "w".into(),
+            name: "create_file".into(),
+            arguments: json!({"path": "x.php", "content": "example"}),
+        });
+        assert_eq!(render_text(&app, 60), "▸ ⏳ Write x.php");
+        app.set_tool_output("w", "x.php already exists".into(), Some(true));
+        assert_eq!(render_text(&app, 60), "▸ ✗ Write x.php");
+        app.set_tool_output("w", "created x.php\nwarning: cannot undo".into(), Some(false));
+        assert_eq!(render_text(&app, 60), "▸ ⚠ Wrote x.php");
+    }
+
+    #[test]
+    fn restored_file_outcomes_do_not_call_a_denied_write_wrote() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.restore_history(&[
+            ChatMessage::assistant("", vec![ToolCall {
+                id: "w".into(),
+                name: "create_file".into(),
+                arguments: json!({"path": "x.php", "content": "example"}).to_string(),
+            }]),
+            ChatMessage::tool("w", "denied by user"),
+        ]);
+        assert_eq!(render_text(&app, 60), "▸ ✗ Write x.php");
     }
 
     #[test]
@@ -4710,8 +4583,8 @@ mod tests {
                 "search": "let value = compute(x);",
                 "replace": "let value = compute(y);"
             }),
-            output: Some(ToolOutput { text: "ok".into(), is_error: false }),
-            expanded: false,
+            output: Some(ToolOutput::finished("ok".into(), false)),
+            expanded: true,
             started_at: Instant::now(),
             duration: Some(Duration::from_millis(40)),
         }));
@@ -4719,16 +4592,12 @@ mod tests {
         let text: Vec<String> = lines.iter().map(|line| line_text(line)).collect();
         assert!(text.iter().any(|line| line.contains("- let value = compute(x);")));
         assert!(text.iter().any(|line| line.contains("+ let value = compute(y);")));
-        // The changed character is bold in both rows.
-        let changed: Vec<&Line<'static>> = lines
-            .iter()
-            .filter(|line| line_text(line).contains("compute("))
-            .collect();
-        assert!(changed.iter().any(|line| line
-            .spans
-            .iter()
-            .any(|span| span.content == "x" || span.content.contains('x')
-                && span.style.add_modifier.contains(Modifier::BOLD))));
+        for (character, color) in [("x", DIFF_REMOVED), ("y", DIFF_ADDED)] {
+            let span = lines.iter().flat_map(|line| &line.spans)
+                .find(|span| span.content == character).expect("changed character");
+            assert_eq!(span.style.fg, Some(color));
+            assert!(span.style.add_modifier.contains(Modifier::BOLD));
+        }
     }
 
     #[test]
@@ -4738,11 +4607,10 @@ mod tests {
             id: "call_4".into(),
             name: "read".into(),
             arguments: json!({"path":"a.rs"}),
-            output: Some(ToolOutput {
-                text: "a.rs · lines 1-2 of 10\n12 | fn main() {}\n13 | }".into(),
-                is_error: false,
-            }),
-            expanded: false,
+            output: Some(ToolOutput::finished(
+                "a.rs · lines 1-2 of 10\n12 | fn main() {}\n13 | }".into(), false,
+            )),
+            expanded: true,
             started_at: Instant::now(),
             duration: Some(Duration::from_millis(40)),
         }));
@@ -4785,18 +4653,17 @@ mod tests {
     #[test]
     fn clicks_pick_the_topmost_target() {
         let mut app = App::new("mock", "mock", 0, None);
-        app.overlay = Some(Overlay::Shortcuts);
         // Overlapping rects: the last-drawn (top-most) target must win.
         app.click_targets.push(ClickTarget {
             rect: Rect::new(0, 0, 10, 10),
-            action: ClickAction::ToggleBlock("bottom".into()),
+            action: ClickAction::Command("/help"),
         });
         app.click_targets.push(ClickTarget {
             rect: Rect::new(0, 0, 10, 10),
-            action: ClickAction::CloseOverlay,
+            action: ClickAction::OpenShortcuts,
         });
-        app.handle_mouse_click(5, 5);
-        assert!(app.overlay.is_none(), "top-most target should win");
+        assert_eq!(app.handle_mouse_click(5, 5), Action::None);
+        assert!(matches!(app.overlay, Some(Overlay::Shortcuts)));
     }
 
     #[test]
@@ -4811,10 +4678,7 @@ mod tests {
             id: "call_1".into(),
             name: "exec".into(),
             arguments: json!({"cmd":"ls"}),
-            output: Some(ToolOutput {
-                text: "a\nb".into(),
-                is_error: false,
-            }),
+            output: Some(ToolOutput::finished("a\nb".into(), false)),
             expanded: false,
             started_at: Instant::now(),
             duration: None,
@@ -4858,13 +4722,15 @@ mod tests {
         let mut app = App::new("mock", "mock", 0, None);
         app.handle_event(AgentEvent::Thinking("plan".into()));
         app.handle_event(AgentEvent::Thinking("ning".into()));
+        assert!(render_text(&app, 80).contains("▸ Thinking"));
         app.handle_event(AgentEvent::TokenStream("answer".into()));
         let rendered = render_text(&app, 80);
-        assert!(rendered.contains("› Thinking"));
+        assert!(rendered.contains("▸ Thought"));
+        assert!(!rendered.contains("▸ Thinking"));
         assert!(!rendered.contains("planning"));
         assert!(rendered.contains("answer"));
-        app.focused_block = Some("thinking-0".into());
-        assert!(render_inspector_text(&app, 80).contains("planning"));
+        app.toggle_block("thinking-0");
+        assert!(render_text(&app, 80).contains("planning"));
     }
 
     #[test]
@@ -4930,7 +4796,7 @@ mod tests {
         assert!(app.overlay.is_none());
         assert_eq!(app.focused_block.as_deref(), Some("thinking-0"));
         let rendered = render_text(&app, 80);
-        assert!(rendered.contains("[-]"));
+        assert!(rendered.contains("▾ Thinking"));
         assert!(rendered.contains("plan"));
     }
 
@@ -5163,6 +5029,26 @@ mod tests {
     }
 
     #[test]
+    fn thinking_menu_selects_xhigh_and_max() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.set_thinking_effort(Some(ThinkingEffort::High));
+        app.open_thinking();
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::SetThinking(Some(ThinkingEffort::XHigh))
+        );
+        app.set_thinking_effort(Some(ThinkingEffort::XHigh));
+        app.open_thinking();
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::SetThinking(Some(ThinkingEffort::Max))
+        );
+        assert_eq!(next_effort(Some(ThinkingEffort::Max)), None);
+    }
+
+    #[test]
     fn read_tool_shows_numbered_file_lines() {
         let mut app = App::new("mock", "mock", 0, None);
         app.handle_event(AgentEvent::ToolCall {
@@ -5177,15 +5063,16 @@ mod tests {
             is_error: false,
         });
         let chat = render_text(&app, 80);
-        assert!(chat.contains("✓ read src/main.rs:2-3"));
-        let inspector = render_inspector_text(&app, 80);
-        assert!(inspector.contains("read src/main.rs:2-3"));
-        assert!(inspector.contains("2 | fn main() {}"));
-        assert!(inspector.contains("3 | println!(\"hi\");"));
+        assert_eq!(chat, "▸ ✓ Read src/main.rs");
+        app.toggle_block("read-1");
+        let expanded = render_text(&app, 80);
+        assert!(expanded.contains("▾ ✓ Read src/main.rs"));
+        assert!(expanded.contains("2 | fn main() {}"));
+        assert!(expanded.contains("3 | println!(\"hi\");"));
     }
 
     #[test]
-    fn patch_tool_shows_diff_without_expansion() {
+    fn patch_tool_shows_colored_diff_only_when_expanded() {
         let mut app = App::new("mock", "mock", 0, None);
         app.handle_event(AgentEvent::ToolCall {
             id: "patch-1".into(),
@@ -5193,11 +5080,29 @@ mod tests {
             arguments: json!({"path": "a.txt", "search": "old", "replace": "new"}),
         });
         let chat = render_text(&app, 80);
-        assert!(chat.contains("⏳ patch_file a.txt"));
-        let inspector = render_inspector_text(&app, 80);
-        assert!(inspector.contains("patch_file a.txt"));
-        assert!(inspector.contains("- old"));
-        assert!(inspector.contains("+ new"));
+        assert_eq!(chat, "▸ ⏳ Edit a.txt");
+        app.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        let expanded = render_text(&app, 80);
+        assert!(expanded.contains("▾ ⏳ Edit a.txt"));
+        assert!(expanded.contains("- old"));
+        assert!(expanded.contains("+ new"));
+    }
+
+    #[test]
+    fn expanding_a_batch_patch_keeps_all_diffs() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::ToolCall {
+            id: "batch-patch".into(),
+            name: "patch_file".into(),
+            arguments: json!({"path": "a.txt", "patches": [
+                {"search": "first old", "replace": "first new"},
+                {"search": "second old", "replace": "second new"}
+            ]}),
+        });
+        app.toggle_block("batch-patch");
+        let expanded = render_text(&app, 80);
+        assert!(expanded.contains("- first old") && expanded.contains("+ first new"));
+        assert!(expanded.contains("- second old") && expanded.contains("+ second new"));
     }
 
     #[test]
@@ -5214,38 +5119,27 @@ mod tests {
     }
 
     #[test]
-    fn tool_chip_click_opens_inspector_on_narrow_layout() {
+    fn tool_detail_can_be_copied_and_closed_with_keyboard() {
         let mut app = App::new("mock", "mock", 0, None);
-        app.inspector_persistent = false;
         app.handle_event(AgentEvent::ToolCall {
-            id: "read-1".into(),
-            name: "read_lines".into(),
-            arguments: json!({"path": "a.rs", "start": 1, "end": 2}),
+            id: "exec-1".into(),
+            name: "exec".into(),
+            arguments: json!({"cmd": "printf hello"}),
         });
-        app.click_targets.push(ClickTarget {
-            rect: Rect { x: 0, y: 0, width: 20, height: 1 },
-            action: ClickAction::ToggleBlock("read-1".into()),
+        app.handle_event(AgentEvent::ToolResult {
+            id: "exec-1".into(),
+            name: "exec".into(),
+            output: "first\nsecond\nthird".into(),
+            is_error: false,
         });
-        app.handle_mouse_click(2, 0);
-        assert!(matches!(app.overlay, Some(Overlay::Inspector(ref id)) if id == "read-1"));
-    }
-
-    #[test]
-    fn tool_chip_click_selects_persistent_inspector() {
-        let mut app = App::new("mock", "mock", 0, None);
-        app.inspector_persistent = true;
-        app.handle_event(AgentEvent::ToolCall {
-            id: "read-1".into(),
-            name: "read_lines".into(),
-            arguments: json!({"path": "a.rs", "start": 1, "end": 2}),
-        });
-        app.click_targets.push(ClickTarget {
-            rect: Rect { x: 0, y: 0, width: 20, height: 1 },
-            action: ClickAction::ToggleBlock("read-1".into()),
-        });
-        app.handle_mouse_click(2, 0);
+        assert!(!render_text(&app, 80).contains("third"));
+        app.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert!(app.overlay.is_none());
-        assert_eq!(app.focused_block.as_deref(), Some("read-1"));
+        assert!(render_text(&app, 80).contains("third"));
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(app.take_pending_copy().as_deref(), Some("first\nsecond\nthird"));
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert!(!render_text(&app, 80).contains("third"));
     }
 
     #[test]
@@ -5278,7 +5172,7 @@ mod tests {
         };
         assert_eq!(
             approval_preview(&patch),
-            vec!["patch_file a.txt", "- old", "+ new"]
+            vec!["Edit a.txt", "- old", "+ new"]
         );
         let exec = ApprovalRequest {
             id: "2".into(),
@@ -5510,16 +5404,4 @@ mod tests {
             .join("\n")
     }
 
-    fn render_inspector_text(app: &App, width: u16) -> String {
-        app.render_inspector(width)
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }

@@ -15,9 +15,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     app::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
-        catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
+        catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, tool_display_name, App, ClickAction, ClickTarget, FooterTone, ModelModal,
         Overlay,
-        PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ACCENT, OUR_TEXT,
+        ACCENT, DIFF_ADDED, DIFF_REMOVED, OUR_TEXT, PRODUCT_NAME, PROVIDER_DESCRIPTIONS,
+        SHORTCUTS, SLASH_COMMANDS, THINKING_EFFORTS,
     },
     input::InputEditor,
     providers::{Connection, ProviderKind, GONKA_BROKERS},
@@ -28,6 +29,16 @@ use crate::{
 const DIM: Color = Color::DarkGray;
 const TEXT: Color = Color::Reset;
 const BLUE: Color = Color::White;
+
+/// Short display name for a model: strip a leading `provider/` prefix so
+/// narrow screens keep the context row readable (e.g. `deepseek-ai/DeepSeek-V4-Flash-0731`
+/// renders as `DeepSeek-V4-Flash-0731`).
+fn short_model(model: &str) -> &str {
+    match model.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name,
+        _ => model,
+    }
+}
 const LIGHT_BLUE: Color = Color::White;
 const YELLOW: Color = Color::Gray;
 const RED: Color = Color::White;
@@ -53,8 +64,6 @@ const CTX_BAR_CELLS: usize = 10;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     app.click_targets.clear();
-    app.inspector_persistent = false;
-    app.inspector_area = Rect::default();
     app.modal_area = Rect::default();
     let area = frame.area();
     if area.width < 12 || area.height < 8 {
@@ -422,18 +431,39 @@ fn render_todos_panel(frame: &mut Frame<'_>, area: Rect, app: &App, max_shown: u
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// Interpolate the context-pressure colors, from green through yellow and
+/// orange to red. The independently readable fill and percentage show usage
+/// even in terminals that don't render the color difference.
+fn context_fill_color(percent: u8) -> Color {
+    const STOPS: [(u8, [u8; 3]); 4] = [
+        (0, [10, 172, 35]),
+        (50, [251, 179, 21]),
+        (75, [241, 138, 89]),
+        (100, [220, 60, 61]),
+    ];
+    let percent = percent.min(100);
+    let start = match percent {
+        0..=50 => 0,
+        51..=75 => 1,
+        _ => 2,
+    };
+    let (from, a) = STOPS[start];
+    let (to, b) = STOPS[start + 1];
+    let range = u16::from(to - from);
+    let step = u16::from(percent - from);
+    let blend = |a: u8, b: u8| {
+        ((u16::from(a) * (range - step) + u16::from(b) * step + range / 2) / range) as u8
+    };
+    Color::Rgb(blend(a[0], b[0]), blend(a[1], b[1]), blend(a[2], b[2]))
+}
+
 fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let dir = short_dir(&app.workspace, (area.width / 3).max(8) as usize);
     let percent = app.context_percent();
     let filled = percent as usize * CTX_BAR_CELLS / 100;
-    let bar = format!(
-        "{}{}",
-        "▓".repeat(filled),
-        "░".repeat(CTX_BAR_CELLS - filled)
-    );
     let mut spans = vec![
         Span::styled(
-            app.model.clone(),
+            short_model(&app.model).to_string(),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -443,8 +473,9 @@ fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("  ·  ctx ", Style::default().fg(DIM)),
-        Span::styled(bar, Style::default().fg(DIM)),
-        Span::styled(format!(" {percent}%"), Style::default().fg(DIM)),
+        Span::styled("▓".repeat(filled), Style::default().fg(context_fill_color(percent))),
+        Span::styled("░".repeat(CTX_BAR_CELLS - filled), Style::default().fg(DIM)),
+        Span::styled(format!(" {percent}%"), Style::default().fg(TEXT)),
     ];
     let mut hint_rect: Option<Rect> = None;
     if !app.todo_lines.is_empty() {
@@ -696,10 +727,9 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Checkpoints(modal)) => {
                 1 + modal.entries.len().max(1) as u16 * 2 + 1
             }
-            Some(Overlay::Thinking(_)) => 1 + 4 + 1,
+            Some(Overlay::Thinking(_)) => 2 + THINKING_EFFORTS.len() as u16,
             Some(Overlay::Shortcuts) => 1 + SHORTCUTS.len() as u16 + 1,
             Some(Overlay::Welcome(_)) => 1 + 1 + 2 + 1 + 3 + 1,
-            Some(Overlay::Inspector(_)) => 1 + app.render_inspector(60).len().max(1) as u16 + 1,
             None => 5,
         };
         // +3 for the top border and the vertical padding inside the modal block.
@@ -767,7 +797,6 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Some(Overlay::Thinking(modal)) => render_thinking(frame, inner, app, modal.selected),
         Some(Overlay::Shortcuts) => render_shortcuts(frame, inner),
         Some(Overlay::Welcome(modal)) => render_welcome(frame, inner, app, modal.selected),
-        Some(Overlay::Inspector(_)) => render_inspector(frame, inner, app),
         None => {}
     }
 }
@@ -1496,23 +1525,18 @@ fn session_age(id: &str) -> String {
 }
 
 fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
-    use gonka_core::ThinkingEffort;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
     render_title(frame, chunks[0], "Thinking effort");
-    // The same color scale as the composer status row, so each effort level
-    // reads identically everywhere.
-    let efforts: [(Option<ThinkingEffort>, &str, &str); 4] = [
-        (None, "Auto", "Keep the provider default"),
-        (Some(ThinkingEffort::Low), "Low", "Low reasoning budget"),
-        (Some(ThinkingEffort::Medium), "Medium", "Balanced reasoning budget"),
-        (Some(ThinkingEffort::High), "High", "High reasoning budget"),
-    ];
-    let lines: Vec<Line<'_>> = efforts
+    let visible = usize::from(chunks[1].height).min(THINKING_EFFORTS.len());
+    let start = selected.saturating_sub(visible.saturating_sub(1));
+    let lines: Vec<Line<'_>> = THINKING_EFFORTS
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(index, (effort, name, description))| {
             let mut name_style = Style::default()
                 .fg(effort_color(*effort))
@@ -1535,25 +1559,8 @@ fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: u
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[1]);
-    push_list_targets(app, chunks[1], 0, efforts.len(), ClickAction::Thinking);
+    push_list_targets(app, chunks[1], start, THINKING_EFFORTS.len(), ClickAction::Thinking);
     render_footer_line(frame, chunks[2], "↑/↓ select · Enter apply · Esc close");
-}
-
-fn render_inspector(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
-        .split(area);
-    render_title(frame, chunks[0], "Inspector");
-    let lines = app.render_inspector(chunks[1].width);
-    let total = lines.len();
-    app.inspector_width = chunks[1].width;
-    app.inspector_viewport = chunks[1].height;
-    let maximum = total.saturating_sub(chunks[1].height as usize) as u16;
-    app.inspector_scroll = app.inspector_scroll.min(maximum);
-    frame.render_widget(Paragraph::new(lines).scroll((app.inspector_scroll, 0)), chunks[1]);
-    render_footer_line(frame, chunks[2], "↑/↓ scroll · Esc close");
-    app.click_targets.push(ClickTarget { rect: chunks[2], action: ClickAction::CloseOverlay });
 }
 
 fn render_form(
@@ -1712,7 +1719,7 @@ fn render_approval_inline(
     }
     let title = format!(
         " Approval required · {} ",
-        request.tool
+        tool_display_name(&request.tool, false)
     );
     frame.render_widget(
         Paragraph::new(truncate_with_ellipsis(&title, area.width as usize)).style(
@@ -1762,9 +1769,9 @@ fn render_approval_inline(
         } else if line.starts_with("@@") {
             Style::default().fg(BLUE)
         } else if line.starts_with('+') {
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            Style::default().fg(DIFF_ADDED).add_modifier(Modifier::BOLD)
         } else if line.starts_with('-') {
-            Style::default().fg(RED)
+            Style::default().fg(DIFF_REMOVED)
         } else if line.starts_with('$') {
             Style::default().fg(BLUE)
         } else {
@@ -2169,6 +2176,52 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_long_tool_output_expands_and_collapses_it_in_the_chat() {
+        let backend = TestBackend::new(50, 15);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock", 0, None);
+        for index in 0..16 {
+            app.push_notice(format!("Previous entry {index}"));
+        }
+        app.handle_event(gonka_core::AgentEvent::ToolCall {
+            id: "exec-1".into(),
+            name: "exec".into(),
+            arguments: serde_json::json!({"cmd": "printf example"}),
+        });
+        app.handle_event(gonka_core::AgentEvent::ToolResult {
+            id: "exec-1".into(),
+            name: "exec".into(),
+            output: (1..=30).map(|index| format!("output-{index:02}")).collect::<Vec<_>>().join("\n"),
+            is_error: false,
+        });
+        let tool_target = |app: &App| {
+            app.click_targets.iter().find(|target| {
+                matches!(&target.action, ClickAction::ToggleBlock(id) if id == "exec-1")
+            }).expect("tool block is visible and clickable").rect
+        };
+
+        draw_once(&mut terminal, &mut app);
+        assert!(!buffer_text(&terminal).contains("output-01"));
+        let target = tool_target(&app);
+        assert_eq!(target.height, 1);
+        app.handle_mouse_click(target.x + 3, target.y);
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("▾ ✓ Execute printf example"), "expanded header is still visible");
+        assert!(text.contains("output-03"), "the chat shows more command output");
+        assert!(text.contains("Type your message"), "the composer stays visible");
+        assert!(app.overlay.is_none());
+        assert_eq!(app.modal_area, Rect::default());
+
+        let target = tool_target(&app);
+        app.handle_mouse_click(target.x + 1, target.y);
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("▸ ✓ Execute printf example"));
+        assert!(!text.contains("output-01"));
+    }
+
+    #[test]
     fn question_renders_inline_above_composer_and_accepts_clicks() {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2305,6 +2358,20 @@ mod tests {
         draw_once(&mut terminal, &mut app);
         let text = buffer_text(&terminal);
         assert!(text.contains("▓▓▓▓▓░░░░░ 50%"), "bar should be half full");
+        let buffer = terminal.backend().buffer();
+        let filled = buffer.content.iter().find(|cell| cell.symbol() == "▓").unwrap();
+        let empty = buffer.content.iter().find(|cell| cell.symbol() == "░").unwrap();
+        assert_eq!(filled.fg, Color::Rgb(251, 179, 21).into());
+        assert_eq!(empty.fg, DIM.into());
+    }
+
+    #[test]
+    fn context_fill_color_follows_the_pressure_gradient() {
+        assert_eq!(context_fill_color(0), Color::Rgb(10, 172, 35));
+        assert_eq!(context_fill_color(25), Color::Rgb(131, 176, 28));
+        assert_eq!(context_fill_color(50), Color::Rgb(251, 179, 21));
+        assert_eq!(context_fill_color(75), Color::Rgb(241, 138, 89));
+        assert_eq!(context_fill_color(100), Color::Rgb(220, 60, 61));
     }
 }
 

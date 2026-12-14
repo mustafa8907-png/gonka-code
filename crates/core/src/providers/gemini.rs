@@ -133,6 +133,8 @@ impl GeminiProvider {
                 ThinkingEffort::Low => 512,
                 ThinkingEffort::Medium => 2_048,
                 ThinkingEffort::High => 8_192,
+                ThinkingEffort::XHigh => 12_288,
+                ThinkingEffort::Max => 24_576,
             };
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }

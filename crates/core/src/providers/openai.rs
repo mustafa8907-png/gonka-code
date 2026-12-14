@@ -122,11 +122,7 @@ impl OpenAiProvider {
             body["stream_options"] = json!({ "include_usage": true });
         }
         if let Some(effort) = self.config.thinking_effort {
-            body["reasoning_effort"] = json!(match effort {
-                ThinkingEffort::Low => "low",
-                ThinkingEffort::Medium => "medium",
-                ThinkingEffort::High => "high",
-            });
+            body["reasoning_effort"] = json!(effort.as_str());
         }
         if !request.tools.is_empty() {
             body["tools"] = Value::Array(request.tools.iter().map(tool_json).collect());
@@ -462,18 +458,21 @@ mod tests {
 
     #[test]
     fn request_body_includes_thinking_effort_when_selected() {
-        let provider = OpenAiProvider::new(OpenAiConfig {
-            api_key: Some("test".into()),
-            thinking_effort: Some(ThinkingEffort::High),
-            ..OpenAiConfig::default()
-        })
-        .unwrap();
         let request = ChatRequest {
             messages: vec![ChatMessage::user("hello")],
             tools: Vec::new(),
         };
-        let body = provider.request_body(&request);
-        assert_eq!(body["reasoning_effort"], "high");
+        for label in ["high", "xhigh", "max"] {
+            let effort = ThinkingEffort::from_config(label).unwrap();
+            assert!(effort.is_some());
+            let provider = OpenAiProvider::new(OpenAiConfig {
+                api_key: Some("test".into()),
+                thinking_effort: effort,
+                ..OpenAiConfig::default()
+            })
+            .unwrap();
+            assert_eq!(provider.request_body(&request)["reasoning_effort"], label);
+        }
     }
 
     #[test]

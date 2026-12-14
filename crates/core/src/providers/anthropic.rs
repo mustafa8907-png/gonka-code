@@ -125,6 +125,8 @@ impl AnthropicProvider {
                 ThinkingEffort::Low => 1_024,
                 ThinkingEffort::Medium => 4_096,
                 ThinkingEffort::High => 8_192,
+                ThinkingEffort::XHigh => 12_288,
+                ThinkingEffort::Max => 16_384,
             };
             body["max_tokens"] = json!(self.config.max_tokens.max(budget + 1_024));
             body["temperature"] = json!(1.0);
