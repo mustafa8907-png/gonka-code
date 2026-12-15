@@ -197,9 +197,9 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for dir in npm-dist/platform-*; do
-            npm publish "$dir" --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
+            npm publish "./$dir" --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
           done
       - name: Publish main package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish npm-dist/main --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
+        run: npm publish ./npm-dist/main --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
