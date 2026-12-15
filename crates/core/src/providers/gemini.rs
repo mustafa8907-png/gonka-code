@@ -15,7 +15,7 @@ use crate::llm::{
     ToolSpec, ThinkingEffort, Usage,
 };
 
-use super::common::{http_client, truncate, SseParser};
+use super::common::{http_client, http_error, SseParser};
 
 /// Gemini does not provide tool-call ids. A process-wide counter keeps ids
 /// unique across every request, so historical function responses still map to
@@ -183,11 +183,9 @@ impl LlmProvider for GeminiProvider {
 
             let status = response.status();
             if !status.is_success() {
+                let headers = response.headers().clone();
                 let detail = response.text().await.unwrap_or_default();
-                return Err(LlmError::Api(format!(
-                    "HTTP {status}: {}",
-                    truncate(&detail, 1_000)
-                )));
+                return Err(http_error(status, &headers, detail));
             }
 
             let upstream = response.bytes_stream();
@@ -196,11 +194,17 @@ impl LlmProvider for GeminiProvider {
             let state = StreamState::default();
 
             let events = stream::try_unfold(
-                (upstream, parser, pending, state, false),
-                |(mut upstream, mut parser, mut pending, mut state, mut done)| async move {
+                (upstream, parser, pending, state, false, None),
+                |(mut upstream, mut parser, mut pending, mut state, mut done, mut pending_error)| async move {
                     loop {
                         if let Some(event) = pending.pop_front() {
-                            return Ok(Some((event, (upstream, parser, pending, state, done))));
+                            return Ok(Some((
+                                event,
+                                (upstream, parser, pending, state, done, pending_error),
+                            )));
+                        }
+                        if let Some(error) = pending_error.take() {
+                            return Err(error);
                         }
                         if done {
                             return Ok(None);
@@ -219,6 +223,9 @@ impl LlmProvider for GeminiProvider {
                                         pending.push_back(LlmEvent::Done);
                                     } else {
                                         for event in parse_chunk(&payload, &mut state)? {
+                                            if matches!(event, LlmEvent::Done) {
+                                                done = true;
+                                            }
                                             pending.push_back(event);
                                         }
                                     }
@@ -228,19 +235,40 @@ impl LlmProvider for GeminiProvider {
                                 return Err(LlmError::Transport(error.to_string()));
                             }
                             None => {
+                                // EOF is only a normal end when a credible
+                                // terminator arrived: a candidate
+                                // `finishReason` (handled in `parse_chunk`,
+                                // which queues usage + `Done`) or a complete
+                                // `[DONE]` sentinel. The final unterminated
+                                // SSE payload may still carry that
+                                // terminator; anything else is truncated and
+                                // surfaces as a retryable error after queued
+                                // events drain, never as a synthetic `Done`.
+                                let unfinished = parser.has_unfinished_input();
                                 for payload in parser.finish() {
-                                    if payload.trim() != "[DONE]" {
+                                    if payload.trim() == "[DONE]" {
+                                        if !state.done {
+                                            state.done = true;
+                                            if !state.usage.is_zero() {
+                                                pending.push_back(LlmEvent::Usage(state.usage));
+                                            }
+                                            pending.push_back(LlmEvent::Done);
+                                        }
+                                    } else {
                                         for event in parse_chunk(&payload, &mut state)? {
                                             pending.push_back(event);
                                         }
                                     }
                                 }
                                 if !state.done {
-                                    state.done = true;
-                                    if !state.usage.is_zero() {
-                                        pending.push_back(LlmEvent::Usage(state.usage));
-                                    }
-                                    pending.push_back(LlmEvent::Done);
+                                    pending_error = Some(LlmError::Protocol(
+                                        if unfinished && parser.has_unfinished_input() {
+                                            "Gemini stream ended with an incomplete SSE event before finishReason"
+                                        } else {
+                                            "Gemini stream ended before finishReason"
+                                        }
+                                        .into(),
+                                    ));
                                 }
                                 done = true;
                             }
@@ -401,6 +429,8 @@ struct Chunk {
 #[derive(Debug, Deserialize)]
 struct Candidate {
     content: Option<Content>,
+    #[serde(rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -471,7 +501,13 @@ fn parse_chunk(payload: &str, state: &mut StreamState) -> Result<Vec<LlmEvent>, 
     }
 
     let mut events = Vec::new();
+    let mut finished = false;
     for candidate in chunk.candidates {
+        if let Some(reason) = &candidate.finish_reason {
+            if !reason.trim().is_empty() {
+                finished = true;
+            }
+        }
         let Some(content) = candidate.content else {
             continue;
         };
@@ -504,6 +540,16 @@ fn parse_chunk(payload: &str, state: &mut StreamState) -> Result<Vec<LlmEvent>, 
     }
     if let Some(usage) = chunk.usage_metadata {
         state.usage = state.usage.merge(usage.into_usage());
+    }
+    // A `finishReason` chunk is Gemini's credible terminator. Merge its
+    // `usageMetadata` first (above) so the terminal usage snapshot is not
+    // lost, then queue usage + `Done` exactly once.
+    if finished && !state.done {
+        state.done = true;
+        if !state.usage.is_zero() {
+            events.push(LlmEvent::Usage(state.usage));
+        }
+        events.push(LlmEvent::Done);
     }
     Ok(events)
 }
@@ -649,6 +695,135 @@ mod tests {
                 cache_read_input_tokens: 80,
                 cache_creation_input_tokens: 0,
             }
+        );
+    }
+
+    #[test]
+    fn finish_reason_emits_usage_then_done() {
+        let mut state = StreamState::default();
+        let events = parse_chunk(
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                LlmEvent::Delta("hi".into()),
+                LlmEvent::Usage(Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    ..Usage::default()
+                }),
+                LlmEvent::Done,
+            ]
+        );
+        assert!(state.done);
+    }
+
+    async fn serve_sse_once(body: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        format!("http://{address}")
+    }
+
+    async fn collect_stream(body: String) -> Vec<Result<LlmEvent, LlmError>> {
+        let base_url = serve_sse_once(body).await;
+        let provider = GeminiProvider::new(GeminiConfig {
+            base_url,
+            api_key: Some("test".into()),
+            ..GeminiConfig::default()
+        })
+        .unwrap();
+        let mut stream = provider
+            .stream_chat(ChatRequest {
+                messages: vec![ChatMessage::user("hi")],
+                tools: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut results = Vec::new();
+        while let Some(item) = stream.next().await {
+            results.push(item);
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn stream_without_finish_reason_is_a_retryable_error_not_done() {
+        let body =
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n".to_string();
+        let results = collect_stream(body).await;
+        assert!(matches!(
+            results.first(),
+            Some(Ok(LlmEvent::Delta(text))) if text == "hi"
+        ));
+        match results.last() {
+            Some(Err(error)) => {
+                assert!(error.is_retryable(), "{error}");
+                assert!(error.to_string().contains("finishReason"), "{error}");
+            }
+            other => panic!("expected retryable error, got {other:?}"),
+        }
+        assert!(!results
+            .iter()
+            .any(|item| matches!(item, Ok(LlmEvent::Done))));
+    }
+
+    #[tokio::test]
+    async fn stream_with_finish_reason_ends_with_usage_and_done() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2}}\n\n",
+        )
+        .to_string();
+        let results = collect_stream(body).await;
+        let events: Vec<LlmEvent> = results.into_iter().map(|item| item.unwrap()).collect();
+        assert_eq!(
+            events,
+            vec![
+                LlmEvent::Delta("hi".into()),
+                LlmEvent::Usage(Usage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    ..Usage::default()
+                }),
+                LlmEvent::Done,
+            ]
         );
     }
 

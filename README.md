@@ -2,25 +2,40 @@
 
 An open-source terminal coding agent for the [Gonka Network](https://gonka.ai) — a decentralized GPU network for AI inference. Gonka Code runs the whole coding loop (read, patch, run, verify) on models served by Gonka brokers through their OpenAI-compatible APIs.
 
+## Install with npm
+
+[![npm version](https://img.shields.io/npm/v/%40gonkacode%2fgonka-code)](https://www.npmjs.com/package/@gonkacode/gonka-code)
+
+```bash
+npm install -g @gonkacode/gonka-code
+gonka        # primary command (TUI)
+gonkacode    # same TUI app, long name
+gonkac       # same TUI app, short alias
+gonka-cli    # separate thin stdin/stdout client (not the TUI)
+```
+
+npm installs the platform package matching your system automatically — `@gonkacode/gonka-code-linux-x64-gnu` (Linux x64), `@gonkacode/gonka-code-win32-x64-msvc` (Windows x64), or `@gonkacode/gonka-code-darwin-arm64` (macOS arm64). Node.js 18 or newer is required. Update at any time with `gonka --upgrade` (or `/update` inside the TUI), which downloads the latest release from the npm registry, or simply re-run the `npm install -g` command above.
+
 ## Why Gonka Code
 
 - **Decentralized inference.** Pick a Gonka broker, paste its API key, and every model call goes through the Gonka Network instead of a single centralized provider.
 - **Terminal-native.** A fast Ratatui TUI with inline diffs, tool approvals, sessions, sub-agents and skills — no browser, no IDE lock-in.
-- **Monochrome by design.** Black-and-white theme: white text on the terminal's black background, no brand colors competing with your code.
+- **Terminal-native neutral theme.** The TUI paints no background of its own: primary text uses the terminal's default foreground over whatever background your terminal provides, so it stays readable on light as well as dark terminals. Styling is mostly monochrome, with dim gray secondary text and restrained functional color only where it carries meaning (diff +/- lines, the context-pressure bar, and effort/permission indicators).
 - **Bring your own key.** No middleman account, no subscription. Use any broker you like.
 
-## Install and run
+## Build from source
 
 ```bash
-cargo build --release
-./target/release/gonka        # primary command
-./target/release/gonkacode    # same app, long name
-./target/release/gonkac       # short alias
+cargo build --release --workspace
+./target/release/gonka        # primary command (TUI)
+./target/release/gonkacode    # same TUI app, long name
+./target/release/gonkac       # same TUI app, short alias
+./target/release/gonka-cli    # separate thin stdin/stdout client (not the TUI)
 ```
 
-On Windows the binaries are `gonka.exe`, `gonkacode.exe` and `gonkac.exe`.
+On Windows the binaries are `gonka.exe`, `gonkacode.exe`, `gonkac.exe` and `gonka-cli.exe`.
 
-Install into `~/.cargo/bin` with `cargo install --path .`.
+`cargo install --path .` installs only the root `gonka-code` package — the three TUI commands above (`gonka`, `gonkacode`, `gonkac`). It does not install `gonka-cli`, which is the separate `crates/cli` package/binary; build the workspace (as above) or run `cargo build --release -p gonka-cli` for it. The in-app updater (`/update`, `gonka --upgrade`) instead downloads the matching platform package from the npm registry (`@gonkacode/gonka-code`) and swaps all four binaries (`gonka`, `gonkacode`, `gonkac`, `gonka-cli`) in place; it no longer checks crates.io or builds from source.
 
 ## Connect to Gonka
 
@@ -74,8 +89,8 @@ Other providers (Claude, ChatGPT, Gemini and any custom OpenAI-compatible endpoi
 
 ```text
 crates/core/   gonka-core: agent loop, provider adapters, tools, event protocol
-crates/cli/    gonka-cli: thin stdin/stdout client
-crates/tui/    gonka-code package: terminal app (binaries: gonka, gonkacode, gonkac)
+crates/cli/    gonka-cli package: separate thin stdin/stdout client binary (not a TUI alias)
+crates/tui/    gonka-code TUI sources (root package binaries: gonka, gonkacode, gonkac)
 ```
 
 ## Builds and releases
@@ -84,11 +99,13 @@ All builds run on GitHub Actions (`.github/workflows/build.yml`):
 
 - Tests run on Ubuntu, including a Tmux smoke test of the TUI.
 - Release binaries for Linux (x86_64), Windows (x86_64) and macOS (arm64) are built for every push to `master` and can be downloaded from the workflow's artifacts.
-- Pushing a `v*` tag (for example `v0.3.0`) publishes a GitHub Release with all three archives attached:
+- Each release archive contains the three TUI commands (`gonka`, `gonkacode`, `gonkac`) plus `gonka-cli`, the separate stdin/stdout client, together with `README.md` and `LICENSE`. `gonka-cli` ships in the same archive for convenience; it is not part of the root `gonka-code` package that `cargo install --path .` installs.
+- Pushing a tag also publishes to npm: the three platform packages (`@gonkacode/gonka-code-linux-x64-gnu`, `@gonkacode/gonka-code-win32-x64-msvc`, `@gonkacode/gonka-code-darwin-arm64`) followed by the `@gonkacode/gonka-code` wrapper (template in `npm/`, published with provenance by the `npm-publish` job). The in-app updater checks and downloads from this registry.
+- Pushing a tag publishes a GitHub Release with all three archives attached. The tag must exactly match the workspace version in `Cargo.toml` (`[workspace.package] version`, currently `0.2.4`): the workflow verifies this before building and fails on a mismatch, so a tag can never label binaries built from a different version. For example, with the current version:
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.2.4
+git push origin v0.2.4
 ```
 
 ## License

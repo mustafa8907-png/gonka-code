@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -337,8 +338,11 @@ pub enum Action {
     },
     Answer { id: String, text: String },
     Scroll(i32),
-    FetchModels(Connection),
-    FetchCatalogue(Vec<Connection>),
+    /// Carries the unique request id of the loading modal that was opened
+    /// for this fetch, so a late response can be matched to (or rejected
+    /// against) the modal that is currently on screen.
+    FetchModels(u64, Connection),
+    FetchCatalogue(u64, Vec<Connection>),
     DeleteProfile(Connection),
     ConnectProvider(Connection),
     DisconnectProvider,
@@ -418,6 +422,14 @@ pub struct App {
     mention_dismissed: bool,
     slash_dismissed: bool,
     focused_block: Option<String>,
+    /// Monotonic ids for in-flight model/catalogue fetches. A response is
+    /// applied only when its id is still the pending one AND its loading
+    /// modal is still on screen, so a slow earlier fetch can never replace
+    /// a newer loading modal.
+    model_fetch_seq: u64,
+    pending_model_fetch: Option<u64>,
+    catalogue_fetch_seq: u64,
+    pending_catalogue_fetch: Option<u64>,
 }
 
 /// One-line descriptions for the provider rows, aligned with
@@ -570,9 +582,19 @@ pub fn catalogue_filter(entries: &[CatalogueEntry], query: Option<&str>) -> Vec<
 fn collect_workspace_files(root: &Path) -> Vec<String> {
     const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", "dist", "build", ".venv"];
     const MAX_FILES: usize = 5000;
+    const MAX_DIRS: usize = 20_000;
+    // Canonicalize once so every path below is compared against the real
+    // workspace root (e.g. /tmp -> /private/tmp) and symlink escapes are
+    // visible as paths outside it.
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut out: Vec<String> = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    visited.insert(root.clone());
+    let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
+        if visited.len() >= MAX_DIRS {
+            break;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -580,14 +602,31 @@ fn collect_workspace_files(root: &Path) -> Vec<String> {
             if out.len() >= MAX_FILES {
                 break;
             }
+            // `file_type` does not follow symlinks: symlinked directories
+            // (which `path.is_dir()` would happily descend into, including
+            // cycles back into the workspace or out of it) are skipped, as
+            // are symlinked files pointing outside the workspace.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             let path = entry.path();
-            if path.is_dir() {
-                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(path);
+            if file_type.is_dir() {
+                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+                    continue;
                 }
-            } else if path.is_file() && !name.starts_with('.') {
-                if let Ok(relative) = path.strip_prefix(root) {
+                let Ok(canonical) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canonical.starts_with(&root) || !visited.insert(canonical.clone()) {
+                    continue;
+                }
+                stack.push(canonical);
+            } else if file_type.is_file() && !name.starts_with('.') {
+                if let Ok(relative) = path.strip_prefix(&root) {
                     out.push(relative.to_string_lossy().replace('\\', "/"));
                 }
             }
@@ -650,6 +689,10 @@ impl App {
             slash_selected: 0,
             slash_dismissed: false,
             focused_block: None,
+            model_fetch_seq: 0,
+            pending_model_fetch: None,
+            catalogue_fetch_seq: 0,
+            pending_catalogue_fetch: None,
         }
     }
 
@@ -1606,8 +1649,30 @@ impl App {
         self.overlay = Some(Overlay::Welcome(WelcomeModal { selected: 0 }));
     }
 
-    pub fn start_model_fetch(&mut self, connection: Connection) {
+    fn allocate_model_fetch(&mut self) -> u64 {
+        self.model_fetch_seq = self.model_fetch_seq.wrapping_add(1);
+        if self.model_fetch_seq == 0 {
+            self.model_fetch_seq = 1;
+        }
+        self.pending_model_fetch = Some(self.model_fetch_seq);
+        self.model_fetch_seq
+    }
+
+    fn allocate_catalogue_fetch(&mut self) -> u64 {
+        self.catalogue_fetch_seq = self.catalogue_fetch_seq.wrapping_add(1);
+        if self.catalogue_fetch_seq == 0 {
+            self.catalogue_fetch_seq = 1;
+        }
+        self.pending_catalogue_fetch = Some(self.catalogue_fetch_seq);
+        self.catalogue_fetch_seq
+    }
+
+    /// Opens the loading modal for a model fetch and returns the unique
+    /// request id the eventual response must carry back.
+    pub fn start_model_fetch(&mut self, connection: Connection) -> u64 {
+        let request_id = self.allocate_model_fetch();
         self.overlay = Some(Overlay::Models(ModelModal::Loading { connection }));
+        request_id
     }
 
     pub fn open_thinking(&mut self) {
@@ -1636,13 +1701,49 @@ impl App {
         }));
     }
 
-    pub fn finish_model_fetch(&mut self, result: Result<Vec<String>, String>) {
+    /// Applies a model-fetch response only when `request_id` is still the
+    /// pending fetch and its loading modal is still on screen. A stale
+    /// response (user backed out and started a newer fetch, via keyboard
+    /// or click) is dropped without touching the newer modal. Returns
+    /// whether the response was applied.
+    pub fn finish_model_fetch_for(
+        &mut self,
+        request_id: u64,
+        result: Result<Vec<String>, String>,
+    ) -> bool {
+        if self.pending_model_fetch != Some(request_id) {
+            return false;
+        }
+        self.pending_model_fetch = None;
         // Only clear the overlay when it is still the matching loading state;
         // taking it first would close Providers/Shortcuts on a stale result.
+        let Some(Overlay::Models(ModelModal::Loading { connection })) = &self.overlay else {
+            return false;
+        };
+        let connection = connection.clone();
+        self.complete_model_fetch(connection, result);
+        true
+    }
+
+    pub fn finish_model_fetch(&mut self, result: Result<Vec<String>, String>) {
+        if let Some(request_id) = self.pending_model_fetch {
+            self.finish_model_fetch_for(request_id, result);
+            return;
+        }
+        // Untracked loading modal (constructed directly, e.g. in tests):
+        // keep the historical behaviour for that path only.
         let Some(Overlay::Models(ModelModal::Loading { connection })) = &self.overlay else {
             return;
         };
         let connection = connection.clone();
+        self.complete_model_fetch(connection, result);
+    }
+
+    fn complete_model_fetch(
+        &mut self,
+        connection: Connection,
+        result: Result<Vec<String>, String>,
+    ) {
         self.overlay = None;
         match result {
             Ok(models) => {
@@ -1670,7 +1771,37 @@ impl App {
         }
     }
 
+    /// Applies a catalogue response only when `request_id` is still the
+    /// pending catalogue fetch and that loading catalogue is still on
+    /// screen; a stale response never replaces a newer loading catalogue.
+    pub fn finish_catalogue_fetch_for(
+        &mut self,
+        request_id: u64,
+        entries: Vec<CatalogueEntry>,
+        errors: Vec<String>,
+    ) -> bool {
+        if self.pending_catalogue_fetch != Some(request_id) {
+            return false;
+        }
+        self.pending_catalogue_fetch = None;
+        self.apply_catalogue_fetch(entries, errors)
+    }
+
     pub fn finish_catalogue_fetch(&mut self, entries: Vec<CatalogueEntry>, errors: Vec<String>) {
+        if let Some(request_id) = self.pending_catalogue_fetch {
+            self.finish_catalogue_fetch_for(request_id, entries, errors);
+            return;
+        }
+        // Untracked loading catalogue (constructed directly, e.g. in
+        // tests): keep the historical behaviour for that path only.
+        self.apply_catalogue_fetch(entries, errors);
+    }
+
+    fn apply_catalogue_fetch(
+        &mut self,
+        entries: Vec<CatalogueEntry>,
+        errors: Vec<String>,
+    ) -> bool {
         let Some(Overlay::Models(ModelModal::Catalogue {
             entries: target,
             selected,
@@ -1679,10 +1810,10 @@ impl App {
             ..
         })) = &mut self.overlay
         else {
-            return;
+            return false;
         };
         if !*loading {
-            return;
+            return false;
         }
         *target = entries;
         *selected = 0;
@@ -1692,6 +1823,7 @@ impl App {
         } else {
             Some(errors.join("; "))
         };
+        true
     }
 
     pub fn handle_paste(&mut self, text: &str) {
@@ -1760,6 +1892,11 @@ impl App {
         }
         self.slash_dismissed = false;
         self.slash_selected = 0;
+        // A paste can create, extend or end a @mention query; restart its
+        // selection like ordinary typing does so a stale index can never
+        // point past (or at the wrong entry of) the new matches.
+        self.mention_dismissed = false;
+        self.mention_selected = 0;
     }
 
     pub fn handle_mouse_click(&mut self, x: u16, y: u16) -> Action {
@@ -2288,6 +2425,28 @@ impl App {
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> (Option<Overlay>, Action) {
+        // Modified chords must never trigger overlay shortcuts. Without
+        // this guard Ctrl+D reaches the `Char('d')` arms below and arms a
+        // session delete, deletes a saved profile or disconnects the
+        // provider; Ctrl+R would open rename, Ctrl+E cycle effort, and a
+        // modified Enter could confirm a destructive choice. (Shift alone
+        // is allowed: it is how uppercase letters are typed.) Ctrl+F is
+        // the one chord picker search legitimately owns, so it falls
+        // through to `filter_key`.
+        let ctrl_f = modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('f' | 'F'));
+        if !ctrl_f
+            && (modifiers.contains(KeyModifiers::CONTROL)
+                || modifiers.contains(KeyModifiers::ALT)
+                || modifiers.contains(KeyModifiers::SUPER)
+                || modifiers.contains(KeyModifiers::META)
+                // Shift+Enter must not confirm picker choices either
+                // (checkpoint rewind, provider connect, session delete).
+                || (modifiers.contains(KeyModifiers::SHIFT)
+                    && matches!(code, KeyCode::Enter)))
+        {
+            return (Some(overlay), Action::None);
+        }
         match overlay {
             Overlay::Shortcuts => match code {
                 KeyCode::Esc => (None, Action::None),
@@ -2348,7 +2507,11 @@ impl App {
                 }
                 if modal.delete_armed {
                     match code {
-                        KeyCode::Enter => {
+                        // Only a plain Enter confirms the deletion; a
+                        // modified chord (e.g. Shift+Enter) must not.
+                        KeyCode::Enter
+                            if !modifiers.contains(KeyModifiers::SHIFT) =>
+                        {
                             if let Some(id) = session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).and_then(|&index| modal.entries.get(index)).map(|entry| entry.id.clone()) {
                                 return (None, Action::DeleteSession(id));
                             }
@@ -2370,7 +2533,14 @@ impl App {
                             return (None, Action::ResumeSession(id));
                         }
                     }
-                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                    KeyCode::Char('d' | 'D') => {
+                        if session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).is_some() {
+                            modal.delete_armed = true;
+                        }
+                    }
+                    // Shift+Delete (and any Ctrl/Alt chord, rejected in
+                    // `handle_overlay`) must not arm a destructive action.
+                    KeyCode::Delete if !modifiers.contains(KeyModifiers::SHIFT) => {
                         if session_filter(&modal.entries, modal.query.as_deref()).get(modal.selected).is_some() {
                             modal.delete_armed = true;
                         }
@@ -2545,7 +2715,12 @@ impl App {
                     KeyCode::Down => {
                         selected = (selected + 1).min(filtered.len().saturating_sub(1));
                     }
-                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                    KeyCode::Char('d' | 'D') => {
+                        return (None, Action::DisconnectProvider);
+                    }
+                    // Shift+Delete (and any Ctrl/Alt chord, rejected in
+                    // `handle_overlay`) must not disconnect the provider.
+                    KeyCode::Delete if !modifiers.contains(KeyModifiers::SHIFT) => {
                         return (None, Action::DisconnectProvider);
                     }
                     KeyCode::Enter => {
@@ -2669,7 +2844,14 @@ impl App {
                     KeyCode::Down => {
                         selected = (selected + 1).min(rows.len().saturating_sub(1));
                     }
-                    KeyCode::Char('d' | 'D') | KeyCode::Delete => {
+                    KeyCode::Char('d' | 'D') => {
+                        if let Some(ProfileRow::Profile(index)) = rows.get(selected).copied() {
+                            return (None, Action::DeleteProfile(profiles[index].clone()));
+                        }
+                    }
+                    // Shift+Delete (and any Ctrl/Alt chord, rejected in
+                    // `handle_overlay`) must not delete a profile.
+                    KeyCode::Delete if !modifiers.contains(KeyModifiers::SHIFT) => {
                         if let Some(ProfileRow::Profile(index)) = rows.get(selected).copied() {
                             return (None, Action::DeleteProfile(profiles[index].clone()));
                         }
@@ -2678,14 +2860,16 @@ impl App {
                         match rows.get(selected).copied() {
                             Some(ProfileRow::Profile(index)) => {
                                 let connection = profiles[index].clone();
+                                let request_id = self.allocate_model_fetch();
                                 return (
                                     Some(Overlay::Models(ModelModal::Loading {
                                         connection: connection.clone(),
                                     })),
-                                    Action::FetchModels(connection),
+                                    Action::FetchModels(request_id, connection),
                                 );
                             }
                             Some(ProfileRow::Catalogue) => {
+                                let request_id = self.allocate_catalogue_fetch();
                                 return (
                                     Some(Overlay::Models(ModelModal::Catalogue {
                                         entries: Vec::new(),
@@ -2695,7 +2879,7 @@ impl App {
                                         error: None,
                                         brokers: profiles.len(),
                                     })),
-                                    Action::FetchCatalogue(profiles),
+                                    Action::FetchCatalogue(request_id, profiles),
                                 );
                             }
                             Some(ProfileRow::NewProvider) => {
@@ -2905,13 +3089,17 @@ impl App {
                             api_key,
                             base_url,
                             model: kind.default_model().to_string(),
-                            thinking_effort: None,
+                            // Honor the effort selected before connecting
+                            // (via /thinking); it is then persisted with
+                            // this profile on connect.
+                            thinking_effort: self.thinking_effort,
                         };
+                        let request_id = self.allocate_model_fetch();
                         (
                             Some(Overlay::Models(ModelModal::Loading {
                                 connection: connection.clone(),
                             })),
-                            Action::FetchModels(connection),
+                            Action::FetchModels(request_id, connection),
                         )
                     }
                     KeyCode::Esc => {
@@ -2985,11 +3173,12 @@ impl App {
                             if model.is_empty() {
                                 // Enter on an empty custom field asks the
                                 // provider for every available model again.
+                                let request_id = self.allocate_model_fetch();
                                 return (
                                     Some(Overlay::Models(ModelModal::Loading {
                                         connection: connection.clone(),
                                     })),
-                                    Action::FetchModels(connection),
+                                    Action::FetchModels(request_id, connection),
                                 );
                             }
                             let mut connection = connection;
@@ -3107,11 +3296,12 @@ impl App {
                         // model the provider exposes. While a search is
                         // active with no matches, Enter simply stays put.
                         if query.is_none() {
+                            let request_id = self.allocate_model_fetch();
                             return (
                                 Some(Overlay::Models(ModelModal::Loading {
                                     connection: connection.clone(),
                                 })),
-                                Action::FetchModels(connection),
+                                Action::FetchModels(request_id, connection),
                             );
                         }
                     }
@@ -4382,7 +4572,7 @@ mod tests {
             query: None,
         }));
         let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(action, Action::FetchModels(ref connection) if connection.name == "Dahl"));
+        assert!(matches!(action, Action::FetchModels(_, ref connection) if connection.name == "Dahl"));
 
         app.overlay = Some(Overlay::Models(ModelModal::Profiles {
             profiles: profiles.clone(),
@@ -4390,7 +4580,7 @@ mod tests {
             query: None,
         }));
         let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(action, Action::FetchCatalogue(ref list) if list.len() == 2));
+        assert!(matches!(action, Action::FetchCatalogue(_, ref list) if list.len() == 2));
         assert!(matches!(
             app.overlay,
             Some(Overlay::Models(ModelModal::Catalogue { loading: true, .. }))
@@ -5162,6 +5352,248 @@ mod tests {
         ));
     }
 
+    fn profile_connection(name: &str) -> Connection {
+        Connection {
+            kind: ProviderKind::Gonka,
+            name: name.into(),
+            api_key: "k".into(),
+            base_url: format!("https://{name}.example/v1"),
+            model: "m".into(),
+            thinking_effort: None,
+        }
+    }
+
+    #[test]
+    fn stale_model_fetch_never_replaces_newer_loading_modal() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let profiles = vec![profile_connection("Dahl"), profile_connection("JoinGonka")];
+        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+            profiles: profiles.clone(),
+            selected: 0,
+            query: None,
+        }));
+        let Action::FetchModels(first, _) = app.handle_key(KeyCode::Enter, KeyModifiers::NONE)
+        else {
+            panic!("profile enter should start a model fetch");
+        };
+        // Back out of the first fetch and start a second, newer one.
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+            profiles,
+            selected: 1,
+            query: None,
+        }));
+        let Action::FetchModels(second, _) = app.handle_key(KeyCode::Enter, KeyModifiers::NONE)
+        else {
+            panic!("second profile enter should start a model fetch");
+        };
+        assert_ne!(first, second);
+        // The slow first response arrives while the second modal loads.
+        assert!(!app.finish_model_fetch_for(first, Ok(vec!["stale-model".into()])));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Loading { connection }))
+                if connection.name == "JoinGonka"
+        ));
+        // The current response still applies.
+        assert!(app.finish_model_fetch_for(second, Ok(vec!["fresh-model".into()])));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Models { connection, models, .. }))
+                if connection.name == "JoinGonka"
+                    && models.len() == 1
+                    && models[0] == "fresh-model"
+        ));
+    }
+
+    #[test]
+    fn click_started_model_fetch_is_request_tracked() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+            profiles: vec![profile_connection("Dahl")],
+            selected: 0,
+            query: None,
+        }));
+        app.modal_area = Rect::new(0, 0, 40, 20);
+        app.click_targets.push(ClickTarget {
+            rect: Rect::new(1, 1, 10, 2),
+            action: ClickAction::Profile(0),
+        });
+        let Action::FetchModels(request_id, _) = app.handle_mouse_click(2, 2) else {
+            panic!("profile click should start a model fetch");
+        };
+        assert!(!app.finish_model_fetch_for(request_id + 999, Ok(vec!["stale".into()])));
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Loading { .. }))
+        ));
+        assert!(app.finish_model_fetch_for(request_id, Ok(vec!["fresh".into()])));
+    }
+
+    #[test]
+    fn stale_catalogue_fetch_never_replaces_newer_loading_catalogue() {
+        let mut app = App::new("mock", "mock", 0, None);
+        let profiles = vec![profile_connection("Dahl"), profile_connection("JoinGonka")];
+        let start_catalogue = |app: &mut App, profiles: Vec<Connection>| {
+            app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+                profiles,
+                selected: 2,
+                query: None,
+            }));
+            match app.handle_key(KeyCode::Enter, KeyModifiers::NONE) {
+                Action::FetchCatalogue(request_id, _) => request_id,
+                other => panic!("catalogue enter should fetch, got {other:?}"),
+            }
+        };
+        let first = start_catalogue(&mut app, profiles.clone());
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        let second = start_catalogue(&mut app, profiles.clone());
+        assert_ne!(first, second);
+        assert!(!app.finish_catalogue_fetch_for(
+            first,
+            vec![CatalogueEntry {
+                connection: profiles[0].clone(),
+                model: "stale".into(),
+            }],
+            Vec::new(),
+        ));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Catalogue { loading: true, entries, .. }))
+                if entries.is_empty()
+        ));
+        assert!(app.finish_catalogue_fetch_for(
+            second,
+            vec![CatalogueEntry {
+                connection: profiles[1].clone(),
+                model: "fresh".into(),
+            }],
+            Vec::new(),
+        ));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Catalogue { loading: false, entries, .. }))
+                if entries.len() == 1 && entries[0].model == "fresh"
+        ));
+    }
+
+    #[test]
+    fn ctrl_d_does_not_trigger_destructive_overlay_shortcuts() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }));
+        // Ctrl+D must not disconnect the provider.
+        assert_eq!(
+            app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            Action::None
+        );
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Providers { .. }))
+        ));
+        // Ctrl+D must not delete a saved profile.
+        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
+            profiles: vec![profile_connection("Dahl")],
+            selected: 0,
+            query: None,
+        }));
+        assert_eq!(
+            app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            Action::None
+        );
+        assert!(matches!(
+            app.overlay,
+            Some(Overlay::Models(ModelModal::Profiles { .. }))
+        ));
+        // Ctrl+D must not arm a session deletion; Ctrl+R must not rename.
+        app.open_sessions(vec![SessionSummary {
+            id: "one".into(),
+            title: None,
+            messages: 1,
+        }]);
+        assert_eq!(
+            app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            Action::None
+        );
+        assert_eq!(
+            app.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            Action::None
+        );
+        if let Some(Overlay::Sessions(modal)) = &app.overlay {
+            assert!(!modal.delete_armed);
+            assert!(modal.rename_input.is_none());
+        } else {
+            panic!("sessions overlay should stay open");
+        }
+        // Plain `d` still arms, but Shift+Enter must not confirm the delete.
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::SHIFT),
+            Action::None
+        );
+        if let Some(Overlay::Sessions(modal)) = &app.overlay {
+            assert!(modal.delete_armed);
+        } else {
+            panic!("modified Enter must not confirm a destructive action");
+        }
+    }
+
+    #[test]
+    fn api_key_connect_stamps_the_selected_thinking_effort() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.set_thinking_effort(Some(ThinkingEffort::High));
+        app.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }));
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('k'), KeyModifiers::NONE);
+        let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            action,
+            Action::FetchModels(_, ref connection)
+                if connection.thinking_effort == Some(ThinkingEffort::High)
+        ));
+    }
+
+    #[test]
+    fn paste_resets_mention_selection() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.mention_selected = 7;
+        app.mention_dismissed = true;
+        app.slash_selected = 3;
+        app.handle_paste("@src/ma");
+        assert_eq!(app.mention_selected, 0);
+        assert!(!app.mention_dismissed);
+        assert_eq!(app.slash_selected, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mention_scan_skips_symlinked_dirs_files_and_cycles() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gonka-mention-symlink-{}-{stamp}",
+            std::process::id()
+        ));
+        let outside = root.join("outside");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(workspace.join("real/file.txt"), "x").unwrap();
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(&workspace, workspace.join("loop")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.txt"),
+            workspace.join("linkfile.txt"),
+        )
+        .unwrap();
+
+        let files = collect_workspace_files(&workspace);
+        assert_eq!(files, vec!["real/file.txt".to_string()], "{files:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn approval_preview_shows_patch_diff_and_exec_command() {
         let patch = ApprovalRequest {
@@ -5348,7 +5780,7 @@ mod tests {
         app.start_model_fetch(connection);
         app.finish_model_fetch(Ok(Vec::new()));
         let action = app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(action, Action::FetchModels(_)));
+        assert!(matches!(action, Action::FetchModels(_, _)));
         assert!(matches!(
             app.overlay,
             Some(Overlay::Models(ModelModal::Loading { .. }))

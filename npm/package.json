@@ -1,0 +1,33 @@
+{
+  "name": "@gonkacode/gonka-code",
+  "version": "0.2.4",
+  "description": "Terminal coding agent for the Gonka decentralized GPU network",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mustafa8907-png/gonka-code.git"
+  },
+  "homepage": "https://github.com/mustafa8907-png/gonka-code#readme",
+  "bugs": {
+    "url": "https://github.com/mustafa8907-png/gonka-code/issues"
+  },
+  "bin": {
+    "gonka": "bin/gonka.js",
+    "gonkacode": "bin/gonkacode.js",
+    "gonkac": "bin/gonkac.js",
+    "gonka-cli": "bin/gonka-cli.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@gonkacode/gonka-code-linux-x64-gnu": "0.2.4",
+    "@gonkacode/gonka-code-win32-x64-msvc": "0.2.4",
+    "@gonkacode/gonka-code-darwin-arm64": "0.2.4"
+  }
+}

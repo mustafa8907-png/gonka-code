@@ -14,6 +14,12 @@ pub const COMPACTED_SUMMARY_PREFIX: &str = "Conversation summary (compacted):\n"
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Serializes appends within this process. The "terminate a torn trailing
+/// line, then write" sequence in [`Session::append`] is check-then-write:
+/// without a lock (plus the cross-process file lock taken there) two
+/// concurrent appends can interleave and corrupt each other's lines.
+static SESSION_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One append-only line in a session transcript.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -50,6 +56,9 @@ impl Session {
         let mut line = serde_json::to_string(record)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         line.push('\n');
+        let _guard = SESSION_APPEND_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Created lazily here, not by `create()`: a session only materialises
         // once something is actually recorded in it.
         if let Some(parent) = self.path.parent() {
@@ -60,6 +69,22 @@ impl Session {
             .append(true)
             .read(true)
             .open(&self.path)?;
+        // Cross-process appends (two gonka-code processes on one transcript)
+        // take an advisory lock before the check-then-write below, so lines
+        // from concurrent writers cannot interleave. The lock lives on a
+        // sibling `<transcript>.lock` file, not the transcript itself:
+        // closing it at scope end releases the lock (flock/LockFileEx are
+        // handle-bound), and locking a sibling means Windows byte-range
+        // locking can never deny a concurrent reader of the transcript --
+        // mandatory byte locks on the transcript's own bytes would.
+        let mut lock_path = self.path.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(lock_path)?;
+        crate::paths::lock_file_exclusive(&lock_file)?;
         // A crash mid-write can leave one partial trailing line. Terminate it
         // before appending, otherwise the next record is concatenated onto
         // the fragment and both lines are lost when the transcript is read.
@@ -108,16 +133,32 @@ impl Session {
 
     pub fn records(&self) -> io::Result<Vec<SessionRecord>> {
         let file = File::open(&self.path)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut records = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
+        // Read raw byte lines, not `BufRead::lines`: a crash mid-write can
+        // tear a multi-byte UTF-8 character, and `lines()` would surface
+        // that as an `InvalidData` error for the whole session. Only the
+        // torn/malformed record itself is skipped; genuine I/O errors
+        // (permission denied, reading a directory, ...) still propagate.
+        let mut raw_line: Vec<u8> = Vec::new();
+        loop {
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+                raw_line.pop();
+            }
+            if raw_line.iter().all(|byte| byte.is_ascii_whitespace()) {
                 continue;
             }
-            // A crash can leave one partial trailing line. Ignore malformed
-            // records instead of making the whole session unreadable.
-            if let Ok(record) = serde_json::from_str::<SessionRecord>(&line) {
+            let Ok(line) = std::str::from_utf8(&raw_line) else {
+                continue;
+            };
+            if let Ok(record) = serde_json::from_str::<SessionRecord>(line) {
                 records.push(record);
             }
         }
@@ -285,15 +326,21 @@ impl SessionManager {
             })
             .collect();
         paths.sort();
+        // Sessions this code writes always have UTF-8 ids. A non-UTF-8 stem
+        // would lossy-collapse to the empty id and collide with other such
+        // files (rename/delete by id could then hit the wrong transcript),
+        // so skip those files instead of inventing an id for them.
         Ok(paths
             .into_iter()
-            .map(|path| {
-                let id = path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                Session { id, path }
+            .filter_map(|path| {
+                let id = path.file_stem()?.to_str()?;
+                if id.is_empty() {
+                    return None;
+                }
+                Some(Session {
+                    id: id.to_string(),
+                    path,
+                })
             })
             .collect())
     }
@@ -557,6 +604,67 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].id(), old.id());
         assert_eq!(sessions[1].id(), fresh.id());
+    }
+
+    #[test]
+    fn torn_utf8_record_is_skipped_but_valid_records_survive() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create();
+        session
+            .append_message(&ChatMessage::user("before"))
+            .unwrap();
+        // Simulate a crash tearing a multi-byte character: raw invalid
+        // UTF-8 bytes on their own line, then a valid record after them.
+        // `BufRead::lines` would fail the whole read with InvalidData;
+        // recovery must skip only the bad record.
+        {
+            let mut file = OpenOptions::new().append(true).open(session.path()).unwrap();
+            file.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+        }
+        session
+            .append_message(&ChatMessage::user("after"))
+            .unwrap();
+
+        let messages = session.messages().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content.as_deref(), Some("before"));
+        assert_eq!(messages[1].content.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn records_propagates_real_io_errors() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create();
+        // A directory where the transcript should be is a real I/O error,
+        // not a bad record to skip.
+        fs::create_dir_all(session.path()).unwrap();
+        assert!(session.records().is_err());
+    }
+
+    #[test]
+    fn concurrent_appends_do_not_interleave_lines() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create();
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let session = session.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    session
+                        .append_message(&ChatMessage::user(format!("writer-{index}")))
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        // Every append landed as one intact, parseable line.
+        assert_eq!(session.records().unwrap().len(), 80);
+        assert_eq!(session.messages().unwrap().len(), 80);
     }
 
     #[test]

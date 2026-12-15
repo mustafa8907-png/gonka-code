@@ -12,9 +12,13 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TEXT: Color = Color::Reset;
-const ACCENT: Color = Color::White;
-const CODE: Color = Color::Gray;
-const LINK: Color = Color::White;
+// Emphasis follows the terminal's default foreground (Reset, usually bold or
+// underlined at the use site) rather than a fixed white/pale color, so
+// headings and links stay readable on light terminal backgrounds too. Code
+// uses a mid gray that reads on both dark and light backgrounds.
+const ACCENT: Color = Color::Reset;
+const CODE: Color = Color::DarkGray;
+const LINK: Color = Color::Reset;
 const DIM: Color = Color::DarkGray;
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -47,7 +51,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 .get(index + 1)
                 .is_some_and(|next| is_table_separator(next.trim_start()))
         {
-            let mut rows = Vec::new();
+            let mut rows = vec![parse_table_row(trimmed)];
+            // Skip the separator row entirely: push_table draws its own rule,
+            // so keeping the separator as a body row would render it twice.
+            index += 2;
             while index < source.len() && is_table_row(source[index].trim_start()) {
                 rows.push(parse_table_row(source[index].trim_start()));
                 index += 1;
@@ -82,15 +89,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         let hashes = trimmed.chars().take_while(|character| *character == '#').count();
         if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
             let content = trimmed[hashes..].trim();
-            lines.extend(wrap_spans(
-                vec![Span::styled(
-                    content.to_string(),
-                    Style::default()
-                        .fg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                )],
-                width,
-            ));
+            let heading_style = Style::default()
+                .fg(ACCENT)
+                .add_modifier(Modifier::BOLD);
+            lines.extend(wrap_spans(inline_spans(content, heading_style), width));
             index += 1;
             continue;
         }
@@ -140,31 +142,36 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// A raw markdown table row: leading and trailing `|` with `|`-separated cells.
+/// A raw markdown table row: `|`-separated cells. As in GitHub-flavored
+/// markdown the outer pipes are optional (`a | b` is a row, as is
+/// `| a | b |`), but at least one pipe must be present so ordinary prose and
+/// rules are never mistaken for a one-column table.
 fn is_table_row(trimmed: &str) -> bool {
-    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2
+    trimmed.contains('|')
 }
 
-/// A separator row like `| --- | :---: |`; every cell is dashes with optional colons.
+/// A separator row like `| --- | :---: |` or `--- | :---:`; every cell is
+/// optional colons around at least one dash.
 fn is_table_separator(trimmed: &str) -> bool {
-    is_table_row(trimmed)
-        && parse_table_row(trimmed)
-            .iter()
-            .all(|cell| {
-                let cell = cell.trim();
-                !cell.is_empty()
-                    && cell
-                        .chars()
-                        .all(|character| matches!(character, '-' | ':' | ' '))
-            })
+    if !is_table_row(trimmed) {
+        return false;
+    }
+    let cells = parse_table_row(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let cell = cell.trim();
+            !cell.is_empty()
+                && cell.contains('-')
+                && cell
+                    .chars()
+                    .all(|character| matches!(character, '-' | ':'))
+        })
 }
 
-/// Splits a table row into cells, dropping the outer delimiters.
+/// Splits a table row into cells, dropping any outer delimiters.
 fn parse_table_row(row: &str) -> Vec<String> {
-    let body = row
-        .strip_prefix('|')
-        .and_then(|rest| rest.strip_suffix('|'))
-        .unwrap_or(row);
+    let body = row.strip_prefix('|').unwrap_or(row);
+    let body = body.strip_suffix('|').unwrap_or(body);
     // Minimal escape support so literal pipes (`\|`) survive the split.
     let mut cells = Vec::new();
     let mut cell = String::new();
@@ -203,7 +210,9 @@ fn push_table(lines: &mut Vec<Line<'static>>, rows: &[Vec<String>], width: usize
     let mut widths = vec![0usize; columns];
     for row in rows {
         for (column, cell) in row.iter().enumerate().take(columns) {
-            widths[column] = widths[column].max(UnicodeWidthStr::width(cell.as_str()));
+            // Measure the *rendered* cell (inline markup stripped), so a
+            // `**bold**` cell is as wide as the word "bold", not its markup.
+            widths[column] = widths[column].max(UnicodeWidthStr::width(rendered_cell_text(cell).as_str()));
         }
     }
     // Shrink over-wide columns proportionally so the table fits the pane.
@@ -225,20 +234,48 @@ fn push_table(lines: &mut Vec<Line<'static>>, rows: &[Vec<String>], width: usize
                 spans.push(Span::styled("  ", Style::default().fg(DIM)));
             }
             let cell = row.get(column).map(String::as_str).unwrap_or("");
-            let mut text = String::new();
+            // Render inline markup (bold/code/links/emphasis) inside cells
+            // instead of showing the raw markdown, truncating with an
+            // ellipsis only when the rendered cell exceeds its column.
+            let cell_spans = inline_spans(cell, style);
+            let rendered_width: usize = cell_spans
+                .iter()
+                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                .sum();
+            let column_width = widths[column];
             let mut used = 0usize;
-            for character in cell.chars() {
-                let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-                if used + character_width > widths[column] {
-                    break;
+            if rendered_width > column_width {
+                let budget = column_width.saturating_sub(1);
+                for span in cell_spans {
+                    let mut text = String::new();
+                    for character in span.content.chars() {
+                        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+                        if used + character_width > budget {
+                            break;
+                        }
+                        text.push(character);
+                        used += character_width;
+                    }
+                    if !text.is_empty() {
+                        spans.push(Span::styled(text, span.style));
+                    }
+                    if used >= budget {
+                        break;
+                    }
                 }
-                text.push(character);
-                used += character_width;
+                if column_width > 0 {
+                    spans.push(Span::styled("…", style));
+                    used += 1;
+                }
+            } else {
+                for span in cell_spans {
+                    used += UnicodeWidthStr::width(span.content.as_ref());
+                    spans.push(span);
+                }
             }
-            for _ in used..widths[column] {
-                text.push(' ');
+            if used < column_width {
+                spans.push(Span::styled(" ".repeat(column_width - used), style));
             }
-            spans.push(Span::styled(text, style));
         }
         lines.push(Line::from(spans));
     };
@@ -249,6 +286,14 @@ fn push_table(lines: &mut Vec<Line<'static>>, rows: &[Vec<String>], width: usize
     for row in rows.iter().skip(1) {
         push_row(lines, row, Style::default().fg(TEXT));
     }
+}
+
+/// Plain visible text of a table cell after inline rendering.
+fn rendered_cell_text(cell: &str) -> String {
+    inline_spans(cell, Style::default().fg(TEXT))
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
 }
 
 fn is_fence(trimmed: &str, marker: char) -> bool {
@@ -611,6 +656,52 @@ mod tests {
             .find(|span| span.content.contains("example.com"))
             .unwrap();
         assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn table_separator_is_not_rendered_twice() {
+        let lines = render(
+            "| Tool | Use |\n| --- | --- |\n| read | reads |\n| exec | runs |",
+            60,
+        );
+        let text = plain(&lines);
+        // Header + exactly one rule + two body rows.
+        assert_eq!(text.len(), 4, "lines: {text:?}");
+        let rules = text
+            .iter()
+            .filter(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && trimmed.chars().all(|c| c == '-' || c == ' ')
+            })
+            .count();
+        assert_eq!(rules, 1, "separator rendered {rules} times: {text:?}");
+    }
+
+    #[test]
+    fn tables_without_outer_pipes_render() {
+        let lines = render("Tool | Use\n--- | ---\nread | reads", 60);
+        let text = plain(&lines);
+        assert!(text.iter().any(|line| line.contains("Tool") && line.contains("Use")));
+        assert!(text.iter().any(|line| line.contains("read") && line.contains("reads")));
+    }
+
+    #[test]
+    fn inline_markup_renders_in_headings_and_table_cells() {
+        let lines = render("## A **bold** `code` heading", 60);
+        let text = plain(&lines);
+        assert_eq!(text[0], "A bold code heading");
+        assert!(lines[0]
+            .spans
+            .iter()
+            .any(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+
+        let lines = render(
+            "| **Tool** | `Use` |\n| --- | --- |\n| read | *reads* files |",
+            60,
+        );
+        let text = plain(&lines);
+        assert!(text.iter().any(|line| line.contains("Tool") && line.contains("Use") && !line.contains('*')));
+        assert!(text.iter().any(|line| line.contains("read") && line.contains("reads files")));
     }
 
     #[test]

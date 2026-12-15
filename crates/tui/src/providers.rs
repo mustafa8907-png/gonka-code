@@ -1,4 +1,13 @@
-use std::{env, fs, io::Write, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -151,21 +160,92 @@ fn upsert_profile(profiles: &mut Vec<Connection>, profile: Connection) {
     }
 }
 
-/// Writes `payload` to `path` with owner-only permissions where supported.
+/// Writes `payload` to `path` with owner-only permissions where supported,
+/// replacing the target atomically: the payload lands in a unique sibling
+/// temp file first and is renamed over the target, so a crash or a failed
+/// write mid-way never leaves a truncated profiles/provider file behind.
 fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+    }
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("data");
+    let temp = path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    let write_temp = || -> Result<(), String> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp).map_err(|error| error.to_string())?;
+        file.write_all(payload).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        drop(file);
+        #[cfg(unix)]
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    };
+    if let Err(error) = write_temp() {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    match fs::rename(&temp, path) {
+        Ok(()) => {
+            #[cfg(unix)]
+            if let Some(parent) = path.parent() {
+                if let Ok(directory) = fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(format!("could not replace {}: {error}", path.display()))
+        }
+    }
+}
+
+/// Locks a sibling file so two processes cannot interleave profile updates.
+fn lock_profiles(target: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = target.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path).map_err(|error| error.to_string())?;
-    file.write_all(payload).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| error.to_string())?;
-    Ok(())
+    let mut lock_name = target.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let path = PathBuf::from(lock_name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("could not open profiles lock {}: {error}", path.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let locked = gonka_core::paths::try_lock_file_exclusive(&file)
+            .map_err(|error| format!("could not lock profiles {}: {error}", path.display()))?;
+        if locked {
+            return Ok(file);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for the profiles lock {}", path.display()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,15 +260,48 @@ pub struct Connection {
 
 impl Connection {
     pub fn from_env() -> Option<Self> {
-        if let Some(connection) = Self::from_gonka_env() {
-            return Some(connection);
-        }
-        let requested = env::var("GONKA_PROVIDER").unwrap_or_else(|_| "openai".into());
-        let kind = match requested.trim().to_ascii_lowercase().as_str() {
-            "anthropic" | "claude" => ProviderKind::Claude,
-            "gemini" | "google" => ProviderKind::Gemini,
-            "openai" | "openai-compatible" | "compatible" => ProviderKind::ChatGpt,
-            _ => return None,
+        // An explicit GONKA_PROVIDER wins over every other environment
+        // variable: `GONKA_PROVIDER=openai` must not be hijacked by a stray
+        // GONKA_BROKER_URL, and `GONKA_PROVIDER=gonka` must dispatch to a
+        // Gonka broker even when only the API key (no URL) is set.
+        let requested = env::var("GONKA_PROVIDER")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase());
+        let kind = match requested.as_deref() {
+            None | Some("") => {
+                // No explicit choice: the Gonka quickstart variables take
+                // precedence, then the historical OpenAI default.
+                if let Some(connection) = Self::from_gonka_env() {
+                    return Some(connection);
+                }
+                ProviderKind::ChatGpt
+            }
+            Some("gonka" | "gonka-broker" | "gonkabroker") => {
+                if let Some(connection) = Self::from_gonka_env() {
+                    return Some(connection);
+                }
+                let api_key = non_empty(&env::var("GONKA_BROKER_API_KEY").unwrap_or_default())?;
+                let model = env::var("GONKA_MODEL")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| ProviderKind::Gonka.default_model().to_string());
+                let thinking_effort = env::var("GONKA_THINKING_EFFORT")
+                    .ok()
+                    .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
+                return Some(Self {
+                    kind: ProviderKind::Gonka,
+                    name: "Gonka broker".to_string(),
+                    api_key,
+                    base_url: ProviderKind::Gonka.default_base_url().to_string(),
+                    model,
+                    thinking_effort,
+                });
+            }
+            Some("anthropic" | "claude") => ProviderKind::Claude,
+            Some("gemini" | "google") => ProviderKind::Gemini,
+            Some("openai" | "chatgpt") => ProviderKind::ChatGpt,
+            Some("openai-compatible" | "compatible") => ProviderKind::OpenAiCompat,
+            Some(_) => return None,
         };
         let (key_var, base_var, model_var, fallback_key) = match kind {
             ProviderKind::Claude => (
@@ -281,12 +394,14 @@ impl Connection {
         Some(legacy)
     }
 
-    /// Saves to the global provider settings file. Also upserts this
-    /// connection into the multi-broker profile list (best effort: a
-    /// profiles failure must not fail the main save).
+    /// Saves to the global provider settings file and upserts this
+    /// connection into the multi-broker profile list. A profile failure
+    /// (unreadable/corrupt profiles file, lock timeout, write error) is
+    /// reported to the caller instead of being silently dropped, so the
+    /// per-profile thinking effort and model choice are never lost quietly.
     pub fn save_global(&self) -> Result<(), String> {
         self.save_to(&gonka_core::paths::provider_path())?;
-        let _ = self.save_profile_global();
+        self.save_profile_global()?;
         Ok(())
     }
 
@@ -298,30 +413,58 @@ impl Connection {
         gonka_core::paths::provider_path().with_file_name("profiles.json")
     }
 
-    /// All saved broker/provider profiles, in first-saved order.
-    pub fn profiles_global() -> Vec<Self> {
-        let json = fs::read_to_string(Self::profiles_path()).unwrap_or_default();
-        serde_json::from_str(&json).unwrap_or_default()
+    /// Strict profile load for writes: a missing file is an empty list,
+    /// but an unreadable or unparseable file is an error. Treating a
+    /// corrupt profiles.json as empty on write would silently overwrite
+    /// (and lose) every other saved broker profile.
+    fn load_profiles_at(path: &Path) -> Result<Vec<Self>, String> {
+        match fs::read_to_string(path) {
+            Ok(json) => {
+                if json.trim().is_empty() {
+                    return Err(format!("profiles file {} is empty", path.display()));
+                }
+                serde_json::from_str(&json)
+                    .map_err(|error| format!("could not parse profiles {}: {error}", path.display()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!("could not read profiles {}: {error}", path.display())),
+        }
     }
 
-    pub fn save_profiles_global(profiles: &[Self]) -> Result<(), String> {
+    fn save_profiles_to(path: &Path, profiles: &[Self]) -> Result<(), String> {
         let payload = serde_json::to_vec_pretty(profiles).map_err(|error| error.to_string())?;
-        write_private_file(&Self::profiles_path(), &payload)
+        write_private_file(path, &payload)
     }
 
-    /// Inserts or replaces this connection in the profile list.
+    /// All saved broker/provider profiles, in first-saved order. Lenient
+    /// read for display: an unreadable file shows as an empty list here,
+    /// but writes go through the strict, locked updaters below and fail
+    /// loudly instead of clobbering the file.
+    pub fn profiles_global() -> Vec<Self> {
+        Self::load_profiles_at(&Self::profiles_path()).unwrap_or_default()
+    }
+
+    /// Inserts or replaces this connection in the profile list. The
+    /// read-modify-write runs under the cross-process profiles lock and
+    /// fails (leaving the file untouched) when the existing profiles
+    /// cannot be read or parsed.
     pub fn save_profile_global(&self) -> Result<(), String> {
-        let mut profiles = Self::profiles_global();
+        let path = Self::profiles_path();
+        let _lock = lock_profiles(&path)?;
+        let mut profiles = Self::load_profiles_at(&path)?;
         upsert_profile(&mut profiles, self.clone());
-        Self::save_profiles_global(&profiles)
+        Self::save_profiles_to(&path, &profiles)
     }
 
     /// Removes this connection's profile (same broker identity), leaving
-    /// the active single-connection file untouched.
+    /// the active single-connection file untouched. Fails without touching
+    /// the file when the existing profiles cannot be read or parsed.
     pub fn remove_profile_global(&self) -> Result<(), String> {
-        let mut profiles = Self::profiles_global();
+        let path = Self::profiles_path();
+        let _lock = lock_profiles(&path)?;
+        let mut profiles = Self::load_profiles_at(&path)?;
         profiles.retain(|candidate| !candidate.same_profile(self));
-        Self::save_profiles_global(&profiles)
+        Self::save_profiles_to(&path, &profiles)
     }
 
     /// Removes the saved provider settings, both the global file and any
@@ -820,5 +963,58 @@ mod tests {
             parse_model_list(ProviderKind::Gemini, &gemini),
             vec!["gemini-2.5-flash"]
         );
+    }
+
+    #[test]
+    fn corrupt_profiles_file_is_an_error_not_an_empty_list() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "gonka-code-profiles-strict-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("profiles.json");
+        // Missing file: a legitimately empty list.
+        assert_eq!(Connection::load_profiles_at(&path).unwrap(), Vec::new());
+        // Corrupt and empty files must error so a write never clobbers them.
+        fs::write(&path, "not json").unwrap();
+        assert!(Connection::load_profiles_at(&path).is_err());
+        fs::write(&path, "  ").unwrap();
+        assert!(Connection::load_profiles_at(&path).is_err());
+        fs::write(&path, "[]").unwrap();
+        assert_eq!(Connection::load_profiles_at(&path).unwrap(), Vec::new());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atomic_private_write_replaces_content_and_leaves_no_temp() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "gonka-code-atomic-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("profiles.json");
+        write_private_file(&path, b"first").unwrap();
+        write_private_file(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap().as_slice(), b"second".as_slice());
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec!["profiles.json".to_string()], "{leftovers:?}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

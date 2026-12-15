@@ -11,7 +11,7 @@
 use std::{
     collections::HashSet,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde_json::{json, Value};
@@ -27,6 +27,96 @@ static SNAPSHOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// without a cap the data directory grows forever; 50 undo steps is deeper
 /// than anyone walks back in practice.
 const MAX_SNAPSHOTS: usize = 50;
+
+/// Cross-process counterpart to [`SNAPSHOT_LOCK`]: an advisory lock on
+/// `<checkpoints>/.lock` (Unix `flock` / Windows `LockFileEx`, see
+/// [`crate::paths::lock_file_exclusive`]) held for a whole snapshot or
+/// rewind, so another gonka-code process cannot snapshot while a rewind is
+/// halfway through applying manifests (or vice versa). Released on file
+/// close, including process crash — never stale.
+struct CrossProcessLock {
+    file: fs::File,
+}
+
+impl CrossProcessLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(dir)
+            .map_err(|error| format!("checkpoints {}: {error}", dir.display()))?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(dir.join(".lock"))
+            .map_err(|error| format!("checkpoint lock {}: {error}", dir.display()))?;
+        paths::lock_file_exclusive(&file)
+            .map_err(|error| format!("checkpoint lock {}: {error}", dir.display()))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        paths::unlock_file(&self.file);
+    }
+}
+
+/// One file's pending backup, captured (and path-validated) before a
+/// snapshot sequence directory is allocated, so a validation/read failure
+/// leaves no partial snapshot behind.
+struct PendingEntry {
+    label: String,
+    contents: Option<Vec<u8>>,
+}
+
+/// A snapshot fully read and validated before any file is mutated during a
+/// restore: manifest parsed, every backup read into memory, every target
+/// checked to resolve inside the workspace.
+struct PreparedSnapshot {
+    path: PathBuf,
+    entries: Vec<PreparedEntry>,
+}
+
+struct PreparedEntry {
+    relative: String,
+    contents: Option<Vec<u8>>,
+}
+
+/// Resolves `path` to the physical location the filesystem would use:
+/// canonicalize the nearest existing ancestor (following symlinks), then
+/// apply the remaining components — `..` pops the *canonical* prefix, which
+/// is how the kernel resolves it, unlike a lexical normalization of the raw
+/// path. Returns `None` when the nearest existing ancestor cannot be
+/// canonicalized (e.g. it is a dangling symlink), in which case no safe
+/// mapping exists and callers must refuse rather than guess.
+fn resolved_absolute_path(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    for ancestor in absolute.ancestors() {
+        // `symlink_metadata` (not `exists`) so a dangling symlink counts as
+        // an existing component and is refused below instead of being
+        // silently skipped in favour of a lexically-inside ancestor.
+        if fs::symlink_metadata(ancestor).is_err() {
+            continue;
+        }
+        let mut resolved = ancestor.canonicalize().ok()?;
+        let remainder = absolute.strip_prefix(ancestor).ok()?;
+        for component in remainder.components() {
+            match component {
+                Component::Normal(part) => resolved.push(part),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        return Some(resolved);
+    }
+    None
+}
 
 /// One snapshot on disk: a manifest (`manifest.json`) plus one backup file
 /// per path that existed when the snapshot was taken.
@@ -66,51 +156,138 @@ impl CheckpointStore {
         let _guard = SNAPSHOT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        let mut entries: Vec<Value> = Vec::new();
+        let _cross_process = CrossProcessLock::acquire(&self.dir)?;
+
+        // Validate and read everything before allocating a sequence
+        // directory: a path that cannot be mapped safely inside the
+        // workspace (symlinked ancestor escaping it, `..` after a symlink,
+        // non-UTF-8 name, ...) or that cannot be read fails here, with no
+        // snapshot created — so it can never become the newest undo point
+        // and poison every later undo.
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut seen_labels: HashSet<String> = HashSet::new();
+        let mut pending: Vec<PendingEntry> = Vec::new();
         for path in paths {
-            if !seen.insert(path.clone()) {
+            if !seen_paths.insert(path.clone()) {
                 continue;
             }
             let relative = self
                 .relative_label(path)
                 .ok_or_else(|| format!("path outside workspace: {}", path.display()))?;
-            let backup_name = entries.len().to_string();
-            entries.push(json!({
-                "path": relative,
-                "existed": path.exists(),
-                "backup": backup_name,
-            }));
+            if !seen_labels.insert(relative.clone()) {
+                continue;
+            }
+            let contents = match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(format!("checkpoint {}: {error}", path.display()));
+                }
+            };
+            pending.push(PendingEntry {
+                label: relative,
+                contents,
+            });
         }
-        if entries.is_empty() {
+        if pending.is_empty() {
             return Err("no files to checkpoint".into());
         }
 
-        let seq = self.next_sequence()?;
-        let snapshot = self.dir.join(format!("{seq:06}"));
-        let backups = snapshot.join("files");
-        fs::create_dir_all(&backups)
-            .map_err(|error| format!("checkpoint {}: {error}", snapshot.display()))?;
-        for entry in &entries {
-            if entry["existed"].as_bool() == Some(true) {
-                let source = self.workspace.join(entry["path"].as_str().unwrap_or_default());
-                let target = backups.join(entry["backup"].as_str().unwrap_or_default());
-                let bytes = fs::read(&source)
-                    .map_err(|error| format!("checkpoint {}: {error}", source.display()))?;
-                fs::write(&target, bytes)
-                    .map_err(|error| format!("checkpoint {}: {error}", target.display()))?;
-            }
+        // Exclusively allocate the sequence directory (`create_dir` is
+        // atomic): even without the cross-process lock, two processes can
+        // never be handed the same snapshot directory.
+        let (seq, snapshot) = self.allocate_snapshot_dir()?;
+        if let Err(error) = self.write_snapshot(&snapshot, seq, &pending) {
+            // Never published (no manifest): remove the husk so it cannot
+            // be mistaken for, or collide with, a later snapshot.
+            let _ = fs::remove_dir_all(&snapshot);
+            return Err(error);
         }
-        let manifest = json!({ "sequence": seq, "files": entries });
-        fs::write(
-            snapshot.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| format!("checkpoint manifest: {error}"))?;
         // Best effort: a cleanup failure must not fail the edit that just
         // succeeded, and the next snapshot retries it.
         self.prune_snapshots(MAX_SNAPSHOTS);
         Ok(snapshot)
+    }
+
+    /// Claims the next sequence directory with an atomic `create_dir`,
+    /// skipping any directory a racing process already claimed.
+    fn allocate_snapshot_dir(&self) -> Result<(u64, PathBuf), String> {
+        fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("checkpoints {}: {error}", self.dir.display()))?;
+        let mut seq = self.next_sequence()?;
+        loop {
+            let snapshot = self.dir.join(format!("{seq:06}"));
+            match fs::create_dir(&snapshot) {
+                Ok(()) => return Ok((seq, snapshot)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    seq += 1;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "checkpoint {}: {error}",
+                        snapshot.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Writes backups, then publishes `manifest.json` by renaming a fully
+    /// written temporary manifest over it. Until the rename, the snapshot
+    /// is invisible (listing/undo require `manifest.json` to exist), so no
+    /// reader can observe a half-written snapshot.
+    fn write_snapshot(
+        &self,
+        snapshot: &Path,
+        seq: u64,
+        pending: &[PendingEntry],
+    ) -> Result<(), String> {
+        let backups = snapshot.join("files");
+        fs::create_dir_all(&backups)
+            .map_err(|error| format!("checkpoint {}: {error}", snapshot.display()))?;
+        let mut entries: Vec<Value> = Vec::with_capacity(pending.len());
+        for (index, entry) in pending.iter().enumerate() {
+            if let Some(bytes) = &entry.contents {
+                let target = backups.join(index.to_string());
+                fs::write(&target, bytes)
+                    .map_err(|error| format!("checkpoint {}: {error}", target.display()))?;
+            }
+            entries.push(json!({
+                "path": entry.label,
+                "existed": entry.contents.is_some(),
+                "backup": index.to_string(),
+            }));
+        }
+        let manifest = json!({ "sequence": seq, "files": entries });
+        let text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
+        let temporary = snapshot.join(format!("manifest.json.tmp-{}", std::process::id()));
+        fs::write(&temporary, text)
+            .map_err(|error| format!("checkpoint manifest: {error}"))?;
+        fs::rename(&temporary, snapshot.join("manifest.json"))
+            .map_err(|error| format!("checkpoint manifest: {error}"))?;
+        Ok(())
+    }
+
+    /// Removes a snapshot previously returned by [`Self::snapshot_files`],
+    /// for callers that abort an edit after snapshotting but before writing
+    /// anything (e.g. an exclusive create that lost a race). Without this,
+    /// the snapshot would sit at the top of the undo stack describing an
+    /// edit that never happened. Best-effort and confined to this store's
+    /// own numeric sequence directories.
+    pub fn discard_snapshot(&self, snapshot: &Path) {
+        let Some(name) = snapshot.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        if name.parse::<u64>().is_err() || snapshot.parent() != Some(self.dir.as_path()) {
+            return;
+        }
+        let _guard = SNAPSHOT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(_cross_process) = CrossProcessLock::acquire(&self.dir) else {
+            return;
+        };
+        let _ = fs::remove_dir_all(snapshot);
     }
 
     /// Keeps only the newest `keep` snapshots, deleting older sequence
@@ -124,7 +301,14 @@ impl CheckpointStore {
             .flatten()
             .filter_map(|entry| {
                 let sequence = entry.file_name().to_str()?.parse::<u64>().ok()?;
-                Some((sequence, entry.path()))
+                let path = entry.path();
+                // Only published snapshots count (and are pruned): an
+                // allocated-but-unpublished directory may belong to a
+                // racing process still writing its backups.
+                if !path.join("manifest.json").is_file() {
+                    return None;
+                }
+                Some((sequence, path))
             })
             .collect();
         sequences.sort_by_key(|(sequence, _)| *sequence);
@@ -177,27 +361,62 @@ impl CheckpointStore {
         infos
     }
 
-    /// Rewinds to one snapshot: restores it, removes it, and drops every
-    /// newer snapshot so the stack stays chronological (/undo afterwards
-    /// walks to snapshots older than the rewind point).
+    /// Rewinds to one snapshot: applies the selected snapshot *and every
+    /// newer one*, newest first, so files changed only by later edits are
+    /// also recovered, then consumes all of them (/undo afterwards walks to
+    /// snapshots older than the rewind point).
+    ///
+    /// Every manifest is read and validated (backups read, targets checked
+    /// inside the workspace) before any file is touched, so a corrupt or
+    /// escaping snapshot fails the rewind with the workspace unchanged and
+    /// all snapshots intact. During application a snapshot directory is
+    /// removed only after its entries were fully applied; if applying one
+    /// fails midway, that snapshot and all older ones remain for a retry
+    /// (re-applying entries is idempotent), while newer ones already
+    /// applied stay applied and consumed.
     pub fn restore_sequence(&self, sequence: u64) -> Result<Vec<String>, String> {
         let _guard = SNAPSHOT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let snapshot = self.dir.join(format!("{sequence:06}"));
-        if !snapshot.join("manifest.json").is_file() {
+        let _cross_process = CrossProcessLock::acquire(&self.dir)?;
+
+        let mut targets: Vec<(u64, PathBuf)> = Vec::new();
+        let entries = fs::read_dir(&self.dir)
+            .map_err(|error| format!("checkpoints {}: {error}", self.dir.display()))?;
+        for entry in entries.flatten() {
+            let Some(other) = entry
+                .file_name()
+                .to_str()
+                .and_then(|text| text.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if other >= sequence && entry.path().join("manifest.json").is_file() {
+                targets.push((other, entry.path()));
+            }
+        }
+        // Newest first: applying an older manifest last leaves each file at
+        // its state as of the selected snapshot.
+        targets.sort_by_key(|(other, _)| std::cmp::Reverse(*other));
+        if !targets.iter().any(|(other, _)| *other == sequence) {
             return Err(format!("checkpoint #{sequence:06} not found"));
         }
-        let restored = self.restore_snapshot(&snapshot)?;
-        if let Ok(entries) = fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                let is_newer = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|text| text.parse::<u64>().ok())
-                    .is_some_and(|other| other > sequence);
-                if is_newer {
-                    let _ = fs::remove_dir_all(entry.path());
+
+        // Prepare everything before mutating anything.
+        let mut prepared: Vec<PreparedSnapshot> = Vec::with_capacity(targets.len());
+        for (_, snapshot) in &targets {
+            prepared.push(self.prepare_snapshot(snapshot)?);
+        }
+
+        let mut restored: Vec<String> = Vec::new();
+        for snapshot in prepared {
+            let labels = self.apply_snapshot(&snapshot)?;
+            // Consume only after this snapshot is fully applied; on error
+            // above, this snapshot and older ones stay for a retry.
+            let _ = fs::remove_dir_all(&snapshot.path);
+            for label in labels {
+                if !restored.contains(&label) {
+                    restored.push(label);
                 }
             }
         }
@@ -210,13 +429,26 @@ impl CheckpointStore {
         let _guard = SNAPSHOT_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _cross_process = CrossProcessLock::acquire(&self.dir)?;
         let snapshot = self.latest_snapshot()?;
         self.restore_snapshot(&snapshot)
     }
 
     /// Restores one snapshot directory and removes it. Caller holds the
-    /// snapshot lock.
+    /// snapshot locks. The snapshot is removed only after a fully
+    /// successful apply, so a failed undo can be retried.
     fn restore_snapshot(&self, snapshot: &Path) -> Result<Vec<String>, String> {
+        let prepared = self.prepare_snapshot(snapshot)?;
+        let restored = self.apply_snapshot(&prepared)?;
+        let _ = fs::remove_dir_all(snapshot);
+        Ok(restored)
+    }
+
+    /// Reads and validates one snapshot without mutating anything: parses
+    /// the manifest, checks every target resolves inside the workspace,
+    /// requires every backup name to be a single plain file name inside
+    /// the snapshot's `files/` directory, and reads all backup bytes.
+    fn prepare_snapshot(&self, snapshot: &Path) -> Result<PreparedSnapshot, String> {
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(snapshot.join("manifest.json"))
                 .map_err(|error| format!("checkpoint manifest: {error}"))?,
@@ -226,32 +458,69 @@ impl CheckpointStore {
             .as_array()
             .ok_or_else(|| "checkpoint manifest has no file list".to_string())?;
 
-        let mut restored: Vec<String> = Vec::new();
+        let mut prepared: Vec<PreparedEntry> = Vec::with_capacity(entries.len());
         for entry in entries {
             let relative = entry["path"]
                 .as_str()
                 .ok_or_else(|| "checkpoint entry without a path".to_string())?;
             let target = self.workspace.join(relative);
             self.ensure_inside_workspace(&target)?;
-            if entry["existed"].as_bool() == Some(true) {
-                let backup = snapshot
-                    .join("files")
-                    .join(entry["backup"].as_str().unwrap_or_default());
-                let bytes = fs::read(&backup)
-                    .map_err(|error| format!("checkpoint backup {}: {error}", backup.display()))?;
+            let contents = if entry["existed"].as_bool() == Some(true) {
+                let backup_name = entry["backup"].as_str().unwrap_or_default();
+                let mut components = Path::new(backup_name).components();
+                let plain_name = matches!(components.next(), Some(Component::Normal(_)))
+                    && components.next().is_none();
+                if !plain_name {
+                    return Err(format!(
+                        "checkpoint backup name escapes snapshot: {backup_name}"
+                    ));
+                }
+                let backup = snapshot.join("files").join(backup_name);
+                Some(
+                    fs::read(&backup).map_err(|error| {
+                        format!("checkpoint backup {}: {error}", backup.display())
+                    })?,
+                )
+            } else {
+                None
+            };
+            prepared.push(PreparedEntry {
+                relative: relative.to_string(),
+                contents,
+            });
+        }
+        Ok(PreparedSnapshot {
+            path: snapshot.to_path_buf(),
+            entries: prepared,
+        })
+    }
+
+    /// Applies a prepared snapshot's entries in manifest order. A failure
+    /// part-way leaves earlier entries applied; the caller keeps the
+    /// snapshot directory in that case, and re-applying is idempotent.
+    fn apply_snapshot(&self, snapshot: &PreparedSnapshot) -> Result<Vec<String>, String> {
+        let mut restored: Vec<String> = Vec::new();
+        for entry in &snapshot.entries {
+            let target = self.workspace.join(&entry.relative);
+            self.ensure_inside_workspace(&target)?;
+            if let Some(bytes) = &entry.contents {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)
                         .map_err(|error| format!("restore {}: {error}", target.display()))?;
                 }
+                // Re-check after creating parents: a parent created through
+                // a racing symlink must not redirect the write outside.
+                self.ensure_inside_workspace(&target)?;
                 fs::write(&target, bytes)
                     .map_err(|error| format!("restore {}: {error}", target.display()))?;
-            } else if target.exists() {
+            } else if fs::symlink_metadata(&target).is_ok() {
                 fs::remove_file(&target)
                     .map_err(|error| format!("restore {}: {error}", target.display()))?;
             }
-            restored.push(relative.to_string());
+            if !restored.contains(&entry.relative) {
+                restored.push(entry.relative.clone());
+            }
         }
-        let _ = fs::remove_dir_all(&snapshot);
         Ok(restored)
     }
 
@@ -292,47 +561,49 @@ impl CheckpointStore {
         }
     }
 
-    /// Workspace-relative label stored in the manifest.
+    /// Workspace-relative label stored in the manifest, derived from the
+    /// physically resolved path ([`resolved_absolute_path`]): symlinks in
+    /// existing ancestors are followed and `..` pops the canonical prefix,
+    /// so a not-yet-existing file under a symlinked ancestor — or behind a
+    /// `..` — is mapped to where it will actually be created, and rejected
+    /// outright when that is outside the workspace. A raw-prefix fallback
+    /// must not be used here: it would happily label
+    /// `workspace/link-to-elsewhere/new.txt` as inside the workspace and
+    /// poison the newest undo. Non-UTF-8 components are likewise rejected
+    /// rather than lossy-mapped (which would collide distinct files).
     fn relative_label(&self, path: &Path) -> Option<String> {
-        // `path` is normally already canonical (it came from
-        // `ToolRegistry::resolve`); the workspace may not be, so canonicalize
-        // it when it exists and fall back to the raw path otherwise.
-        let root = self
-            .workspace
-            .canonicalize()
-            .unwrap_or_else(|_| self.workspace.clone());
-        let absolute = if let Ok(canonical) = path.canonicalize() {
-            canonical
+        let root = resolved_absolute_path(&self.workspace)
+            .unwrap_or_else(|| self.workspace.clone());
+        let resolved = resolved_absolute_path(path)?;
+        let relative = resolved.strip_prefix(&root).ok()?;
+        let mut label = String::new();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return None;
+            };
+            let part = part.to_str()?;
+            if !label.is_empty() {
+                label.push('/');
+            }
+            label.push_str(part);
+        }
+        if label.is_empty() {
+            None
         } else {
-            path.to_path_buf()
-        };
-        // A not-yet-existing path (e.g. create_file) cannot be canonicalized,
-        // so it stays in raw form while `root` is canonical. On Windows
-        // canonicalize yields a verbatim `\\?\` path that the raw path never
-        // matches, so fall back to the raw workspace prefix as well.
-        absolute
-            .strip_prefix(&root)
-            .or_else(|_| absolute.strip_prefix(&self.workspace))
-            .ok()
-            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-            .filter(|relative| !relative.is_empty())
+            Some(label)
+        }
     }
 
     fn ensure_inside_workspace(&self, target: &Path) -> Result<(), String> {
-        let root = self
-            .workspace
-            .canonicalize()
-            .unwrap_or_else(|_| self.workspace.clone());
-        let mut probe = target.to_path_buf();
-        while !probe.exists() {
-            if !probe.pop() {
-                break;
-            }
-        }
-        let canonical = probe
-            .canonicalize()
-            .unwrap_or_else(|_| probe.clone());
-        if canonical.starts_with(&root) {
+        let root = resolved_absolute_path(&self.workspace)
+            .unwrap_or_else(|| self.workspace.clone());
+        let resolved = resolved_absolute_path(target).ok_or_else(|| {
+            format!(
+                "checkpoint path outside workspace: {}",
+                target.display()
+            )
+        })?;
+        if resolved.starts_with(&root) {
             Ok(())
         } else {
             Err(format!(
@@ -466,6 +737,114 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "v2");
         store.undo_last().unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn rewind_applies_newer_manifests_for_later_only_files() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        let a = workspace.join("a.txt");
+        let b = workspace.join("b.txt");
+        fs::write(&a, "a1").unwrap();
+        fs::write(&b, "b1").unwrap();
+        // seq0 covers a only; b is changed later and covered only by seq1.
+        store.snapshot_files(std::slice::from_ref(&a)).unwrap();
+        fs::write(&a, "a2").unwrap();
+        store.snapshot_files(std::slice::from_ref(&b)).unwrap();
+        fs::write(&b, "b2").unwrap();
+        store.snapshot_files(std::slice::from_ref(&a)).unwrap();
+        fs::write(&a, "a3").unwrap();
+
+        // Rewinding to seq0 must also revert b (via seq1), not just a.
+        let restored = store.restore_sequence(0).unwrap();
+        assert_eq!(restored, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a1");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b1");
+        assert!(store.list_snapshots().is_empty());
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn failed_rewind_preserves_workspace_and_snapshots() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        let file = workspace.join("a.txt");
+        fs::write(&file, "v1").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "v2").unwrap();
+        store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        fs::write(&file, "v3").unwrap();
+
+        // Corrupt the newest snapshot's backup: preparation must fail
+        // before anything is mutated or consumed.
+        let backup = store.dir().join("000001").join("files").join("0");
+        let saved = fs::read(&backup).unwrap();
+        fs::remove_file(&backup).unwrap();
+        assert!(store.restore_sequence(0).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v3");
+        assert_eq!(store.list_snapshots().len(), 2);
+
+        // Undo ability is preserved: restoring the backup lets a retry win.
+        fs::write(&backup, saved).unwrap();
+        store.restore_sequence(0).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn unpublished_snapshot_directory_is_invisible_and_not_reused() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        // Simulate a racing process that claimed (but has not published)
+        // sequence 7: invisible to listing/undo, and never handed out again.
+        fs::create_dir_all(store.dir().join("000007")).unwrap();
+        assert!(store.list_snapshots().is_empty());
+        assert!(!store.has_checkpoint());
+
+        let file = workspace.join("a.txt");
+        fs::write(&file, "v1").unwrap();
+        let snapshot = store.snapshot_files(std::slice::from_ref(&file)).unwrap();
+        assert_eq!(snapshot.file_name().unwrap(), "000008");
+        let infos = store.list_snapshots();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].sequence, 8);
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mismapped_new_path_cannot_poison_newest_undo() {
+        let workspace = test_workspace();
+        let store = CheckpointStore {
+            workspace: workspace.clone(),
+            dir: workspace.join(".checkpoints"),
+        };
+        // A symlink inside the workspace pointing at its parent (outside):
+        // a lexically-inside label for `link/new.txt` would resolve outside
+        // the workspace when restored, so snapshotting it must be refused
+        // outright, creating no snapshot at all.
+        let link = workspace.join("link");
+        std::os::unix::fs::symlink(workspace.parent().unwrap(), &link).unwrap();
+        assert!(store
+            .snapshot_files(std::slice::from_ref(&link.join("new.txt")))
+            .is_err());
+        // `link/../evil.txt` resolves physically through the symlink, then
+        // pops the *target* directory — also outside, also refused.
+        assert!(store
+            .snapshot_files(std::slice::from_ref(&link.join("../evil.txt")))
+            .is_err());
+        assert!(store.list_snapshots().is_empty());
+        assert!(!store.has_checkpoint());
         let _ = fs::remove_dir_all(&workspace);
     }
 }

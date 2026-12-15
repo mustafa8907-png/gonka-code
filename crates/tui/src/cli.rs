@@ -109,9 +109,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // user's explicit /model choice must survive launches where the shell
     // exports a default API key.
     let saved_connection = Connection::load_global(&workspace);
+    let mut profile_migration_error: Option<String> = None;
     if let Some(saved) = &saved_connection {
         // Migrate the single saved connection into the profile list once.
-        let _ = saved.save_profile_global();
+        // A failure (e.g. a corrupt profiles file) is surfaced on screen
+        // below instead of being silently swallowed.
+        profile_migration_error = saved.save_profile_global().err();
     }
     let mut connection = saved_connection.or_else(|| Connection::from_env());
     let mut connection_notice: Option<String> = None;
@@ -133,6 +136,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(UnconfiguredProvider::new())
         }
     };
+    if let Some(error) = profile_migration_error {
+        connection_notice = Some(match connection_notice {
+            Some(notice) => format!("{notice}; saved profiles could not be updated: {error}"),
+            None => format!("saved profiles could not be updated: {error}"),
+        });
+    }
 
     let mut config = AgentConfig::new(&workspace);
     config.mode = options.mode;
@@ -252,9 +261,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let _ = startup_update.send(UpdateEvent::Start).await;
     });
-    let (fetch_tx, mut fetch_rx) = mpsc::channel::<Result<Vec<String>, String>>(1);
+    // Fetch responses carry the request id of the loading modal they were
+    // started for, so a stale response can never replace a newer modal.
+    let (fetch_tx, mut fetch_rx) =
+        mpsc::channel::<(u64, Result<Vec<String>, String>)>(1);
     let (catalogue_tx, mut catalogue_rx) =
-        mpsc::channel::<(Vec<CatalogueEntry>, Vec<String>)>(1);
+        mpsc::channel::<(u64, Vec<CatalogueEntry>, Vec<String>)>(1);
     terminal::install_panic_hook();
     // Fullscreen viewport: stay in this terminal, start at the top, and use the
     // whole TUI area without opening an external terminal or alternate screen.
@@ -345,20 +357,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             catalogue_result = catalogue_rx.recv() => {
-                if let Some((entries, errors)) = catalogue_result {
-                    app.finish_catalogue_fetch(entries, errors);
+                if let Some((request_id, entries, errors)) = catalogue_result {
+                    app.finish_catalogue_fetch_for(request_id, entries, errors);
                 }
             }
             fetch_result = fetch_rx.recv() => {
-                if let Some(result) = fetch_result {
-                    if let Err(error) = &result {
-                        app.set_footer(
-                            format!("Model list failed: {error} · Tab enters a model manually"),
-                            FooterTone::Error,
-                            Some(Duration::from_secs(15)),
-                        );
+                if let Some((request_id, result)) = fetch_result {
+                    let error = result.as_ref().err().cloned();
+                    // Only an accepted (still-current) response may put up
+                    // the error footer or replace the loading modal.
+                    if app.finish_model_fetch_for(request_id, result) {
+                        if let Some(error) = error {
+                            app.set_footer(
+                                format!("Model list failed: {error} · Tab enters a model manually"),
+                                FooterTone::Error,
+                                Some(Duration::from_secs(15)),
+                            );
+                        }
                     }
-                    app.finish_model_fetch(result);
                 }
             }
             update_event = update_rx.recv() => {
@@ -392,8 +408,8 @@ async fn handle_action(
     action: Action,
     app: &mut App,
     runtime: &mut Runtime,
-    fetch_tx: &mpsc::Sender<Result<Vec<String>, String>>,
-    catalogue_tx: &mpsc::Sender<(Vec<CatalogueEntry>, Vec<String>)>,
+    fetch_tx: &mpsc::Sender<(u64, Result<Vec<String>, String>)>,
+    catalogue_tx: &mpsc::Sender<(u64, Vec<CatalogueEntry>, Vec<String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match action {
@@ -446,10 +462,10 @@ async fn handle_action(
         Action::ShowTodos => {
             runtime.agent.command_tx.send(UserCommand::ShowTodos).await?;
         }
-        Action::FetchModels(connection) => {
+        Action::FetchModels(request_id, connection) => {
             let tx = fetch_tx.clone();
             tokio::spawn(async move {
-                let _ = tx.send(connection.fetch_models().await).await;
+                let _ = tx.send((request_id, connection.fetch_models().await)).await;
             });
         }
         Action::SetThinking(effort) => {
@@ -471,7 +487,7 @@ async fn handle_action(
         Action::ResumeSession(id) => {
             resume_session(app, runtime, &id).await?;
         }
-        Action::FetchCatalogue(connections) => {
+        Action::FetchCatalogue(request_id, connections) => {
             let tx = catalogue_tx.clone();
             tokio::spawn(async move {
                 let mut entries: Vec<CatalogueEntry> = Vec::new();
@@ -487,7 +503,7 @@ async fn handle_action(
                         Err(error) => errors.push(format!("{}: {error}", connection.name)),
                     }
                 }
-                let _ = tx.send((entries, errors)).await;
+                let _ = tx.send((request_id, entries, errors)).await;
             });
         }
         Action::DeleteProfile(connection) => {
@@ -497,13 +513,27 @@ async fn handle_action(
                     && active.base_url == connection.base_url
             });
             match connection.remove_profile_global() {
-                Ok(()) => app.push_notice(format!("deleted profile {}", connection.name)),
-                Err(error) => app.push_notice(format!("could not delete profile: {error}")),
-            }
-            if is_active {
-                disconnect_provider(app, runtime).await?;
-            } else {
-                app.open_models();
+                Ok(()) => {
+                    app.push_notice(format!("deleted profile {}", connection.name));
+                    if is_active {
+                        disconnect_provider(app, runtime).await?;
+                    } else {
+                        app.open_models();
+                    }
+                }
+                // A failed delete (unreadable/corrupt profiles file, lock
+                // timeout, write error) must not disconnect the active
+                // provider or drop its saved connection: stay connected,
+                // surface the error, and reopen the profiles list.
+                Err(error) => {
+                    app.push_notice(format!("could not delete profile {}", connection.name));
+                    app.set_footer(
+                        format!("could not delete profile: {error}"),
+                        FooterTone::Error,
+                        Some(Duration::from_secs(12)),
+                    );
+                    app.open_models();
+                }
             }
         }
         Action::RenameSession { id, title } => {
@@ -543,7 +573,7 @@ async fn submit_command(
     text: String,
     app: &mut App,
     runtime: &mut Runtime,
-    fetch_tx: &mpsc::Sender<Result<Vec<String>, String>>,
+    fetch_tx: &mpsc::Sender<(u64, Result<Vec<String>, String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let text = text.trim();
@@ -566,10 +596,10 @@ async fn submit_command(
         )),
         "/model" => {
             if let Some(connection) = runtime.connection.clone() {
-                app.start_model_fetch(connection.clone());
+                let request_id = app.start_model_fetch(connection.clone());
                 let tx = fetch_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx.send(connection.fetch_models().await).await;
+                    let _ = tx.send((request_id, connection.fetch_models().await)).await;
                 });
             } else {
                 app.open_models();
@@ -801,12 +831,23 @@ async fn switch_provider(
     kind: SwitchKind,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut connection = connection;
-    connection.thinking_effort = runtime.thinking_effort;
+    let preserve_chat = matches!(kind, SwitchKind::Thinking);
+    if preserve_chat {
+        // A /thinking change: the just-selected effort is authoritative.
+        connection.thinking_effort = runtime.thinking_effort;
+    }
+    // On a plain connect, honor the effort carried by the connection the
+    // user picked — the per-profile value, a catalogue entry's value, or
+    // an `e`-cycle in the model list — instead of overwriting it with
+    // whatever effort the previously connected provider happened to use.
+    // (New ApiKey connections are stamped with the currently selected
+    // effort in the TUI, so a pre-connect /thinking choice still applies.)
     if let Err(error) = connection.provider() {
         app.push_notice(format!("provider connection failed: {error}"));
         return Ok(());
     }
-    let preserve_chat = matches!(kind, SwitchKind::Thinking);
+    runtime.thinking_effort = connection.thinking_effort;
+    app.set_thinking_effort(connection.thinking_effort);
     let history = if preserve_chat {
         match runtime.session.as_ref() {
             Some(session) => session.messages()?,
@@ -989,13 +1030,13 @@ fn start_update(app: &mut App, runtime: &mut Runtime, update_tx: &mpsc::Sender<U
         return;
     }
     runtime.update_running = true;
-    app.set_footer("Checking crates.io for updates", FooterTone::Working, None);
+    app.set_footer("Checking npm for updates", FooterTone::Working, None);
     let tx = update_tx.clone();
     tokio::spawn(async move {
         let _ = tx
             .send(UpdateEvent::Status(
                 FooterTone::Working,
-                "Checking crates.io for updates".to_string(),
+                "Checking npm for updates".to_string(),
             ))
             .await;
         let result = async {
@@ -1006,7 +1047,7 @@ fn start_update(app: &mut App, runtime: &mut Runtime, update_tx: &mpsc::Sender<U
             let _ = tx
                 .send(UpdateEvent::Status(
                     FooterTone::Working,
-                    format!("Downloading and building Gonka Code {}", info.latest),
+                    format!("Downloading Gonka Code {} from npm", info.latest),
                 ))
                 .await;
             let root = update::install(&info.latest).await?;
@@ -1022,13 +1063,13 @@ fn start_update(app: &mut App, runtime: &mut Runtime, update_tx: &mpsc::Sender<U
 }
 
 async fn upgrade_from_cli() -> Result<(), Box<dyn std::error::Error>> {
-    println!("Checking crates.io for the latest Gonka Code release...");
+    println!("Checking npm for the latest Gonka Code release...");
     let info = update::check().await?;
     if !info.available() {
         println!("Gonka Code {} is up to date.", info.current);
         return Ok(());
     }
-    println!("Downloading and building Gonka Code {}...", info.latest);
+    println!("Downloading Gonka Code {} from npm...", info.latest);
     let root = update::install(&info.latest).await?;
     update::schedule_apply(&root)?;
     println!(

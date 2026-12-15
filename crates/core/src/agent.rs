@@ -23,7 +23,7 @@ use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
 use crate::session::{Session, COMPACTED_SUMMARY_PREFIX};
 use crate::skills::SkillRegistry;
-use crate::tools::{ToolOutcome, ToolRegistry};
+use crate::tools::{ApprovedPatchPreview, ToolOutcome, ToolRegistry};
 
 const COMPACTION_PROMPT: &str = "Summarize the conversation so far for a coding agent. \
 Preserve the user's goals, decisions, files and paths touched, commands run and their \
@@ -242,6 +242,10 @@ impl Agent {
         let mut queued = VecDeque::new();
         let mut titled = false;
         let mut auto = AutoCompact::new();
+        // Files changed outside a turn (`/undo`) or by generic `exec` /
+        // sub-agent activity inside one make the cached repo map stale; it
+        // is rebuilt once before the next model request.
+        let mut repo_map_dirty = false;
 
         while let Some(command) = match queued.pop_front() {
             Some(command) => Some(command),
@@ -266,6 +270,7 @@ impl Agent {
                             &mut session,
                             &mut queued,
                             &instructions,
+                            &mut repo_map_dirty,
                         )
                         .await?;
                     if outcome == TurnOutcome::Quit {
@@ -277,21 +282,32 @@ impl Agent {
                     }
                 }
                 UserCommand::Compact => {
-                    self.compact(
-                        &mut messages,
-                        &events,
-                        &mut session_usd,
-                        &mut pruner,
-                        &mut session,
-                        &mut commands,
-                        &mut queued,
-                    )
-                    .await?;
-                    auto.compacted();
+                    match self
+                        .compact(
+                            &mut messages,
+                            &events,
+                            &mut session_usd,
+                            &mut pruner,
+                            &mut session,
+                            &mut commands,
+                            &mut queued,
+                        )
+                        .await?
+                    {
+                        // Only a compaction that actually replaced the
+                        // context resets the auto-compaction ladder;
+                        // failures climb/disable it like auto failures.
+                        CompactOutcome::Done { .. } | CompactOutcome::Empty => {
+                            auto.compacted();
+                        }
+                        CompactOutcome::Failed => auto.retry(),
+                        CompactOutcome::Cancelled | CompactOutcome::Quit => {}
+                    }
                 }
                 UserCommand::Undo => {
                     match self.tools.undo_last() {
                         Ok(paths) => {
+                            repo_map_dirty = true;
                             emit(&events, AgentEvent::Undone { paths }).await?;
                         }
                         Err(error) => {
@@ -539,12 +555,15 @@ impl Agent {
         session: &mut Option<Session>,
         queued: &mut VecDeque<UserCommand>,
         instructions: &str,
+        repo_map_dirty: &mut bool,
     ) -> Result<TurnOutcome, AgentError> {
         let mut recoveries = 0usize;
-        // Set after a successful file edit; the repo map is rebuilt once before
-        // the next request instead of on every tool call, so the system prefix
-        // stays cacheable between edits and the walk stays off the async thread.
-        let mut repo_map_dirty = false;
+        // `repo_map_dirty` is session-scoped (owned by the outer loop):
+        // set after a successful file edit and by generic `exec`,
+        // sub-agent and `/undo` file changes; the repo map is rebuilt once
+        // before the next request instead of on every tool call, so the
+        // system prefix stays cacheable between edits and the walk stays
+        // off the async thread.
         'steps: for _ in 0..self.config.max_steps {
             if auto.due(self.config.context_window) {
                 emit(
@@ -579,7 +598,7 @@ impl Agent {
                     CompactOutcome::Failed => auto.retry(),
                 }
             }
-            if repo_map_dirty {
+            if *repo_map_dirty {
                 refresh_system_repo_map(
                     messages,
                     &self.config.workspace,
@@ -587,7 +606,7 @@ impl Agent {
                     instructions,
                 )
                 .await;
-                repo_map_dirty = false;
+                *repo_map_dirty = false;
             }
             pruner.prune(messages);
             let mode = self.current_mode();
@@ -679,10 +698,15 @@ impl Agent {
                     } => {
                         if error.is_retryable() && attempts < self.config.llm_retries {
                             attempts += 1;
-                            // All LLM errors wait out a fixed quiet window and
+                            // All LLM errors wait out a quiet window and
                             // reconnect silently: no notice, no spinner noise —
-                            // the retry just happens in the background.
-                            match retry_delay(Duration::from_millis(self.config.retry_delay_ms), commands, queued).await? {
+                            // the retry just happens in the background. A
+                            // typed `Retry-After` from the provider wins
+                            // over the configured fixed window.
+                            let delay = error
+                                .retry_after()
+                                .unwrap_or(Duration::from_millis(self.config.retry_delay_ms));
+                            match retry_delay(delay, commands, queued).await? {
                                 RetryWait::Elapsed => {}
                                 RetryWait::Cancel => {
                                     emit(events, AgentEvent::TurnDone).await?;
@@ -966,6 +990,9 @@ impl Agent {
                                     execute_with_cancel(&self.tools, call, commands, queued, events)
                                         .await?
                                 }
+                                Approval::ApplyPatch(preview) => {
+                                    self.apply_bound_patch(preview).await
+                                }
                                 Approval::Deny(reason) => ToolExecution::Done(ToolOutcome {
                                     output: denied_by_user(reason),
                                     is_error: true,
@@ -1002,12 +1029,16 @@ impl Agent {
                                     commands,
                                     events,
                                     session_usd,
+                                    queued,
                                 )
                                 .await?
                             {
                                 Approval::Allow => {
                                     execute_with_cancel(&self.tools, call, commands, queued, events)
                                         .await?
+                                }
+                                Approval::ApplyPatch(preview) => {
+                                    self.apply_bound_patch(preview).await
                                 }
                                 Approval::Deny(_) => ToolExecution::Done(ToolOutcome {
                                     output: "denied by the approver; ask the user or propose a \
@@ -1088,13 +1119,16 @@ impl Agent {
                     session,
                     ChatMessage::tool(call.id.clone(), outcome.output),
                 );
-                if !outcome.is_error
-                    && matches!(call.name.as_str(), "patch_file" | "create_file")
-                {
-                    // A file that was just created or edited must be visible in
-                    // the map the model reads on the next request; defer the
-                    // rebuild so it runs once per step, not once per tool call.
-                    repo_map_dirty = true;
+                if matches!(
+                    call.name.as_str(),
+                    "patch_file" | "create_file" | "exec" | "spawn_agent" | "spawn_agents"
+                ) {
+                    // Any of these may have created, edited or deleted files
+                    // (a shell command or a sub-agent can do all three,
+                    // even when its report is an error). The map the model
+                    // reads on the next request must reflect that; defer
+                    // the rebuild so it runs once per step, not per call.
+                    *repo_map_dirty = true;
                 }
                 if cancelled {
                     interrupt_remaining(
@@ -1152,7 +1186,16 @@ impl Agent {
         // Flatten the transcript instead of replaying tool-call protocol
         // messages: providers validate tool history differently, and a plain
         // summary request must work even when the tool list is empty.
-        let transcript = compaction_transcript(messages);
+        // Bound the summary request itself: an over-long transcript would
+        // exceed the context window before summarization even starts, so
+        // keep head + tail within a fraction of the window.
+        let transcript = bounded_compaction_transcript(
+            &compaction_transcript(messages),
+            compaction_transcript_budget(
+                self.config.context_window,
+                system.content.as_deref().unwrap_or_default().chars().count(),
+            ),
+        );
         let request_messages = vec![
             system.clone(),
             ChatMessage::user(format!(
@@ -1271,7 +1314,9 @@ impl Agent {
     }
 
     /// Manual `/compact`: replaces the conversation with a model-written
-    /// summary and reports the result to the client.
+    /// summary and reports the result to the client. Returns the outcome so
+    /// the caller can reset (or climb/disable) the auto-compaction ladder
+    /// appropriately instead of treating failures as successes.
     async fn compact(
         &self,
         messages: &mut Vec<ChatMessage>,
@@ -1281,7 +1326,7 @@ impl Agent {
         session: &mut Option<Session>,
         commands: &mut Receiver<UserCommand>,
         queued: &mut VecDeque<UserCommand>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<CompactOutcome, AgentError> {
         let outcome = self
             .compact_messages(
                 messages,
@@ -1293,23 +1338,35 @@ impl Agent {
                 queued,
             )
             .await?;
-        let compacted = match outcome {
-            CompactOutcome::Empty => AgentEvent::Compacted {
-                summary: String::new(),
-                removed: 0,
-            },
-            CompactOutcome::Done { summary, removed } => {
-                AgentEvent::Compacted { summary, removed }
+        match &outcome {
+            CompactOutcome::Empty => {
+                emit(
+                    events,
+                    AgentEvent::Compacted {
+                        summary: String::new(),
+                        removed: 0,
+                    },
+                )
+                .await?;
+                emit(events, AgentEvent::TurnDone).await?;
             }
-            CompactOutcome::Quit => return Ok(()),
+            CompactOutcome::Done { summary, removed } => {
+                emit(
+                    events,
+                    AgentEvent::Compacted {
+                        summary: summary.clone(),
+                        removed: *removed,
+                    },
+                )
+                .await?;
+                emit(events, AgentEvent::TurnDone).await?;
+            }
+            CompactOutcome::Quit => {}
             CompactOutcome::Cancelled | CompactOutcome::Failed => {
                 emit(events, AgentEvent::TurnDone).await?;
-                return Ok(());
             }
-        };
-        emit(events, compacted).await?;
-        emit(events, AgentEvent::TurnDone).await?;
-        Ok(())
+        }
+        Ok(outcome)
     }
 
     async fn request_approval(
@@ -1319,7 +1376,11 @@ impl Agent {
         commands: &mut Receiver<UserCommand>,
         events: &Sender<AgentEvent>,
     ) -> Result<Approval, AgentError> {
-        let diff = self.tools.preview_diff(&call.name, arguments).await;
+        let approval = self.preview_approval(call, arguments).await;
+        let diff = match &approval {
+            Approval::ApplyPatch(preview) => preview.as_ref().map(|preview| preview.diff.clone()),
+            _ => self.tools.preview_diff(&call.name, arguments).await,
+        };
         emit(
             events,
             AgentEvent::ApprovalRequired {
@@ -1339,7 +1400,7 @@ impl Agent {
                     reason,
                 }) if id == call.id => {
                     return Ok(if allowed {
-                        Approval::Allow
+                        approval
                     } else {
                         Approval::Deny(reason)
                     });
@@ -1354,7 +1415,7 @@ impl Agent {
                     // The pending call may no longer be allowed under the
                     // new mode (for example switching to Plan).
                     match decide(mode, &call.name, arguments).await {
-                        Decision::Allow => return Ok(Approval::Allow),
+                        Decision::Allow => return Ok(approval),
                         Decision::Reject(reason) => {
                             return Ok(Approval::Deny(Some(reason)));
                         }
@@ -1385,6 +1446,24 @@ impl Agent {
                 None => return Err(AgentError::CommandClosed),
             }
         }
+    }
+
+    async fn preview_approval(&self, call: &ToolCall, arguments: &Value) -> Approval {
+        if call.name == "patch_file" {
+            return Approval::ApplyPatch(self.tools.preview_approved_patch(arguments).await);
+        }
+        Approval::Allow
+    }
+
+    async fn apply_bound_patch(&self, preview: Option<ApprovedPatchPreview>) -> ToolExecution {
+        ToolExecution::Done(match preview {
+            Some(preview) => self.tools.execute_approved_patch(&preview).await,
+            None => ToolOutcome {
+                output: "could not preview the patch; re-read the file and retry with an applicable patch"
+                    .into(),
+                is_error: true,
+            },
+        })
     }
 
     /// Asks the user one question through the client and returns their answer
@@ -1503,10 +1582,10 @@ impl Agent {
             .unwrap_or("sub-agent")
             .trim()
             .to_string();
-        subagent::run(
+        subagent::run_live(
             self.provider.clone(),
             &self.tools,
-            self.current_mode(),
+            self.mode.clone(),
             &name,
             task,
             readonly,
@@ -1574,15 +1653,25 @@ impl Agent {
         for (index, (name, task, readonly)) in specs.iter().enumerate() {
             let provider = self.provider.clone();
             let tools = self.tools.clone();
-            let mode = self.current_mode();
+            // Shared atomic, not a snapshot: detached sub-agents observe
+            // permission-mode changes the parent applies while the batch
+            // is in flight.
+            let mode = self.mode.clone();
             let events = events.clone();
             let name = format!("{name}-{index}");
             let task = task.clone();
             let readonly = *readonly;
             batch.spawn(async move {
-                let result =
-                    subagent::run_detached(provider, tools, mode, name.clone(), task, readonly, events)
-                        .await;
+                let result = subagent::run_detached_live(
+                    provider,
+                    tools,
+                    mode,
+                    name.clone(),
+                    task,
+                    readonly,
+                    events,
+                )
+                .await;
                 (index, name, result)
             });
         }
@@ -1647,8 +1736,67 @@ impl Agent {
         Ok(outcome)
     }
 
+    /// Drains already-pending commands (the `queued` deque first, then
+    /// anything sitting in the channel) before a mutation is allowed to
+    /// proceed. Returns `Some(approval)` when a pending Cancel/Quit, or a
+    /// permission-mode change re-deciding this call, settles the outcome;
+    /// non-immediate commands are put back in order. `None` means proceed.
+    async fn poll_pending_before_mutation(
+        &self,
+        call: &ToolCall,
+        arguments: &Value,
+        allow: &Approval,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<Option<Approval>, AgentError> {
+        let mut held = VecDeque::new();
+        let mut mode_changed = false;
+        let interrupted = loop {
+            let command = match queued.pop_front() {
+                Some(command) => command,
+                None => match commands.try_recv() {
+                    Ok(command) => command,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break None,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        return Err(AgentError::CommandClosed);
+                    }
+                },
+            };
+            match command {
+                UserCommand::Cancel => break Some(Approval::Cancel),
+                UserCommand::Quit => break Some(Approval::Quit),
+                UserCommand::SetPermissionMode(mode) => {
+                    mode_changed = true;
+                    self.mode
+                        .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                    emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                }
+                other => {
+                    if let Some(other) = self.apply_inline_command(other, events).await? {
+                        held.push_back(other);
+                    }
+                }
+            }
+        };
+        held.append(queued);
+        *queued = held;
+        if interrupted.is_some() || !mode_changed {
+            return Ok(interrupted);
+        }
+        Ok(match decide(self.current_mode(), &call.name, arguments).await {
+            Decision::Allow => Some(allow.clone()),
+            Decision::Reject(reason) => Some(Approval::Deny(Some(reason))),
+            Decision::AskUser => Some(self.request_approval(call, arguments, commands, events).await?),
+            Decision::AskApprover => None,
+        })
+    }
+
     /// Auto mode: a cheap model call reviews the pending action against the
     /// recent conversation. Escalates to the user when unsure or on error.
+    /// Cancel/Quit are honored while the review is in flight (commands win
+    /// ties) and again for anything pending just before the mutation runs;
+    /// the review itself bounds each provider read with a timeout.
     async fn request_approver(
         &self,
         messages: &[ChatMessage],
@@ -1657,21 +1805,90 @@ impl Agent {
         commands: &mut Receiver<UserCommand>,
         events: &Sender<AgentEvent>,
         session_usd: &mut f64,
+        queued: &mut VecDeque<UserCommand>,
     ) -> Result<Approval, AgentError> {
-        match approver::review(self.provider.as_ref(), messages, call, arguments).await {
+        let allow = self.preview_approval(call, arguments).await;
+        if let Some(approval) = self
+            .poll_pending_before_mutation(call, arguments, &allow, commands, events, queued)
+            .await?
+        {
+            return Ok(approval);
+        }
+
+        let review = approver::review(self.provider.as_ref(), messages, call, arguments);
+        tokio::pin!(review);
+        let result = loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    match command {
+                        Some(UserCommand::Cancel) => return Ok(Approval::Cancel),
+                        Some(UserCommand::Quit) => return Ok(Approval::Quit),
+                        Some(UserCommand::SetPermissionMode(mode)) => {
+                            self.mode
+                                .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                            emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                            match decide(mode, &call.name, arguments).await {
+                                Decision::Allow => {
+                                    if let Some(approval) = self
+                                        .poll_pending_before_mutation(
+                                            call, arguments, &allow, commands, events, queued,
+                                        )
+                                        .await?
+                                    {
+                                        return Ok(approval);
+                                    }
+                                    return Ok(allow);
+                                }
+                                Decision::Reject(reason) => {
+                                    return Ok(Approval::Deny(Some(reason)))
+                                }
+                                Decision::AskUser => {
+                                    return self
+                                        .request_approval(call, arguments, commands, events)
+                                        .await
+                                }
+                                Decision::AskApprover => {}
+                            }
+                        }
+                        Some(other) => {
+                            if let Some(other) =
+                                self.apply_inline_command(other, events).await?
+                            {
+                                queued.push_back(other);
+                            }
+                        }
+                        None => return Err(AgentError::CommandClosed),
+                    }
+                }
+                result = &mut review => break result,
+            }
+        };
+
+        match result {
             Ok((verdict, usage)) => {
                 if !usage.is_zero() {
                     let update = cost_update(usage, self.config.pricing, session_usd);
                     emit(events, AgentEvent::CostUpdate(update)).await?;
                 }
-                Ok(match verdict {
-                    approver::Verdict::Allow => Approval::Allow,
-                    approver::Verdict::Deny => Approval::Deny(None),
+                match verdict {
+                    approver::Verdict::Allow => {
+                        if let Some(approval) = self
+                            .poll_pending_before_mutation(
+                                call, arguments, &allow, commands, events, queued,
+                            )
+                            .await?
+                        {
+                            return Ok(approval);
+                        }
+                        Ok(allow)
+                    }
+                    approver::Verdict::Deny => Ok(Approval::Deny(None)),
                     approver::Verdict::Escalate => {
                         self.request_approval(call, arguments, commands, events)
-                            .await?
+                            .await
                     }
-                })
+                }
             }
             Err(error) => {
                 emit(events, AgentEvent::Error(format!("approver: {error}"))).await?;
@@ -1721,6 +1938,43 @@ fn assemble_calls(partials: BTreeMap<usize, PartialCall>) -> Result<Vec<ToolCall
             })
         })
         .collect()
+}
+
+/// Character budget for the compaction request's transcript portion: at
+/// most half the context window (at a conservative 2 chars/token), minus
+/// the system prompt that shares the request. A zero window (trigger
+/// disabled) still bounds manual compaction against the default window.
+fn compaction_transcript_budget(context_window: usize, system_chars: usize) -> usize {
+    let window = if context_window == 0 {
+        DEFAULT_CONTEXT_WINDOW
+    } else {
+        context_window
+    };
+    window.saturating_sub(system_chars)
+}
+
+/// Caps a compaction transcript at `max_chars`, keeping the head (original
+/// goals) and tail (latest state) and marking the omitted middle. Without
+/// this an oversized conversation makes the summary request itself exceed
+/// the window, so compaction could never succeed.
+fn bounded_compaction_transcript(transcript: &str, max_chars: usize) -> String {
+    let total = transcript.chars().count();
+    if total <= max_chars {
+        return transcript.to_string();
+    }
+    const MARKER: &str = "\n[... middle of transcript omitted for compaction ...]\n";
+    let marker_chars = MARKER.chars().count();
+    if max_chars <= marker_chars {
+        return transcript.chars().take(max_chars).collect();
+    }
+    let head_chars = max_chars / 4;
+    let tail_chars = max_chars.saturating_sub(head_chars + marker_chars);
+    let head: String = transcript.chars().take(head_chars).collect();
+    let tail: String = transcript
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    format!("{head}{MARKER}{tail}")
 }
 
 fn compaction_transcript(messages: &[ChatMessage]) -> String {
@@ -1960,15 +2214,30 @@ enum TurnOutcome {
 struct AutoCompact {
     prompt_tokens: u64,
     threshold: u8,
+    /// Set once every ladder rung has failed. Not permanent: automatic
+    /// compaction recovers when measured context usage drops below
+    /// [`AutoCompact::RECOVER_BELOW`] percent, or after a bounded backoff
+    /// of steps, whichever comes first. Manual `/compact` remains
+    /// available while exhausted.
+    exhausted: bool,
+    /// Steps remaining in the post-exhaustion backoff. Decremented by
+    /// [`AutoCompact::due`], which the step loop calls once per step.
+    cooldown_steps: u32,
 }
 
 impl AutoCompact {
     const LADDER: [u8; 3] = [85, 90, 95];
+    /// Context usage below which an exhausted compactor re-arms.
+    const RECOVER_BELOW: u8 = 80;
+    /// Steps to skip after the ladder is exhausted before retrying again.
+    const BACKOFF_STEPS: u32 = 16;
 
     fn new() -> Self {
         Self {
             prompt_tokens: 0,
             threshold: Self::LADDER[0],
+            exhausted: false,
+            cooldown_steps: 0,
         }
     }
 
@@ -1986,20 +2255,44 @@ impl AutoCompact {
         percent.round().clamp(0.0, 100.0) as u8
     }
 
-    fn due(&self, context_window: usize) -> bool {
-        self.prompt_tokens > 0 && self.percent(context_window) >= self.threshold
+    fn due(&mut self, context_window: usize) -> bool {
+        if context_window == 0 || self.prompt_tokens == 0 {
+            return false;
+        }
+        if self.exhausted {
+            if self.percent(context_window) < Self::RECOVER_BELOW {
+                // Usage dropped (pruning, a shorter turn, ...): re-arm.
+                self.exhausted = false;
+                self.threshold = Self::LADDER[0];
+                self.cooldown_steps = 0;
+            } else if self.cooldown_steps > 0 {
+                self.cooldown_steps -= 1;
+                return false;
+            } else {
+                // Bounded backoff elapsed: try the ladder from the top
+                // again rather than staying disabled forever.
+                self.exhausted = false;
+                self.threshold = Self::LADDER[0];
+            }
+        }
+        !self.exhausted && self.percent(context_window) >= self.threshold
     }
 
     fn compacted(&mut self) {
         self.prompt_tokens = 0;
         self.threshold = Self::LADDER[0];
+        self.exhausted = false;
+        self.cooldown_steps = 0;
     }
 
     fn retry(&mut self) {
-        self.threshold = match Self::LADDER.iter().position(|rung| *rung > self.threshold) {
-            Some(index) => Self::LADDER[index],
-            None => u8::MAX,
-        };
+        match Self::LADDER.iter().position(|rung| *rung > self.threshold) {
+            Some(index) => self.threshold = Self::LADDER[index],
+            None => {
+                self.exhausted = true;
+                self.cooldown_steps = Self::BACKOFF_STEPS;
+            }
+        }
     }
 }
 
@@ -2018,6 +2311,7 @@ enum CompactOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Approval {
     Allow,
+    ApplyPatch(Option<ApprovedPatchPreview>),
     Deny(Option<String>),
     Cancel,
     Quit,
@@ -2164,19 +2458,23 @@ async fn execute_with_cancel(
     let outcome = loop {
         tokio::select! {
             biased;
-            outcome = &mut execution => break outcome,
+            outcome = &mut execution => break Ok(ToolExecution::Done(outcome)),
             command = commands.recv() => {
                 match command {
-                    Some(UserCommand::Cancel) => return Ok(ToolExecution::Cancelled),
-                    Some(UserCommand::Quit) => return Ok(ToolExecution::Quit),
+                    Some(UserCommand::Cancel) => break Ok(ToolExecution::Cancelled),
+                    Some(UserCommand::Quit) => break Ok(ToolExecution::Quit),
                     Some(other) => queued.push_back(other),
-                    None => return Err(AgentError::CommandClosed),
+                    None => break Err(AgentError::CommandClosed),
                 }
             }
         }
     };
+    drop(execution);
+    if !matches!(&outcome, Ok(ToolExecution::Done(_))) {
+        forwarder.abort();
+    }
     let _ = forwarder.await;
-    Ok(ToolExecution::Done(outcome))
+    outcome
 }
 #[cfg(test)]
 mod tests {
@@ -2462,6 +2760,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn patch_approval_does_not_overwrite_a_file_that_changed_after_preview() {
+        let dir = TestDir::new();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "first line\nold value\n").unwrap();
+        let (commands, mut events, task) = spawn_agent(
+            TestProvider {
+                tool: "patch_file",
+                arguments: r#"{"path":"a.txt","search":"old value","replace":"new value"}"#,
+            },
+            &dir,
+            false,
+        );
+        commands
+            .send(UserCommand::Prompt("update the value".into()))
+            .await
+            .unwrap();
+
+        let id = loop {
+            match next_event(&mut events).await {
+                AgentEvent::ApprovalRequired { id, diff, .. } => {
+                    assert!(diff.is_some());
+                    break id;
+                }
+                AgentEvent::TurnDone => panic!("turn ended before approval"),
+                _ => {}
+            }
+        };
+        let intervening_edit = "edited first line\nold value\n";
+        fs::write(&path, intervening_edit).unwrap();
+        commands
+            .send(UserCommand::Approve {
+                id,
+                allowed: true,
+                reason: None,
+            })
+            .await
+            .unwrap();
+
+        let seen = until_done(&mut events).await;
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: true, .. }
+                if output.contains("file changed since the approved preview")
+        )));
+        assert_eq!(fs::read_to_string(&path).unwrap(), intervening_edit);
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn denied_patch_is_not_applied() {
         let dir = TestDir::new();
         fs::write(dir.path().join("a.txt"), "x").unwrap();
@@ -2618,6 +2966,109 @@ mod tests {
         fn stream_chat<'a>(&'a self, _request: ChatRequest) -> LlmFuture<'a> {
             Box::pin(async {
                 let output: LlmStream = Box::pin(stream::pending::<Result<LlmEvent, LlmError>>());
+                Ok(output)
+            })
+        }
+    }
+
+    struct GatedApproverProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        marker: String,
+    }
+
+    impl LlmProvider for GatedApproverProvider {
+        fn name(&self) -> &str {
+            "gated-approver"
+        }
+
+        fn model(&self) -> &str {
+            "gated-approver"
+        }
+
+        fn stream_chat<'a>(&'a self, _request: ChatRequest) -> LlmFuture<'a> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let marker = self.marker.clone();
+            Box::pin(async move {
+                let output: LlmStream = match n {
+                    0 => Box::pin(stream::iter(vec![
+                        Ok(LlmEvent::ToolCallDelta {
+                            index: 0,
+                            id: Some("c1".into()),
+                            name: Some("exec".into()),
+                            arguments: Some(format!(r#"{{"cmd":"echo ran>> {marker}"}}"#)),
+                        }),
+                        Ok(LlmEvent::Done),
+                    ])),
+                    // The approver review itself stalls forever.
+                    1 => Box::pin(stream::pending::<Result<LlmEvent, LlmError>>()),
+                    _ => Box::pin(stream::iter(vec![
+                        Ok(LlmEvent::Delta("done".into())),
+                        Ok(LlmEvent::Done),
+                    ])),
+                };
+                Ok(output)
+            })
+        }
+    }
+
+    struct PlanSwitchProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        gate: Arc<tokio::sync::Notify>,
+        marker: String,
+    }
+
+    impl LlmProvider for PlanSwitchProvider {
+        fn name(&self) -> &str {
+            "plan-switch"
+        }
+
+        fn model(&self) -> &str {
+            "plan-switch"
+        }
+
+        fn stream_chat<'a>(&'a self, _request: ChatRequest) -> LlmFuture<'a> {
+            use futures_util::StreamExt as _;
+
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let gate = self.gate.clone();
+            let marker = self.marker.clone();
+            Box::pin(async move {
+                let output: LlmStream = match n {
+                    0 => Box::pin(stream::iter(vec![
+                        Ok(LlmEvent::ToolCallDelta {
+                            index: 0,
+                            id: Some("s0".into()),
+                            name: Some("spawn_agent".into()),
+                            arguments: Some(
+                                r#"{"task":"run the marker command","name":"worker","readonly":false}"#
+                                    .into(),
+                            ),
+                        }),
+                        Ok(LlmEvent::Done),
+                    ])),
+                    1 => {
+                        let gate = gate.clone();
+                        let marker = marker.clone();
+                        Box::pin(
+                            stream::once(async move {
+                                gate.notified().await;
+                                Ok::<_, LlmError>(LlmEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: Some("w1".into()),
+                                    name: Some("exec".into()),
+                                    arguments: Some(format!(
+                                        r#"{{"cmd":"echo ran>> {marker}"}}"#
+                                    )),
+                                })
+                            })
+                            .chain(stream::once(async { Ok::<_, LlmError>(LlmEvent::Done) })),
+                        )
+                    }
+                    _ => Box::pin(stream::iter(vec![
+                        Ok(LlmEvent::Delta("report: attempted".into())),
+                        Ok(LlmEvent::Done),
+                    ])),
+                };
                 Ok(output)
             })
         }
@@ -3161,6 +3612,217 @@ mod tests {
             AgentEvent::ToolResult { output, is_error: true, .. }
                 if output.contains("denied by the approver")
         )));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn auto_compact_exhaustion_recovers_when_usage_drops() {
+        let mut auto = AutoCompact::new();
+        auto.record(&Usage {
+            input_tokens: 900,
+            ..Usage::default()
+        });
+        assert!(auto.due(1_000));
+        auto.retry();
+        assert!(auto.due(1_000));
+        auto.retry();
+        assert!(!auto.due(1_000));
+        auto.retry();
+        assert!(!auto.due(1_000));
+
+        // Usage drops: the exhausted compactor re-arms automatically.
+        auto.record(&Usage {
+            input_tokens: 700,
+            ..Usage::default()
+        });
+        assert!(!auto.due(1_000));
+        auto.record(&Usage {
+            input_tokens: 900,
+            ..Usage::default()
+        });
+        assert!(auto.due(1_000));
+    }
+
+    #[test]
+    fn auto_compact_exhaustion_recovers_after_bounded_backoff() {
+        let mut auto = AutoCompact::new();
+        auto.record(&Usage {
+            input_tokens: 900,
+            ..Usage::default()
+        });
+        auto.retry();
+        auto.retry();
+        auto.retry();
+        for _ in 0..AutoCompact::BACKOFF_STEPS {
+            assert!(!auto.due(1_000));
+        }
+        // Backoff elapsed while usage stayed high: retry from rung one.
+        assert!(auto.due(1_000));
+    }
+
+    #[test]
+    fn bounded_transcript_keeps_head_tail_and_marker() {
+        let transcript = format!("{}MIDDLE{}", "a".repeat(100), "b".repeat(100));
+        let bounded = bounded_compaction_transcript(&transcript, 100);
+        assert!(bounded.chars().count() <= 100);
+        assert!(bounded.starts_with('a'));
+        assert!(bounded.ends_with('b'));
+        assert!(bounded.contains("omitted for compaction"));
+        assert_eq!(bounded_compaction_transcript("short", 100), "short");
+        assert_eq!(compaction_transcript_budget(1_000, 100), 900);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_auto_review_blocks_the_mutation() {
+        let dir = TestDir::new();
+        let marker = dir
+            .path()
+            .join("marker.txt")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let provider = GatedApproverProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            marker,
+        };
+        let (commands, mut events, task) =
+            spawn_with_provider(Arc::new(provider), &dir, PermissionMode::Auto);
+
+        commands
+            .send(UserCommand::Prompt("run it".into()))
+            .await
+            .unwrap();
+        loop {
+            if matches!(next_event(&mut events).await, AgentEvent::ToolCall { .. }) {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+        commands.send(UserCommand::Cancel).await.unwrap();
+
+        let seen = until_done(&mut events).await;
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: true, .. }
+                if output == "cancelled by user"
+        )));
+        assert!(
+            !dir.path().join("marker.txt").exists(),
+            "cancelled-while-reviewing command must not execute"
+        );
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_observes_mode_switch_to_plan() {
+        let dir = TestDir::new();
+        let marker = dir
+            .path()
+            .join("marker.txt")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let provider = PlanSwitchProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            gate: Arc::new(tokio::sync::Notify::new()),
+            marker,
+        };
+        let gate = provider.gate.clone();
+        let (commands, mut events, task) =
+            spawn_with_provider(Arc::new(provider), &dir, PermissionMode::Yolo);
+
+        commands
+            .send(UserCommand::Prompt("delegate".into()))
+            .await
+            .unwrap();
+        loop {
+            if matches!(
+                next_event(&mut events).await,
+                AgentEvent::SubagentStarted { .. }
+            ) {
+                break;
+            }
+        }
+        commands
+            .send(UserCommand::SetPermissionMode(PermissionMode::Plan))
+            .await
+            .unwrap();
+        // The single sub-agent applies the mode as the command arrives.
+        loop {
+            if matches!(
+                next_event(&mut events).await,
+                AgentEvent::PermissionModeChanged { mode: PermissionMode::Plan }
+            ) {
+                break;
+            }
+        }
+        gate.notify_one();
+
+        let seen = until_done(&mut events).await;
+        assert!(has_tool_result(&seen, "report: attempted", false));
+        assert!(
+            !dir.path().join("marker.txt").exists(),
+            "exec under a live-switched plan mode must not run"
+        );
+
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn readonly_subagent_cannot_run_mutable_shell() {
+        let dir = TestDir::new();
+        let marker = dir
+            .path()
+            .join("marker.txt")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let arguments = format!(r#"{{"cmd":"echo ran>> {marker}"}}"#);
+        let arguments: &'static str = Box::leak(arguments.into_boxed_str());
+        let (commands, mut events, task) = spawn_with_provider(
+            Arc::new(ScriptedProvider::new(vec![
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("s0".into()),
+                        name: Some("spawn_agent".into()),
+                        arguments: Some(
+                            r#"{"task":"try shell","name":"scout","readonly":true}"#.into(),
+                        ),
+                    },
+                    LlmEvent::Done,
+                ],
+                vec![
+                    LlmEvent::ToolCallDelta {
+                        index: 0,
+                        id: Some("s1".into()),
+                        name: Some("exec".into()),
+                        arguments: Some(arguments.into()),
+                    },
+                    LlmEvent::Done,
+                ],
+                vec![
+                    LlmEvent::Delta("report: shell refused".into()),
+                    LlmEvent::Done,
+                ],
+                vec![LlmEvent::Delta("done".into()), LlmEvent::Done],
+            ])),
+            &dir,
+            PermissionMode::Yolo,
+        );
+
+        commands
+            .send(UserCommand::Prompt("delegate shell".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+
+        assert!(has_tool_result(&seen, "report: shell refused", false));
+        assert!(
+            !dir.path().join("marker.txt").exists(),
+            "read-only sub-agent exec must not run even in YOLO mode"
+        );
         commands.send(UserCommand::Quit).await.unwrap();
         task.await.unwrap().unwrap();
     }

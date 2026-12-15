@@ -1,13 +1,15 @@
 use std::{
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{json, Value};
 use tokio::{
     fs,
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     time::timeout,
 };
@@ -20,9 +22,31 @@ const DEFAULT_READ_WINDOW: usize = 200;
 /// Line-numbered read output is capped here (below the generic 8 000-char
 /// tool cap) so the header can still name the next range to request.
 const READ_OUTPUT_CHAR_BUDGET: usize = 6_000;
-/// End marker printed by the persistent shell after each command; the rest
-/// of the line is the command's exit code.
-const SHELL_SENTINEL: &str = "__GONKA_DONE_";
+/// End-marker prefix printed by the persistent shell after each command;
+/// the rest of the line is the command's exit code. The full marker is
+/// unique per call (see [`shell_sentinel`]) so output from one call can
+/// never be mistaken for the completion marker of another.
+const SHELL_SENTINEL_PREFIX: &str = "__GONKA_DONE_";
+static SHELL_SENTINEL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh persistent-shell completion marker for one call. Mixed from the
+/// clock, pid and a process-wide counter (splitmix64), so successive calls
+/// never reuse a marker and a command's own output cannot accidentally (or
+/// casually) reproduce the marker for the call that is running it.
+fn shell_sentinel() -> String {
+    let counter = SHELL_SENTINEL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut mixed = nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ counter.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    format!("{SHELL_SENTINEL_PREFIX}{mixed:016x}_")
+}
 const MAX_OUTPUT_CHARS: usize = 8_000;
 /// Hard cap on the raw bytes kept from a command's stdout/stderr. The pipe is
 /// still drained to EOF (so the child never blocks), but a runaway producer
@@ -31,20 +55,40 @@ const MAX_OUTPUT_CHARS: usize = 8_000;
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
 /// Wraps a spawned child so that dropping it or hitting the timeout kills the
 /// whole process tree, not just the shell. On Unix the group kill covers the
 /// tree; on Windows `taskkill /T` is the portable equivalent.
 struct ManagedChild {
     inner: Child,
+    /// Captured at spawn (the process-group id on Unix, where children are
+    /// spawned with `process_group(0)`), so the group is still addressable
+    /// after the leader's exit status has been reaped.
+    pid: Option<u32>,
+    /// Set once the tree has been killed, or disarmed after a normal
+    /// completion (see [`ManagedChild::disarm`]); Drop then does nothing.
     tree_killed: bool,
 }
 
 impl ManagedChild {
     fn new(inner: Child) -> Self {
+        let pid = inner.id();
         Self {
             inner,
+            pid,
             tree_killed: false,
         }
+    }
+
+    /// Marks a normally-completed child so Drop does not kill anything:
+    /// background processes a finished command deliberately left in its
+    /// process group are not this execution's to clean up.
+    fn disarm(&mut self) {
+        self.tree_killed = true;
     }
 
     fn kill_tree(&mut self) {
@@ -53,14 +97,35 @@ impl ManagedChild {
         }
         self.tree_killed = true;
         #[cfg(windows)]
-        if let Some(pid) = self.inner.id() {
+        if let Some(pid) = self.pid.or_else(|| self.inner.id()) {
             let _ = std::process::Command::new("taskkill")
                 .args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+            return;
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            // Kill the whole process group (`-pid`), not just the leader:
+            // grandchildren (a shell's `sleep`, a build's subprocesses)
+            // share the group and must not survive a timeout/cancellation.
+            // Synchronous on purpose: this also runs from Drop when the
+            // owning future is cancelled, where there is no executor to
+            // await a kill on. Falls back to killing the leader alone.
+            const SIGKILL: std::os::raw::c_int = 9;
+            let group_killed = self.pid
+                .and_then(|pid| std::os::raw::c_int::try_from(pid).ok())
+                .filter(|&pid| pid > 1)
+                // SAFETY: the PID was obtained from a child spawned as a
+                // group leader. Negating it addresses only that group.
+                .is_some_and(|pid| unsafe { kill(-pid, SIGKILL) == 0 });
+            if group_killed {
+                return;
+            }
+            let _ = self.inner.start_kill();
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = self.inner.start_kill();
     }
 }
@@ -112,6 +177,50 @@ struct ShellSession {
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
 }
 
+/// The persistent-shell lock for one `exec_persistent` call. Dropping this
+/// guard while `discard_on_drop` is set throws the shell session away
+/// (killing its process group via [`ManagedChild`]'s Drop) instead of
+/// leaving a possibly-running command and a desynchronized sentinel
+/// protocol behind for the next call. That is what makes dropping the
+/// execution future (user cancellation) safe; a call that completes
+/// cleanly clears the flag and keeps the session for reuse.
+struct ShellSessionGuard<'a> {
+    guard: tokio::sync::MutexGuard<'a, Option<ShellSession>>,
+    discard_on_drop: bool,
+}
+
+impl<'a> ShellSessionGuard<'a> {
+    fn new(guard: tokio::sync::MutexGuard<'a, Option<ShellSession>>) -> Self {
+        Self {
+            guard,
+            discard_on_drop: true,
+        }
+    }
+}
+
+impl Deref for ShellSessionGuard<'_> {
+    type Target = Option<ShellSession>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ShellSessionGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ShellSessionGuard<'_> {
+    fn drop(&mut self) {
+        if self.discard_on_drop {
+            // Dropping the taken ShellSession drops its ManagedChild,
+            // which group-kills the shell and anything it spawned.
+            let _ = self.guard.take();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
     pub output: String,
@@ -123,6 +232,29 @@ pub struct ToolOutcome {
 pub struct TodoEntry {
     pub text: String,
     pub status: String,
+}
+
+/// A `patch_file` preview bound to the exact file bytes it was computed
+/// from. Produced by [`ToolRegistry::preview_approved_patch`] before user
+/// approval and consumed by [`ToolRegistry::apply_approved_patch`] /
+/// [`ToolRegistry::execute_approved_patch`] afterwards, so an approval can
+/// never be applied to different bytes than the ones shown: if the file
+/// changed between preview and execution, applying the preview fails
+/// instead of silently writing a different edit than the approved one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPatchPreview {
+    /// Resolved (canonical) target path.
+    pub path: PathBuf,
+    /// Path exactly as named in the tool call (for messages/diffs).
+    pub raw_path: String,
+    /// `(search, replace)` pairs the preview was computed from.
+    pub patches: Vec<(String, String)>,
+    /// File contents the diff was computed against.
+    pub original: String,
+    /// File contents after applying `patches` to `original`.
+    pub updated: String,
+    /// Unified diff from `original` to `updated` (what approval shows).
+    pub diff: String,
 }
 
 impl TodoEntry {
@@ -710,7 +842,25 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
         let updated = apply_patches(&content, &patches, raw_path)?;
-        let warning = self.checkpoint(&[path.clone()]);
+        let (snapshot, warning) = self.checkpoint_snapshot(&[path.clone()]);
+        // The checkpoint is synchronous and reads the file again; if the
+        // file changed since `content` was read, abort rather than write a
+        // result computed from bytes that are no longer current. The
+        // just-taken snapshot is discarded so it cannot become a poisoned
+        // newest undo point for an edit that never happened.
+        match fs::read_to_string(&path).await {
+            Ok(current) if current == content => {}
+            Ok(_) => {
+                self.discard_snapshot(snapshot.as_deref());
+                return Err(format!(
+                    "{raw_path}: file changed since the patch was computed; re-read and retry"
+                ));
+            }
+            Err(error) => {
+                self.discard_snapshot(snapshot.as_deref());
+                return Err(format!("{raw_path}: {error}"));
+            }
+        }
         fs::write(&path, updated)
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
@@ -736,10 +886,40 @@ their labeled reports are returned together."
                 .await
                 .map_err(|error| format!("{raw_path}: {error}"))?;
         }
-        let warning = self.checkpoint(&[path.clone()]);
-        fs::write(&path, content)
+        let (snapshot, warning) = self.checkpoint_snapshot(&[path.clone()]);
+        // Exclusive create (`create_new`): the existence check in
+        // `resolve_for_create` is only a fast path. A file (or symlink)
+        // appearing after that check must fail here instead of being
+        // truncated/overwritten by a plain write (TOCTOU).
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Our edit did not happen; discard the just-taken snapshot
+                // so undo cannot delete/restore over the racing file.
+                self.discard_snapshot(snapshot.as_deref());
+                return Err(format!(
+                    "file already exists: {raw_path} (use patch_file to edit it)"
+                ));
+            }
+            Err(error) => {
+                self.discard_snapshot(snapshot.as_deref());
+                return Err(format!("{raw_path}: {error}"));
+            }
+        };
+        // From here a partial file may exist on failure, so the snapshot is
+        // kept: undo can remove the partial creation.
+        file.write_all(content.as_bytes())
             .await
             .map_err(|error| format!("{raw_path}: {error}"))?;
+        file.flush()
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        drop(file);
         let mut message = format!("created {raw_path}");
         if let Some(warning) = warning {
             message.push_str(&format!(
@@ -755,14 +935,10 @@ their labeled reports are returned together."
     /// target, ...), so clients can fall back to showing the raw arguments.
     pub async fn preview_diff(&self, name: &str, arguments: &Value) -> Option<String> {
         match name {
-            "patch_file" => {
-                let raw_path = required_str(arguments, "path").ok()?;
-                let patches = patch_list(arguments).ok()?;
-                let path = self.resolve(raw_path).await.ok()?;
-                let content = fs::read_to_string(&path).await.ok()?;
-                let updated = apply_patches(&content, &patches, raw_path).ok()?;
-                Some(crate::diff::unified(raw_path, &content, &updated))
-            }
+            "patch_file" => self
+                .preview_approved_patch(arguments)
+                .await
+                .map(|preview| preview.diff),
             "create_file" => {
                 let raw_path = required_str(arguments, "path").ok()?;
                 let content = required_str(arguments, "content").ok()?;
@@ -773,6 +949,109 @@ their labeled reports are returned together."
                 Some(crate::diff::unified(raw_path, "", content))
             }
             _ => None,
+        }
+    }
+
+    /// Computes an [`ApprovedPatchPreview`] for a `patch_file` call: the
+    /// resolved path, the exact current contents, the patched contents and
+    /// the diff between them. Returns `None` when the call is not a valid,
+    /// applicable `patch_file` (missing/invalid arguments, unreadable or
+    /// nonexistent target, a search that is absent/non-unique/overlapping).
+    ///
+    /// Agent wiring for bound approvals: compute this before requesting
+    /// approval, show `preview.diff`, retain the preview, and on `Allow`
+    /// call [`ToolRegistry::execute_approved_patch`] with it instead of
+    /// re-executing the raw call. If the file changed in the meantime the
+    /// apply fails and nothing is written.
+    pub async fn preview_approved_patch(
+        &self,
+        arguments: &Value,
+    ) -> Option<ApprovedPatchPreview> {
+        let raw_path = required_str(arguments, "path").ok()?;
+        let patches = patch_list(arguments).ok()?;
+        let path = self.resolve(raw_path).await.ok()?;
+        let original = fs::read_to_string(&path).await.ok()?;
+        let updated = apply_patches(&original, &patches, raw_path).ok()?;
+        let diff = crate::diff::unified(raw_path, &original, &updated);
+        Some(ApprovedPatchPreview {
+            path,
+            raw_path: raw_path.to_string(),
+            patches,
+            original,
+            updated,
+            diff,
+        })
+    }
+
+    /// Writes a previously previewed patch, but only if the target file is
+    /// still byte-for-byte the `original` the preview (and the user's
+    /// approval) was based on. Returns the same success message as a plain
+    /// `patch_file` execution. On any mismatch nothing is written, and a
+    /// snapshot taken for an aborted apply is discarded.
+    pub async fn apply_approved_patch(
+        &self,
+        preview: &ApprovedPatchPreview,
+    ) -> Result<String, String> {
+        let raw_path = preview.raw_path.as_str();
+        let current = fs::read_to_string(&preview.path)
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        if current != preview.original {
+            return Err(format!(
+                "{raw_path}: file changed since the approved preview was computed; \
+                 re-read and request approval again"
+            ));
+        }
+        let (snapshot, warning) =
+            self.checkpoint_snapshot(std::slice::from_ref(&preview.path));
+        // Re-verify after the (synchronous) checkpoint, which re-reads the
+        // file: an external change in between must not be overwritten by
+        // the approved bytes, and its snapshot must not become newest undo.
+        match fs::read_to_string(&preview.path).await {
+            Ok(current) if current == preview.original => {}
+            Ok(_) => {
+                self.discard_snapshot(snapshot.as_deref());
+                return Err(format!(
+                    "{raw_path}: file changed since the approved preview was computed; \
+                     re-read and request approval again"
+                ));
+            }
+            Err(error) => {
+                self.discard_snapshot(snapshot.as_deref());
+                return Err(format!("{raw_path}: {error}"));
+            }
+        }
+        fs::write(&preview.path, &preview.updated)
+            .await
+            .map_err(|error| format!("{raw_path}: {error}"))?;
+        let n = preview.patches.len();
+        let mut message = format!(
+            "ok ({n} patch{n_plural} applied to {raw_path})",
+            n_plural = if n == 1 { "" } else { "es" }
+        );
+        if let Some(warning) = warning {
+            message.push_str(&format!(
+                "\nwarning: {warning}; this edit cannot be undone"
+            ));
+        }
+        Ok(message)
+    }
+
+    /// [`ToolRegistry::apply_approved_patch`] as a [`ToolOutcome`], for
+    /// drop-in use where a plain `execute(call)` result was expected.
+    pub async fn execute_approved_patch(
+        &self,
+        preview: &ApprovedPatchPreview,
+    ) -> ToolOutcome {
+        match self.apply_approved_patch(preview).await {
+            Ok(output) => ToolOutcome {
+                output: truncate_chars(output, self.max_output_chars),
+                is_error: false,
+            },
+            Err(error) => ToolOutcome {
+                output: truncate_chars(error, self.max_output_chars),
+                is_error: true,
+            },
         }
     }
 
@@ -897,11 +1176,25 @@ their labeled reports are returned together."
     /// failure here must never block the edit itself. The returned warning is
     /// surfaced in the tool result; otherwise the model (and the user) would
     /// believe an undo point exists when it does not.
-    fn checkpoint(&self, paths: &[PathBuf]) -> Option<String> {
-        self.checkpoints
-            .snapshot_files(paths)
-            .err()
-            .map(|error| format!("undo snapshot failed: {error}"))
+    ///
+    /// Snapshot keeping the snapshot path, so a caller that aborts before
+    /// writing can discard it (see [`ToolRegistry::discard_snapshot`])
+    /// instead of leaving a newest undo point for an edit that never ran.
+    /// Returns `(snapshot, warning)`; exactly one is `Some`.
+    fn checkpoint_snapshot(&self, paths: &[PathBuf]) -> (Option<PathBuf>, Option<String>) {
+        match self.checkpoints.snapshot_files(paths) {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(error) => (
+                None,
+                Some(format!("undo snapshot failed: {error}")),
+            ),
+        }
+    }
+
+    fn discard_snapshot(&self, snapshot: Option<&Path>) {
+        if let Some(snapshot) = snapshot {
+            self.checkpoints.discard_snapshot(snapshot);
+        }
     }
 
     /// Resolves a to-be-created path. Relative paths are rooted at the
@@ -973,8 +1266,6 @@ their labeled reports are returned together."
             .spawn()
             .map_err(|error| format!("spawn failed: {error}"))?;
         let mut child = ManagedChild::new(child);
-        #[cfg(unix)]
-        let child_pid = child.inner.id();
 
         let stdout = child.inner.stdout.take();
         let stderr = child.inner.stderr.take();
@@ -990,14 +1281,8 @@ their labeled reports are returned together."
         let output = match timeout(duration, wait).await {
             Ok(output) => output,
             Err(_) => {
-                #[cfg(unix)]
-                if let Some(pid) = child_pid {
-                    let _ = Command::new("kill")
-                        .arg("-KILL")
-                        .arg(format!("-{pid}"))
-                        .status()
-                        .await;
-                }
+                // Group kill (Unix) / taskkill /T (Windows): the whole
+                // tree, including grandchildren holding the pipes open.
                 child.kill_tree();
                 return Err(format!(
                     "exec timed out after {}s",
@@ -1006,6 +1291,9 @@ their labeled reports are returned together."
             }
         };
         let (stdout, stderr, status) = output;
+        // The command finished on its own; Drop must not now kill any
+        // background processes it deliberately left in its group.
+        child.disarm();
         let status = status.map_err(|error| format!("exec failed: {error}"))?;
         let stdout = String::from_utf8_lossy(&stdout);
         let stderr = String::from_utf8_lossy(&stderr);
@@ -1052,17 +1340,28 @@ their labeled reports are returned together."
         duration: Duration,
         progress: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<String, String> {
-        use tokio::io::AsyncWriteExt;
-
-        let mut guard = self.shell.lock().await;
+        // `discard_on_drop` (see ShellSessionGuard): if this future is
+        // dropped mid-command (cancellation), the shell is thrown away and
+        // its process group killed, rather than leaving a running command
+        // whose output/sentinel would contaminate the next call.
+        let mut guard = ShellSessionGuard::new(self.shell.lock().await);
         if guard.is_none() {
             *guard = Some(self.spawn_shell().await?);
         }
         let session = guard.as_mut().expect("shell session was just spawned");
-        let write_result = session
-            .stdin
-            .write_all(format!("{cmd}\necho {SHELL_SENTINEL}$?\n").as_bytes())
-            .await;
+        // One unique sentinel per call, and the command runs with stdin
+        // redirected from /dev/null (the `{ ...; } </dev/null` group runs
+        // in the persistent shell itself, so `cd`/exports still persist):
+        // a command can neither spoof this call's completion marker nor
+        // consume the protocol lines queued behind it on the shell's stdin.
+        let sentinel = shell_sentinel();
+        // The leading `:` no-op keeps the brace group non-empty for
+        // empty/comment-only commands (accepted by `required_str`, and
+        // previously successful), which would otherwise be a syntax error
+        // at the closing brace; it does not affect the group's exit status
+        // when a real command follows it.
+        let payload = format!("{{\n:\n{cmd}\n}} </dev/null\necho {sentinel}$?\n");
+        let write_result = session.stdin.write_all(payload.as_bytes()).await;
         if write_result.is_err() {
             *guard = None;
             return Err("persistent shell is not accepting commands".into());
@@ -1102,8 +1401,15 @@ their labeled reports are returned together."
                     match line {
                         Ok(Some(line)) => {
                             let line = line.trim_end_matches('\n').to_string();
-                            if let Some(code) = line.strip_prefix(SHELL_SENTINEL) {
-                                let code: i64 = match code.trim().parse() {
+                            // Scan for the unique marker anywhere in the
+                            // line, not just at its start: output without a
+                            // trailing newline (e.g. `printf x`) is glued
+                            // directly onto the echo'd sentinel on the same
+                            // line, and that preceding output is genuine
+                            // command output that must be preserved verbatim.
+                            if let Some(start) = line.find(sentinel.as_str()) {
+                                let code_text = &line[start + sentinel.len()..];
+                                let code: i64 = match code_text.trim().parse() {
                                     Ok(code) => code,
                                     Err(_) => {
                                         // The protocol is desynchronized; the
@@ -1116,9 +1422,26 @@ their labeled reports are returned together."
                                         );
                                     }
                                 };
+                                let prefix = &line[..start];
+                                if !prefix.is_empty() {
+                                    if output.len() < MAX_CAPTURE_BYTES {
+                                        output.push_str(prefix);
+                                    } else {
+                                        output_truncated = true;
+                                    }
+                                    if let Some(sender) = progress {
+                                        if forwarded < MAX_OUTPUT_CHARS {
+                                            let _ = sender.send(prefix.to_string());
+                                        }
+                                    }
+                                }
                                 if output_truncated {
                                     output.push_str("\n[output truncated]");
                                 }
+                                // Cleanly completed (even with a non-zero
+                                // exit code): the protocol is in sync, so
+                                // the session may be reused by the next call.
+                                guard.discard_on_drop = false;
                                 return if code == 0 {
                                     if output.is_empty() {
                                         Ok("ok".into())
@@ -1170,14 +1493,19 @@ their labeled reports are returned together."
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command
+        let spawned = command
             .spawn()
             .map_err(|error| format!("spawn failed: {error}"))?;
+        // Wrap immediately: if setup below fails, dropping this kills the
+        // shell's process group instead of abandoning a live `sh`.
+        let mut child = ManagedChild::new(spawned);
         let mut stdin = child
+            .inner
             .stdin
             .take()
             .ok_or_else(|| "shell has no stdin".to_string())?;
         let stdout = child
+            .inner
             .stdout
             .take()
             .ok_or_else(|| "shell has no stdout".to_string())?;
@@ -1190,7 +1518,7 @@ their labeled reports are returned together."
             .await
             .map_err(|error| format!("shell setup failed: {error}"))?;
         Ok(ShellSession {
-            child: ManagedChild::new(child),
+            child,
             stdin,
             stdout: tokio::io::BufReader::new(stdout),
         })
@@ -1780,6 +2108,58 @@ mod tests {
         assert!(outcome.output.contains("gonka-code"));
     }
 
+    // Output with no trailing newline is glued onto the completion marker
+    // line; the preceding bytes are preserved and the call completes
+    // instead of timing out waiting for a marker at a line start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_persistent_preserves_output_without_trailing_newline() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "printf gonka-no-newline", "persistent": true, "timeout": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert_eq!(outcome.output.trim_end(), "gonka-no-newline");
+        // The session is still in sync for the next call.
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "echo alive", "persistent": true, "timeout": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("alive"));
+    }
+
+    // A comment-only command leaves the brace group empty; the leading
+    // `:` no-op in the payload keeps it a successful no-op instead of a
+    // syntax error at the closing brace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_persistent_comment_only_command_succeeds() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "# just a comment", "persistent": true, "timeout": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "echo alive", "persistent": true, "timeout": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("alive"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn exec_persistent_captures_exit_code_and_stderr() {
@@ -1897,5 +2277,110 @@ mod tests {
             .await;
         assert!(outcome.is_error);
         assert!(outcome.output.contains("exit 3"));
+    }
+
+    #[tokio::test]
+    async fn approved_patch_is_bound_to_the_previewed_bytes() {
+        let dir = TestDir::new();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "let x = 1;").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let arguments = json!({ "path": "a.txt", "search": "1", "replace": "2" });
+        let preview = tools.preview_approved_patch(&arguments).await.unwrap();
+        assert!(preview.diff.contains("let x = 2;"));
+        assert_eq!(preview.original, "let x = 1;");
+        assert_eq!(preview.updated, "let x = 2;");
+
+        // The file changes after approval was shown: applying the stale
+        // preview must fail and leave the newer contents untouched.
+        std::fs::write(&path, "let x = 99;").unwrap();
+        let outcome = tools.execute_approved_patch(&preview).await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("changed since the approved preview"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "let x = 99;");
+
+        // A fresh preview of the current bytes applies cleanly.
+        std::fs::write(&path, "let x = 1;").unwrap();
+        let preview = tools.preview_approved_patch(&arguments).await.unwrap();
+        let outcome = tools.execute_approved_patch(&preview).await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "let x = 2;");
+    }
+
+    #[tokio::test]
+    async fn create_file_never_overwrites_an_existing_file() {
+        let dir = TestDir::new();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "original").unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "create_file",
+                json!({ "path": "a.txt", "content": "replacement" }),
+            ))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[test]
+    fn persistent_shell_sentinels_are_unique_per_call() {
+        assert_ne!(shell_sentinel(), shell_sentinel());
+    }
+
+    // A persistent command reading stdin gets EOF immediately instead of
+    // consuming the protocol lines queued behind it on the shell's stdin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_persistent_commands_do_not_read_shell_stdin() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "cat", "persistent": true, "timeout": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "echo alive", "persistent": true, "timeout": 2 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("alive"));
+    }
+
+    // Dropping (aborting) the execution future mid-command must discard
+    // the persistent shell: the next call starts a clean shell instead of
+    // reading the cancelled command's leftover output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_persistent_dropped_future_discards_the_shell() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let running = tools.clone();
+        let task = tokio::spawn(async move {
+            running
+                .execute(&call(
+                    "exec",
+                    json!({ "cmd": "sleep 30", "persistent": true, "timeout": 30 }),
+                ))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        task.abort();
+        let _ = task.await;
+
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "echo alive", "persistent": true, "timeout": 3 }),
+            ))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("alive"));
     }
 }

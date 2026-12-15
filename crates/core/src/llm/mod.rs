@@ -201,6 +201,15 @@ pub enum LlmError {
     Transport(String),
     #[error("provider: {0}")]
     Api(String),
+    /// A non-success HTTP response with its status and any server-supplied
+    /// `Retry-After` wait kept typed, instead of forcing callers to scrape
+    /// digits back out of a formatted message.
+    #[error("provider: HTTP {status}: {message}")]
+    Http {
+        status: u16,
+        message: String,
+        retry_after: Option<std::time::Duration>,
+    },
     #[error("protocol: {0}")]
     Protocol(String),
     #[error("configuration: {0}")]
@@ -208,6 +217,28 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// Builds a typed HTTP-status failure.
+    pub fn http(
+        status: u16,
+        retry_after: Option<std::time::Duration>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Http {
+            status,
+            message: message.into(),
+            retry_after,
+        }
+    }
+
+    /// HTTP status for [`LlmError::Http`] failures; `None` for every other
+    /// variant (including legacy stringly-typed [`LlmError::Api`]).
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Http { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     /// Whether retrying the same request can plausibly succeed.
     ///
     /// Connection drops, malformed/truncated streams and temporary provider
@@ -218,6 +249,7 @@ impl LlmError {
         match self {
             Self::Transport(_) | Self::Protocol(_) => true,
             Self::Config(_) => false,
+            Self::Http { status, .. } => matches!(status, 408 | 409 | 425 | 429) || (500..=599).contains(status),
             Self::Api(message) => {
                 let message = message.to_ascii_lowercase();
                 const PERMANENT: [&str; 9] = [
@@ -241,12 +273,27 @@ impl LlmError {
     /// Providers return `Retry-After` (seconds) or embed a wait in the body;
     /// honoring it avoids hammering the API and losing more turns.
     pub fn retry_after(&self) -> Option<std::time::Duration> {
+        // Typed header value wins; cap it so a hostile/buggy server cannot
+        // park the agent for hours.
+        if let Self::Http {
+            retry_after: Some(wait),
+            ..
+        } = self
+        {
+            return Some((*wait).min(std::time::Duration::from_secs(120)));
+        }
         let message = match self {
             Self::Api(message) => message,
+            Self::Http { message, .. } => message,
             _ => return None,
         };
         let lower = message.to_ascii_lowercase();
-        if !lower.contains("429") && !lower.contains("too many requests") && !lower.contains("rate limit") {
+        let rate_limited_hint = matches!(self.status(), Some(429 | 503))
+            || lower.contains("429")
+            || lower.contains("too many requests")
+            || lower.contains("rate limit")
+            || lower.contains("retry-after");
+        if !rate_limited_hint {
             return None;
         }
         // Prefer an explicit `retry-after: N` mention in the error text.
@@ -282,6 +329,36 @@ mod tests {
         assert!(LlmError::Protocol("invalid SSE JSON".into()).is_retryable());
         assert!(LlmError::Api("HTTP 429: rate limited".into()).is_retryable());
         assert!(LlmError::Api("invalid.response".into()).is_retryable());
+    }
+
+    #[test]
+    fn typed_http_status_drives_retryability() {
+        assert!(LlmError::http(429, None, "slow down").is_retryable());
+        assert!(LlmError::http(503, None, "unavailable").is_retryable());
+        assert!(LlmError::http(500, None, "boom").is_retryable());
+        assert!(!LlmError::http(400, None, "bad request").is_retryable());
+        assert!(!LlmError::http(401, None, "no key").is_retryable());
+        assert!(!LlmError::http(404, None, "missing").is_retryable());
+        assert_eq!(LlmError::http(429, None, "slow down").status(), Some(429));
+    }
+
+    #[test]
+    fn typed_retry_after_wins_and_is_capped() {
+        let error = LlmError::http(
+            429,
+            Some(std::time::Duration::from_secs(7)),
+            "slow down",
+        );
+        assert_eq!(error.retry_after(), Some(std::time::Duration::from_secs(7)));
+        let error = LlmError::http(
+            429,
+            Some(std::time::Duration::from_secs(10_000)),
+            "slow down",
+        );
+        assert_eq!(
+            error.retry_after(),
+            Some(std::time::Duration::from_secs(120))
+        );
     }
 
     #[test]

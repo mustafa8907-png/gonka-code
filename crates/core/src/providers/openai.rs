@@ -10,7 +10,7 @@ use crate::llm::{
     ToolCall, ToolSpec, ThinkingEffort, Usage,
 };
 
-use super::common::{http_client, truncate, SseParser};
+use super::common::{http_client, http_error, SseParser};
 
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
@@ -161,11 +161,9 @@ impl LlmProvider for OpenAiProvider {
 
             let status = response.status();
             if !status.is_success() {
+                let headers = response.headers().clone();
                 let detail = response.text().await.unwrap_or_default();
-                return Err(LlmError::Api(format!(
-                    "HTTP {status}: {}",
-                    truncate(&detail, 1_000)
-                )));
+                return Err(http_error(status, &headers, detail));
             }
 
             let content_type = response

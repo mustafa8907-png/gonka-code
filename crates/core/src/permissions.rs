@@ -185,14 +185,24 @@ async fn wipe_check(arguments: &Value) -> Option<String> {
         Err(_) => return None, // the tool itself reports the read failure
     };
     let total = content.trim().len();
-    // Empty replacements summing to nearly the whole file are a wipe split
-    // across patches; the single-patch case is the special case of 1. Only
-    // empty replacements count, so adding one tiny non-empty patch cannot
-    // smuggle a whole-file delete past the veto.
+    // Net deletion summing to nearly the whole file is a wipe split across
+    // patches; the single-patch case is the special case of 1. Count every
+    // patch's net removal (`search` minus a non-whitespace replacement), not
+    // just empty replacements: replacing nearly the whole file with "x" is
+    // the same wipe as replacing it with "", and must not slip past the veto
+    // merely because the replacement is non-empty. A replacement carrying
+    // substantial new content offsets the deletion, so a genuine rewrite
+    // whose result keeps most of the file's bulk is still allowed.
     let removed = pairs
         .iter()
-        .filter(|(_, replace)| replace.trim().is_empty())
-        .map(|(search, _)| search.len())
+        .map(|(search, replace)| {
+            let replacement_len = if replace.trim().is_empty() {
+                0
+            } else {
+                replace.len()
+            };
+            search.len().saturating_sub(replacement_len)
+        })
         .sum::<usize>();
     if total > 0 && (removed as f64) >= total as f64 * 0.9 {
         return Some(format!(
@@ -483,6 +493,41 @@ mod tests {
         let small = json!({"path": dir.join("big.txt"), "search": "x", "replace": "y"});
         assert_eq!(
             decide(PermissionMode::Yolo, "patch_file", &small).await,
+            Decision::Allow
+        );
+
+        // A tiny non-empty replacement does not smuggle a whole-file wipe
+        // past the veto: the *net* deletion is still nearly everything.
+        let tiny_replacement = json!({
+            "path": dir.join("big.txt"),
+            "search": body.trim_end(),
+            "replace": "x"
+        });
+        assert!(matches!(
+            decide(PermissionMode::Yolo, "patch_file", &tiny_replacement).await,
+            Decision::Reject(_)
+        ));
+        let split_tiny = json!({
+            "path": dir.join("big.txt"),
+            "patches": [
+                { "search": "x\n".repeat(150), "replace": "x" },
+                { "search": "x\n".repeat(149) + "x", "replace": "" }
+            ]
+        });
+        assert!(matches!(
+            decide(PermissionMode::Yolo, "patch_file", &split_tiny).await,
+            Decision::Reject(_)
+        ));
+
+        // Replacing the whole file with substantial new content keeps the
+        // file's bulk, so it is a rewrite rather than a wipe and passes.
+        let rewrite = json!({
+            "path": dir.join("big.txt"),
+            "search": body.trim_end(),
+            "replace": "y\n".repeat(290)
+        });
+        assert_eq!(
+            decide(PermissionMode::Yolo, "patch_file", &rewrite).await,
             Decision::Allow
         );
         fs::remove_dir_all(&dir).await.unwrap();
