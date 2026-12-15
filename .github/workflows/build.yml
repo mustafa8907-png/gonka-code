@@ -75,8 +75,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -134,10 +132,62 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  # macOS runs as its own job (not part of the build matrix above) so that
+  # slow or unavailable macOS arm64 runners never block the Linux/Windows
+  # builds or their npm publish. Its npm package is published separately by
+  # the npm-publish-macos job under the same version.
+  build-macos:
+    name: Build (aarch64-apple-darwin)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag matches workspace version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version="$(awk '/^\[workspace\.package\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo workspace version $version (expected v$version); refusing to build a mislabeled release"
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches workspace version $version"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-aarch64-apple-darwin-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-aarch64-apple-darwin-
+      - name: Build release binaries
+        run: cargo build --release --locked --workspace --target aarch64-apple-darwin --bins
+      - name: Package (unix)
+        run: |
+          mkdir -p dist/gonka-code
+          bin="target/aarch64-apple-darwin/release"
+          cp "$bin/gonka" "$bin/gonkacode" "$bin/gonkac" "$bin/gonka-cli" dist/gonka-code/
+          cp README.md LICENSE dist/gonka-code/
+          cd dist
+          tar -czf "gonka-code-aarch64-apple-darwin.tar.gz" gonka-code
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gonka-code-aarch64-apple-darwin
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -157,7 +207,9 @@ jobs:
     name: Publish npm packages
     # Tag pushes publish the stable `latest` release; every push to master/main
     # publishes a `<version>-dev.<run number>` prerelease under the `dev`
-    # dist-tag, so the newest build is always installable from npm.
+    # dist-tag, so the newest build is always installable from npm. This job
+    # only depends on the Linux/Windows build; the macOS package is published
+    # separately by npm-publish-macos under the same version.
     if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: build
     runs-on: ubuntu-latest
@@ -191,7 +243,7 @@ jobs:
             echo "tag=dev" >> "$GITHUB_OUTPUT"
           fi
       - name: Prepare npm packages
-        run: node npm/scripts/prepare.mjs --artifacts artifacts --out npm-dist --version "${{ steps.publish.outputs.version }}"
+        run: node npm/scripts/prepare.mjs --artifacts artifacts --out npm-dist --only linux-x64-gnu,win32-x64-msvc --version "${{ steps.publish.outputs.version }}"
       - name: Publish platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -203,3 +255,52 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish ./npm-dist/main --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
+
+  npm-publish-macos:
+    name: Publish macOS npm package
+    # Same version/tag resolution as npm-publish (same workflow run, so the
+    # same run number), but only the darwin platform package is published —
+    # and only when the macOS build succeeded. If the macOS runner was
+    # unavailable, rerun this job (gh run rerun --failed) to publish it later
+    # under the identical version.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: build-macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gonka-code-aarch64-apple-darwin
+          path: artifacts
+      - name: Resolve publish version and dist-tag
+        id: publish
+        shell: bash
+        run: |
+          base="$(awk '/^\[workspace\.package\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          if [ -z "$base" ]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "version=$base" >> "$GITHUB_OUTPUT"
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${base}-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare macOS npm package
+        run: node npm/scripts/prepare.mjs --artifacts artifacts --out npm-dist --only darwin-arm64 --skip-main --version "${{ steps.publish.outputs.version }}"
+      - name: Publish platform package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for dir in npm-dist/platform-*; do
+            npm publish "./$dir" --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
+          done

@@ -208,14 +208,30 @@ function main() {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
     throw new Error(`invalid package version: ${version}`);
   }
+  const only = argValue("--only", null);
+  let selected = TARGETS;
+  if (only) {
+    const suffixes = only.split(",").map((suffix) => suffix.trim()).filter(Boolean);
+    const known = new Set(TARGETS.map((target) => target.suffix));
+    const unknown = suffixes.filter((suffix) => !known.has(suffix));
+    if (unknown.length > 0) {
+      throw new Error(`unknown --only platform suffix(es): ${unknown.join(", ")}`);
+    }
+    selected = TARGETS.filter((target) => suffixes.includes(target.suffix));
+  }
+
   rmSync(outRoot, { recursive: true, force: true });
   mkdirSync(outRoot, { recursive: true });
 
-  for (const target of TARGETS) {
+  for (const target of selected) {
     preparePlatform(target, version);
   }
-  prepareMain(version);
-  console.log(`prepared @gonkacode/gonka-code@${version} in ${outRoot}`);
+  if (args.includes("--skip-main")) {
+    console.log(`prepared ${selected.length} platform package(s) in ${outRoot} (main package skipped)`);
+  } else {
+    prepareMain(version);
+    console.log(`prepared @gonkacode/gonka-code@${version} in ${outRoot}`);
+  }
 }
 
 main();
