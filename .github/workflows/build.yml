@@ -155,7 +155,10 @@ jobs:
 
   npm-publish:
     name: Publish npm packages
-    if: startsWith(github.ref, 'refs/tags/')
+    # Tag pushes publish the stable `latest` release; every push to master/main
+    # publishes a `<version>-dev.<run number>` prerelease under the `dev`
+    # dist-tag, so the newest build is always installable from npm.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -171,16 +174,32 @@ jobs:
         with:
           pattern: gonka-code-*
           path: artifacts
+      - name: Resolve publish version and dist-tag
+        id: publish
+        shell: bash
+        run: |
+          base="$(awk '/^\[workspace\.package\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          if [ -z "$base" ]; then
+            echo "::error::Could not read [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "version=$base" >> "$GITHUB_OUTPUT"
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${base}-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+          fi
       - name: Prepare npm packages
-        run: node npm/scripts/prepare.mjs --artifacts artifacts --out npm-dist
+        run: node npm/scripts/prepare.mjs --artifacts artifacts --out npm-dist --version "${{ steps.publish.outputs.version }}"
       - name: Publish platform packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for dir in npm-dist/platform-*; do
-            npm publish "$dir" --access public --provenance
+            npm publish "$dir" --access public --provenance --tag "${{ steps.publish.outputs.tag }}"
           done
       - name: Publish main package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish npm-dist/main --access public --provenance
+        run: npm publish npm-dist/main --access public --provenance --tag "${{ steps.publish.outputs.tag }}"

@@ -204,7 +204,10 @@ function main() {
   if (!existsSync(artifactsRoot) || !statSync(artifactsRoot).isDirectory()) {
     throw new Error(`artifacts directory not found: ${artifactsRoot}`);
   }
-  const version = readVersion();
+  const version = argValue("--version", null) || readVersion();
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) {
+    throw new Error(`invalid package version: ${version}`);
+  }
   rmSync(outRoot, { recursive: true, force: true });
   mkdirSync(outRoot, { recursive: true });
 
