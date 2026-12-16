@@ -120,14 +120,8 @@ impl AnthropicProvider {
             "stream": true,
             "messages": convert_messages(&request.messages, self.config.thinking_effort.is_some()),
         });
-        if let Some(effort) = self.config.thinking_effort {
-            let budget = match effort {
-                ThinkingEffort::Low => 1_024,
-                ThinkingEffort::Medium => 4_096,
-                ThinkingEffort::High => 8_192,
-                ThinkingEffort::XHigh => 12_288,
-                ThinkingEffort::Max => 16_384,
-            };
+        if let Some(effort) = &self.config.thinking_effort {
+            let budget = effort.budget_tokens(512, 1_024, 4_096, 8_192, 12_288, 16_384);
             body["max_tokens"] = json!(self.config.max_tokens.max(budget + 1_024));
             body["temperature"] = json!(1.0);
             body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });

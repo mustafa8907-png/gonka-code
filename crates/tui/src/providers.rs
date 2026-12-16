@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
@@ -78,6 +79,55 @@ impl ProviderKind {
     pub fn needs_base_url(self) -> bool {
         matches!(self, Self::OpenAiCompat)
     }
+}
+
+/// One model from a provider's model list, with the reasoning efforts it
+/// advertises (empty when the provider does not say). The model picker shows
+/// the effort count as a badge, so users can compare models — and choose an
+/// effort — without connecting to each one first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub supported_efforts: Vec<ThinkingEffort>,
+}
+
+impl ModelInfo {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            supported_efforts: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for ModelInfo {
+    fn from(id: &str) -> Self {
+        Self::new(id)
+    }
+}
+
+impl From<String> for ModelInfo {
+    fn from(id: String) -> Self {
+        Self::new(id)
+    }
+}
+
+/// Current Unix time in seconds; `0` if the clock is before the epoch.
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// How long a fetched supported-efforts list is served from the on-disk
+/// cache before `/thinking` refetches it in the background.
+pub const SUPPORTED_EFFORTS_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SupportedEffortsCacheEntry {
+    efforts: Vec<ThinkingEffort>,
+    fetched_at: u64,
 }
 
 /// A Gonka Network inference broker: an OpenAI-compatible endpoint that
@@ -539,7 +589,7 @@ impl Connection {
                     base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
                     model: self.model.clone(),
-                    thinking_effort: self.thinking_effort,
+                    thinking_effort: self.thinking_effort.clone(),
                     ..AnthropicConfig::default()
                 };
                 AnthropicProvider::new(config)
@@ -551,7 +601,7 @@ impl Connection {
                     base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
                     model: self.model.clone(),
-                    thinking_effort: self.thinking_effort,
+                    thinking_effort: self.thinking_effort.clone(),
                     include_usage: self.kind == ProviderKind::ChatGpt,
                     ..OpenAiConfig::default()
                 };
@@ -564,7 +614,7 @@ impl Connection {
                     base_url: self.normalized_base_url(),
                     api_key: non_empty(&self.api_key),
                     model: self.model.clone(),
-                    thinking_effort: self.thinking_effort,
+                    thinking_effort: self.thinking_effort.clone(),
                     ..GeminiConfig::default()
                 };
                 GeminiProvider::new(config)
@@ -597,7 +647,9 @@ impl Connection {
         }
     }
 
-    pub async fn fetch_models(&self) -> Result<Vec<String>, String> {
+    /// GETs `url` as JSON with this provider's auth headers. Shared by the
+    /// model-list fetch and the supported-efforts fetch.
+    async fn fetch_json_value(&self, url: &str) -> Result<Value, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .timeout(Duration::from_secs(20))
@@ -605,7 +657,7 @@ impl Connection {
             .build()
             .map_err(|error| error.to_string())?;
         let mut request = client
-            .get(self.models_url())
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/json");
         match self.kind {
             ProviderKind::Claude => {
@@ -623,32 +675,36 @@ impl Connection {
             }
         }
         let response = request.send().await.map_err(|error| error.to_string())?;
-        let response = if response.status() == reqwest::StatusCode::NOT_FOUND
-            && self.kind == ProviderKind::OpenAiCompat
-        {
-            let base = self.normalized_base_url();
-            let root = base.strip_suffix("/v1").unwrap_or(&base);
-            let fallback = client
-                .get(format!("{root}/api/tags"))
-                .header(reqwest::header::ACCEPT, "application/json");
-            let fallback = if self.api_key.trim().is_empty() {
-                fallback
-            } else {
-                fallback.bearer_auth(self.api_key.trim())
-            };
-            match fallback.send().await {
-                Ok(fallback) if fallback.status().is_success() => fallback,
-                _ => response,
-            }
-        } else {
-            response
-        };
         let status = response.status();
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
             return Err(format!("HTTP {status}: {}", truncate(&detail, 800)));
         }
-        let value: Value = response.json().await.map_err(|error| error.to_string())?;
+        response.json().await.map_err(|error| error.to_string())
+    }
+
+    /// The raw model-list payload. A local OpenAI-compatible server that
+    /// 404s `/v1/models` (Ollama) falls back to `/api/tags`, as before.
+    async fn fetch_models_value(&self) -> Result<Value, String> {
+        match self.fetch_json_value(&self.models_url()).await {
+            Ok(value) => Ok(value),
+            Err(error)
+                if self.kind == ProviderKind::OpenAiCompat
+                    && error.starts_with("HTTP 404") =>
+            {
+                let base = self.normalized_base_url();
+                let root = base.strip_suffix("/v1").unwrap_or(&base);
+                match self.fetch_json_value(&format!("{root}/api/tags")).await {
+                    Ok(value) => Ok(value),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn fetch_models(&self) -> Result<Vec<String>, String> {
+        let value = self.fetch_models_value().await?;
         let mut models = parse_model_list(self.kind, &value);
         models.sort();
         models.dedup();
@@ -656,6 +712,85 @@ impl Connection {
             return Err("provider returned no models".into());
         }
         Ok(models)
+    }
+
+    /// Like [`Connection::fetch_models`], but keeps each model's advertised
+    /// reasoning efforts for badging and pre-connect effort cycling.
+    pub async fn fetch_model_infos(&self) -> Result<Vec<ModelInfo>, String> {
+        let value = self.fetch_models_value().await?;
+        let mut infos = parse_model_infos(self.kind, &value);
+        infos.sort_by(|left, right| left.id.cmp(&right.id));
+        if infos.is_empty() {
+            return Err("provider returned no models".into());
+        }
+        Ok(infos)
+    }
+
+    /// The cached supported-efforts list for this connection's exact
+    /// endpoint + model, with when it was fetched (Unix seconds). Seeded
+    /// into the picker at startup/connect so it opens instantly with the
+    /// model's real efforts instead of a network round-trip.
+    pub fn cached_supported_efforts(&self) -> Option<(Vec<ThinkingEffort>, u64)> {
+        let cache = load_supported_efforts_cache_at(&supported_efforts_cache_path());
+        cache
+            .get(&supported_efforts_cache_key(self))
+            .map(|entry| (entry.efforts.clone(), entry.fetched_at))
+    }
+
+    /// Persists a freshly fetched supported-efforts list for this
+    /// connection, stamped with the current time.
+    pub fn store_supported_efforts_cache(
+        &self,
+        efforts: &[ThinkingEffort],
+    ) -> Result<(), String> {
+        let path = supported_efforts_cache_path();
+        let _lock = lock_profiles(&path)?;
+        let mut cache = load_supported_efforts_cache_at(&path);
+        cache.insert(
+            supported_efforts_cache_key(self),
+            SupportedEffortsCacheEntry {
+                efforts: efforts.to_vec(),
+                fetched_at: unix_now_secs(),
+            },
+        );
+        let payload =
+            serde_json::to_vec_pretty(&cache).map_err(|error| error.to_string())?;
+        write_private_file(&path, &payload)
+    }
+
+    /// Fetches the reasoning/thinking efforts this connection's model
+    /// advertises, in the order the provider lists them.
+    ///
+    /// The model-list payload is scanned first (many OpenAI-compatible
+    /// brokers and gateways embed the supported efforts right on the model
+    /// object); if it carries none, the single-model endpoint
+    /// (`GET /v1/models/{id}`) is tried. An empty result means "the provider
+    /// does not advertise efforts" — callers fall back to the built-in list.
+    /// A failed list fetch is an error; a failed single-model probe is not.
+    pub async fn fetch_supported_efforts(&self) -> Result<Vec<ThinkingEffort>, String> {
+        let value = self.fetch_models_value().await?;
+        let mut efforts = parse_supported_efforts(&value, &self.model, true);
+        if efforts.is_empty() {
+            if let Some(url) = self.single_model_url() {
+                if let Ok(single) = self.fetch_json_value(&url).await {
+                    efforts = parse_supported_efforts(&single, &self.model, false);
+                }
+            }
+        }
+        Ok(efforts)
+    }
+
+    fn single_model_url(&self) -> Option<String> {
+        let model = self.model.trim();
+        let model = model.strip_prefix("models/").unwrap_or(model).trim();
+        if model.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}/{}",
+            self.models_url(),
+            percent_encode_segment(model)
+        ))
     }
 }
 
@@ -733,6 +868,307 @@ fn parse_model_list(kind: ProviderKind, value: &Value) -> Vec<String> {
             })
             .unwrap_or_default(),
     }
+}
+
+fn supported_efforts_cache_path() -> PathBuf {
+    gonka_core::paths::provider_path().with_file_name("efforts.json")
+}
+
+fn supported_efforts_cache_key(connection: &Connection) -> String {
+    format!(
+        "{:?}|{}|{}",
+        connection.kind,
+        connection.normalized_base_url(),
+        connection.model.trim()
+    )
+}
+
+fn load_supported_efforts_cache_at(path: &Path) -> HashMap<String, SupportedEffortsCacheEntry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Model ids plus their advertised efforts from a model-list payload.
+/// Mirrors [`parse_model_list`]'s per-kind extraction, but keeps the model
+/// objects so their effort fields can be scanned.
+fn parse_model_infos(kind: ProviderKind, value: &Value) -> Vec<ModelInfo> {
+    let mut pairs: Vec<(String, &Value)> = Vec::new();
+    match kind {
+        ProviderKind::Gemini => {
+            if let Some(models) = value.get("models").and_then(Value::as_array) {
+                for model in models {
+                    let can_generate = model
+                        .get("supportedGenerationMethods")
+                        .and_then(Value::as_array)
+                        .is_some_and(|methods| {
+                            methods
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|method| method == "generateContent")
+                        });
+                    if can_generate {
+                        if let Some(name) = model.get("name").and_then(Value::as_str) {
+                            pairs.push((
+                                name.strip_prefix("models/").unwrap_or(name).to_string(),
+                                model,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        ProviderKind::OpenAiCompat | ProviderKind::Gonka => {
+            if let Some(models) = value.get("data").and_then(Value::as_array) {
+                for model in models {
+                    if let Some(id) = model.get("id").and_then(Value::as_str) {
+                        pairs.push((id.to_string(), model));
+                    }
+                }
+            } else if let Some(models) = value.get("models").and_then(Value::as_array) {
+                for model in models {
+                    if let Some(id) = model
+                        .get("name")
+                        .or_else(|| model.get("model"))
+                        .and_then(Value::as_str)
+                    {
+                        pairs.push((id.to_string(), model));
+                    }
+                }
+            }
+        }
+        ProviderKind::Claude | ProviderKind::ChatGpt => {
+            if let Some(models) = value.get("data").and_then(Value::as_array) {
+                for model in models {
+                    if let Some(id) = model.get("id").and_then(Value::as_str) {
+                        pairs.push((id.to_string(), model));
+                    }
+                }
+            }
+        }
+    }
+    let mut infos: Vec<ModelInfo> = Vec::new();
+    for (id, item) in pairs {
+        let efforts = scan_supported_efforts(item);
+        if let Some(existing) = infos.iter_mut().find(|info| info.id == id) {
+            for effort in efforts {
+                if !existing
+                    .supported_efforts
+                    .iter()
+                    .any(|seen| seen.canonical() == effort.canonical())
+                {
+                    existing.supported_efforts.push(effort);
+                }
+            }
+        } else {
+            infos.push(ModelInfo {
+                id,
+                supported_efforts: efforts,
+            });
+        }
+    }
+    infos
+}
+
+/// Extracts the efforts a model object advertises. Providers and brokers
+/// disagree on the field name (`supported_reasoning_efforts`,
+/// `reasoning.efforts`, `capabilities.thinking_levels`, ...), so the scan is
+/// structural rather than key-exact: any key mentioning an effort/thinking
+/// level — or a generic `levels`/`values`/`options` key nested under a
+/// reasoning/thinking/capabilities object — contributes its string leaves.
+/// Built-in names map to the built-in levels; anything else the model
+/// advertises is preserved verbatim as a custom effort so it can be shown
+/// and selected even though it is not in our built-in list.
+fn parse_supported_efforts(value: &Value, model: &str, from_list: bool) -> Vec<ThinkingEffort> {
+    let wanted = supported_effort_model_key(model);
+    let mut saw_list = false;
+    let lists: Vec<&Vec<Value>> = match value {
+        Value::Array(items) => vec![items],
+        Value::Object(object) => ["data", "models", "items"]
+            .iter()
+            .filter_map(|key| object.get(*key))
+            .filter_map(Value::as_array)
+            .collect(),
+        _ => Vec::new(),
+    };
+    for items in &lists {
+        saw_list = true;
+        for item in items.iter() {
+            if supported_effort_model_key_of(item).as_deref() == Some(wanted.as_str()) {
+                return scan_supported_efforts(item);
+            }
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if let Some(inner) = object.get("data").filter(|item| item.is_object()) {
+            if supported_effort_model_key_of(inner).as_deref() == Some(wanted.as_str()) {
+                return scan_supported_efforts(inner);
+            }
+        }
+    }
+    if from_list && saw_list {
+        // The model is not in the advertised list; efforts belonging to
+        // other models must not leak into this model's picker.
+        return Vec::new();
+    }
+    // Single-model response (or a list response without a list wrapper):
+    // treat the root as the model unless it identifies a different one.
+    match supported_effort_model_key_of(value) {
+        Some(id) if id != wanted => Vec::new(),
+        _ => scan_supported_efforts(value),
+    }
+}
+
+fn supported_effort_model_key(model: &str) -> String {
+    let model = model.trim();
+    model
+        .strip_prefix("models/")
+        .unwrap_or(model)
+        .trim()
+        .to_string()
+}
+
+fn supported_effort_model_key_of(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    for key in ["id", "name", "model"] {
+        if let Some(id) = object.get(key).and_then(Value::as_str) {
+            let id = supported_effort_model_key(id);
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn scan_supported_efforts(value: &Value) -> Vec<ThinkingEffort> {
+    let mut efforts = Vec::new();
+    collect_supported_efforts(value, false, &mut efforts);
+    efforts
+}
+
+fn collect_supported_efforts(
+    value: &Value,
+    effort_context: bool,
+    efforts: &mut Vec<ThinkingEffort>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_supported_efforts(item, effort_context, efforts);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let normalized = normalize_effort_key(key);
+                if is_effort_key(&normalized, effort_context) {
+                    collect_effort_values(item, efforts);
+                } else {
+                    let nested = effort_context
+                        || normalized.contains("reasoning")
+                        || normalized.contains("thinking")
+                        || normalized.contains("capabilit")
+                        || normalized.contains("effort");
+                    collect_supported_efforts(item, nested, efforts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_effort_key(normalized: &str, effort_context: bool) -> bool {
+    normalized.contains("effort")
+        || normalized.contains("thinkinglevel")
+        || normalized.contains("reasoninglevel")
+        || (effort_context
+            && matches!(
+                normalized,
+                "levels"
+                    | "level"
+                    | "values"
+                    | "options"
+                    | "supported"
+                    | "available"
+                    | "supportedlevels"
+                    | "availablelevels"
+            ))
+}
+
+fn collect_effort_values(value: &Value, efforts: &mut Vec<ThinkingEffort>) {
+    match value {
+        Value::String(text) => {
+            for part in text.split([',', ';']) {
+                push_supported_effort(part, efforts);
+            }
+        }
+        Value::Number(number) => push_supported_effort(&number.to_string(), efforts),
+        Value::Array(items) => {
+            for item in items {
+                collect_effort_values(item, efforts);
+            }
+        }
+        Value::Object(map) => {
+            // {"name": "low", ...} / {"id": ..., "value": ...} element form.
+            for key in ["name", "id", "value", "effort", "level", "label", "title"] {
+                if let Some(text) = map.get(key).and_then(Value::as_str) {
+                    push_supported_effort(text, efforts);
+                    return;
+                }
+                if let Some(number) = map.get(key).and_then(Value::as_number) {
+                    push_supported_effort(&number.to_string(), efforts);
+                    return;
+                }
+            }
+            // {"low": true, "high": {"budget": ...}} map form.
+            for (key, item) in map {
+                if matches!(normalize_effort_key(key).as_str(), "enabled" | "supported" | "available" | "default" | "type") {
+                    continue;
+                }
+                if item.as_bool().is_some() || item.is_object() || item.is_array() {
+                    push_supported_effort(key, efforts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_supported_effort(raw: &str, efforts: &mut Vec<ThinkingEffort>) {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    // `auto` is our own picker pseudo-level, never a provider effort.
+    if matches!(raw.to_ascii_lowercase().as_str(), "auto" | "default") {
+        return;
+    }
+    if let Some(effort) = ThinkingEffort::parse(raw) {
+        if !efforts.iter().any(|existing| existing.canonical() == effort.canonical()) {
+            efforts.push(effort);
+        }
+    }
+}
+
+fn normalize_effort_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn percent_encode_segment(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
@@ -963,6 +1399,140 @@ mod tests {
             parse_model_list(ProviderKind::Gemini, &gemini),
             vec!["gemini-2.5-flash"]
         );
+    }
+
+    #[test]
+    fn parses_supported_efforts_from_the_matching_model_only() {
+        let value = json!({"data":[
+            {"id":"other-model","supported_reasoning_efforts":["low","max"]},
+            {"id":"mock-model","supported_reasoning_efforts":["minimal","low","HIGH","ultra","low"]}
+        ]});
+        // Order is the provider's, duplicates and case variants collapse,
+        // and the unknown-to-us "ultra" survives as a custom effort.
+        assert_eq!(
+            parse_supported_efforts(&value, "mock-model", true),
+            vec![
+                ThinkingEffort::Minimal,
+                ThinkingEffort::Low,
+                ThinkingEffort::High,
+                ThinkingEffort::Custom("ultra".into()),
+            ]
+        );
+        // A model that is not in the list advertises nothing (another
+        // model's efforts must not leak into its picker).
+        assert!(parse_supported_efforts(&value, "missing", true).is_empty());
+    }
+
+    #[test]
+    fn parses_nested_map_and_single_model_supported_efforts() {
+        let nested = json!({"id":"m","capabilities":{"reasoning":{"supported_efforts":[{"name":"low"},{"effort":"turbo"}]}}});
+        assert_eq!(
+            parse_supported_efforts(&nested, "m", false),
+            vec![ThinkingEffort::Low, ThinkingEffort::Custom("turbo".into())]
+        );
+        let mapped = json!({"id":"m","reasoning_effort":{"low":true,"high":{"budget":1024},"enabled":true}});
+        assert_eq!(
+            parse_supported_efforts(&mapped, "m", false),
+            vec![ThinkingEffort::Low, ThinkingEffort::High]
+        );
+        let comma = json!({"id":"m","supported_thinking_levels":"low, ultra"});
+        assert_eq!(
+            parse_supported_efforts(&comma, "m", false),
+            vec![ThinkingEffort::Low, ThinkingEffort::Custom("ultra".into())]
+        );
+        // A single-model payload identifying a different model is not ours.
+        let other = json!({"id":"other","supported_reasoning_efforts":["low"]});
+        assert!(parse_supported_efforts(&other, "m", false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetches_supported_efforts_from_the_model_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /v1/models "), "{request}");
+            let body = r#"{"data":[{"id":"local-model","supported_reasoning_efforts":["low","ultra"]}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let connection = local_connection(&format!("http://{address}"));
+        let efforts = connection.fetch_supported_efforts().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            efforts,
+            vec![ThinkingEffort::Low, ThinkingEffort::Custom("ultra".into())]
+        );
+    }
+
+    #[test]
+    fn parses_model_infos_with_effort_badges() {
+        let value = json!({"data":[
+            {"id":"b-model","supported_reasoning_efforts":["low","ultra"]},
+            {"id":"a-model"},
+            {"id":"b-model","supported_reasoning_efforts":["high"]}
+        ]});
+        let infos = parse_model_infos(ProviderKind::Gonka, &value);
+        assert_eq!(infos.len(), 2);
+        let badge = infos.iter().find(|info| info.id == "b-model").unwrap();
+        assert_eq!(
+            badge.supported_efforts,
+            vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Custom("ultra".into()),
+                ThinkingEffort::High,
+            ]
+        );
+        let plain = infos.iter().find(|info| info.id == "a-model").unwrap();
+        assert!(plain.supported_efforts.is_empty());
+    }
+
+    #[test]
+    fn supported_efforts_cache_round_trips_per_connection() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "gonka-code-efforts-cache-{}-{unique}",
+            std::process::id()
+        ));
+        std::env::set_var("GONKA_HOME", &root);
+        let connection = local_connection("http://localhost:11434/v1");
+        assert_eq!(connection.cached_supported_efforts(), None);
+        connection
+            .store_supported_efforts_cache(&[
+                ThinkingEffort::Low,
+                ThinkingEffort::Custom("ultra".into()),
+            ])
+            .unwrap();
+        let (efforts, fetched_at) = connection.cached_supported_efforts().unwrap();
+        assert_eq!(
+            efforts,
+            vec![ThinkingEffort::Low, ThinkingEffort::Custom("ultra".into())]
+        );
+        assert!(fetched_at > 0);
+        // A different model on the same endpoint has its own cache slot.
+        let mut other = connection.clone();
+        other.model = "other-model".into();
+        assert_eq!(other.cached_supported_efforts(), None);
+        std::env::remove_var("GONKA_HOME");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

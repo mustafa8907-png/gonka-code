@@ -82,7 +82,7 @@ Other providers (Claude, ChatGPT, Gemini and any custom OpenAI-compatible endpoi
 - Saved broker profiles: reconnect in one Enter from `/model`, or browse every saved broker's models in a single catalogue and compare before connecting.
 - Permission modes (Ask, Accept Edits, Auto, Yolo), inline approvals and per-session allowances.
 - Sessions with automatic compaction (85/90/95% thresholds), context pruning and a deterministic repo map.
-- Parallel sub-agents, auto-discovered skills and `/compact`, `/todos`, `/thinking`, `/sessions`, `/disconnect` commands.
+- Parallel sub-agents, auto-discovered skills and `/compact`, `/todos`, `/thinking`, `/sessions`, `/disconnect` commands. `/thinking` (alias `/effort`) fetches the reasoning efforts the connected model itself advertises from the provider's model list and shows every one of them — including model-specific names outside the built-in Auto/Low/Medium/High/XHigh/Max list, each color-coded — alongside the built-ins the model did not advertise. `/effort <value>` sets an effort directly, with Tab-completion over the fetched efforts while typing. Fetched efforts are cached per endpoint+model (24h) in `efforts.json` next to `provider.json`, badged by count in the model/catalogue pickers, and cycled with Ctrl+E; if a provider rejects the selected effort as unsupported, pressing `f` falls back to an advertised one.
 - Streaming markdown rendering, token/cost accounting and retry handling for flaky brokers.
 
 ## Workspace layout

@@ -22,7 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     input::InputEditor,
-    providers::{Connection, ProviderKind, GONKA_BROKERS},
+    providers::{unix_now_secs, Connection, ModelInfo, ProviderKind, GONKA_BROKERS},
 };
 
 // The UI paints no background of its own: neutral text follows the terminal
@@ -103,6 +103,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter in Checkpoints", "Rewind files to the selected checkpoint"),
     ("Click / Ctrl+T", "Expand or collapse a tool or thinking block in the chat"),
     ("Ctrl+O", "Toggle the pinned todo panel above the prompt"),
+    ("Ctrl+E", "Cycle the thinking effort for this model"),
     ("Ctrl+Y", "Copy the last reply or the focused block"),
     ("@ in prompt", "Mention a workspace file"),
     ("Esc Esc", "Stop the model while it is working"),
@@ -195,6 +196,9 @@ pub enum ClickAction {
     Thinking(usize),
     Approval { choice: usize },
     Question { choice: usize },
+    /// A `/effort <value>` completion suggestion (index into
+    /// `App::effort_suggestions`); clicking applies and submits it.
+    EffortSuggestion(usize),
     /// The `? for shortcuts` hint in the transcript footer.
     OpenShortcuts,
 }
@@ -230,9 +234,46 @@ pub struct WelcomeModal {
     pub selected: usize,
 }
 
+/// One selectable row in the `/thinking` (`/effort`) picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingEffortRow {
+    /// `None` is the Auto (provider-default) row.
+    pub effort: Option<ThinkingEffort>,
+    pub label: String,
+    pub description: String,
+    /// True when the model itself advertised this effort (or, when the
+    /// provider advertises none, when this is a built-in fallback row).
+    /// Built-in rows the model does not advertise are still shown — so a
+    /// broker that accepts an effort without listing it stays usable —
+    /// but they render dimmed and say so.
+    pub advertised: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThinkingModal {
     pub selected: usize,
+    /// Every row shown in the picker: Auto, all efforts the model
+    /// advertises (including model-specific ones with no built-in
+    /// equivalent), then any built-in efforts the model does not
+    /// advertise.
+    pub rows: Vec<ThinkingEffortRow>,
+    /// True while the supported-efforts fetch for the current model is
+    /// still in flight; the built-in rows are shown (and selectable)
+    /// meanwhile and are replaced in place when the fetch lands.
+    pub loading: bool,
+    /// True when `rows` includes efforts fetched from the model itself.
+    pub fetched: bool,
+    /// When the advertised efforts were fetched (Unix seconds): shown as
+    /// "cached · 3h ago" provenance in the picker title.
+    pub fetched_at: Option<u64>,
+}
+
+/// A provider rejection that looks like an unsupported thinking effort,
+/// with the advertised effort to fall back to (`None` = Auto).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEffortRecovery {
+    pub failed: ThinkingEffort,
+    pub suggestion: Option<ThinkingEffort>,
 }
 
 /// One row of the cross-broker catalogue: a model offered by a saved
@@ -241,6 +282,8 @@ pub struct ThinkingModal {
 pub struct CatalogueEntry {
     pub connection: Connection,
     pub model: String,
+    /// Efforts this model advertised in the catalogue fetch (badge only).
+    pub supported_efforts: Vec<ThinkingEffort>,
 }
 
 #[derive(Debug, Clone)]
@@ -269,7 +312,7 @@ pub enum ModelModal {
     },
     Models {
         connection: Connection,
-        models: Vec<String>,
+        models: Vec<ModelInfo>,
         selected: usize,
         manual: bool,
         manual_input: InputEditor,
@@ -351,6 +394,8 @@ pub enum Action {
     DeleteSession(String),
     RestoreCheckpoint(u64),
     SetThinking(Option<ThinkingEffort>),
+    /// Refetch the current model's supported efforts (picker `r` key).
+    RefreshThinkingEfforts,
     SetPermissionMode(PermissionMode),
     ShowTodos,
 }
@@ -430,6 +475,19 @@ pub struct App {
     pending_model_fetch: Option<u64>,
     catalogue_fetch_seq: u64,
     pending_catalogue_fetch: Option<u64>,
+    /// Efforts fetched from the current model's provider for
+    /// `supported_efforts_model`; empty until a fetch advertises some (or
+    /// when the provider advertises none, in which case the built-in list
+    /// is used as the fallback).
+    pub supported_thinking_efforts: Vec<ThinkingEffort>,
+    supported_efforts_model: Option<String>,
+    supported_efforts_fetched_at: Option<u64>,
+    /// Set when the provider just rejected the selected effort in a way
+    /// that looks like "unsupported"; pressing `f` falls back to the
+    /// suggested advertised effort (or Auto).
+    pub pending_effort_recovery: Option<PendingEffortRecovery>,
+    thinking_fetch_seq: u64,
+    pending_thinking_fetch: Option<u64>,
 }
 
 /// One-line descriptions for the provider rows, aligned with
@@ -495,11 +553,11 @@ pub fn session_filter(entries: &[SessionSummary], query: Option<&str>) -> Vec<us
 }
 
 /// Positions of models matching the active search text.
-pub fn model_filter(models: &[String], query: Option<&str>) -> Vec<usize> {
+pub fn model_filter(models: &[ModelInfo], query: Option<&str>) -> Vec<usize> {
     models
         .iter()
         .enumerate()
-        .filter(|(_, model)| query_matches(query, &[model.as_str()]))
+        .filter(|(_, model)| query_matches(query, &[model.id.as_str()]))
         .map(|(index, _)| index)
         .collect()
 }
@@ -693,6 +751,12 @@ impl App {
             pending_model_fetch: None,
             catalogue_fetch_seq: 0,
             pending_catalogue_fetch: None,
+            supported_thinking_efforts: Vec::new(),
+            supported_efforts_model: None,
+            supported_efforts_fetched_at: None,
+            pending_effort_recovery: None,
+            thinking_fetch_seq: 0,
+            pending_thinking_fetch: None,
         }
     }
 
@@ -843,6 +907,14 @@ impl App {
     }
 
     pub fn set_provider(&mut self, provider: String, model: String, session_id: Option<String>) {
+        // Supported efforts are fetched per model; a stale list from the
+        // previous model must never be shown for the new one. (Keyed
+        // lookups in `thinking_rows` also guard this.)
+        if self.model != model {
+            self.supported_thinking_efforts.clear();
+            self.supported_efforts_model = None;
+            self.supported_efforts_fetched_at = None;
+        }
         self.provider = provider;
         self.model = model;
         self.session_id = session_id;
@@ -850,6 +922,35 @@ impl App {
 
     pub fn set_thinking_effort(&mut self, effort: Option<ThinkingEffort>) {
         self.thinking_effort = effort;
+        // Any explicit effort choice supersedes a pending recovery hint.
+        self.pending_effort_recovery = None;
+    }
+
+    /// Seeds the supported-efforts cache (loaded from disk or carried by a
+    /// connection) for `model`, so the picker and `/effort` completion can
+    /// show the model's real efforts instantly. Keyed by model like the
+    /// fetch cache; `thinking_rows` only uses it while the key matches.
+    pub fn seed_supported_efforts(
+        &mut self,
+        model: String,
+        efforts: Vec<ThinkingEffort>,
+        fetched_at: Option<u64>,
+    ) {
+        self.supported_thinking_efforts = efforts;
+        self.supported_efforts_model = Some(model);
+        self.supported_efforts_fetched_at = fetched_at;
+    }
+
+    /// Ctrl+E: cycle to the next effort in this model's cycle (advertised
+    /// efforts when fetched/seeded, built-ins otherwise), wrapping to Auto.
+    pub fn cycle_thinking_effort(&mut self) -> Action {
+        let candidates = effort_cycle_candidates(
+            self.effective_supported_efforts(),
+            self.thinking_effort.as_ref(),
+        );
+        let next = next_effort_among(self.thinking_effort.as_ref(), &candidates);
+        self.set_thinking_effort(next.clone());
+        Action::SetThinking(next)
     }
 
     pub fn set_session_title(&mut self, title: Option<String>) {
@@ -857,6 +958,7 @@ impl App {
     }
 
     pub fn push_user(&mut self, text: String) {
+        self.pending_effort_recovery = None;
         self.entries.push(ChatEntry::User(text));
         self.busy = true;
         self.follow_tail = true;
@@ -1064,7 +1166,24 @@ impl App {
             }
             AgentEvent::Error(message) => {
                 self.seal_streams();
-                self.set_footer(message.clone(), FooterTone::Error, Some(Duration::from_secs(15)));
+                if let Some(recovery) = self.detect_unsupported_effort(&message) {
+                    let failed = recovery.failed.as_str().to_string();
+                    let suggestion = recovery
+                        .suggestion
+                        .as_ref()
+                        .map_or("auto", |effort| effort.as_str())
+                        .to_string();
+                    self.pending_effort_recovery = Some(recovery);
+                    self.set_footer(
+                        format!(
+                            "Unsupported thinking effort '{failed}' rejected by the model · press f to fall back to {suggestion}"
+                        ),
+                        FooterTone::Error,
+                        Some(Duration::from_secs(30)),
+                    );
+                } else {
+                    self.set_footer(message.clone(), FooterTone::Error, Some(Duration::from_secs(15)));
+                }
                 self.entries.push(ChatEntry::Error(message));
             }
             AgentEvent::TurnDone => {
@@ -1095,7 +1214,49 @@ impl App {
             return self.handle_question_key(code, modifiers);
         }
 
+        // Unsupported-effort recovery: `f` on an empty prompt falls back to
+        // the suggested advertised effort (still applied through the normal
+        // SetThinking path so the provider restart persists it).
+        if self.pending_effort_recovery.is_some()
+            && self.input.is_empty()
+            && !modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && code == KeyCode::Char('f')
+        {
+            let recovery = self.pending_effort_recovery.take().unwrap();
+            let suggestion = recovery.suggestion.clone();
+            self.set_thinking_effort(suggestion.clone());
+            return Action::SetThinking(suggestion);
+        }
+
         if self.pending_question.is_none() && self.slash_menu_visible() {
+            if self.effort_argument_query().is_some() {
+                match code {
+                    KeyCode::Up => {
+                        self.slash_selected = self.slash_selected.saturating_sub(1);
+                        return Action::None;
+                    }
+                    KeyCode::Down => {
+                        let count = self.effort_suggestions().len();
+                        if count > 0 {
+                            self.slash_selected = (self.slash_selected + 1).min(count - 1);
+                        }
+                        return Action::None;
+                    }
+                    KeyCode::Tab => {
+                        let selected = self.slash_selected();
+                        return self.apply_effort_suggestion(selected, false);
+                    }
+                    KeyCode::Enter => {
+                        let selected = self.slash_selected();
+                        return self.apply_effort_suggestion(selected, true);
+                    }
+                    KeyCode::Esc => {
+                        self.slash_dismissed = true;
+                        return Action::None;
+                    }
+                    _ => {}
+                }
+            }
             match code {
                 KeyCode::Up => {
                     self.slash_selected = self.slash_selected.saturating_sub(1);
@@ -1172,10 +1333,7 @@ impl App {
                     self.input.clear();
                     Action::None
                 }
-                KeyCode::Char('e') => {
-                    self.toggle_focused_block();
-                    Action::None
-                }
+                KeyCode::Char('e') => self.cycle_thinking_effort(),
                 KeyCode::Char('t') => {
                     self.toggle_last_block();
                     Action::None
@@ -1533,6 +1691,8 @@ impl App {
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.footer = None;
+            // The recovery hint lives in that footer; let it expire with it.
+            self.pending_effort_recovery = None;
         }
         if self
             .stop_deadline
@@ -1548,10 +1708,20 @@ impl App {
     }
 
     pub fn slash_menu_visible(&self) -> bool {
-        !self.slash_dismissed
-            && self.overlay.is_none()
-            && self.input.text().starts_with('/')
-            && !self.input.text().contains(char::is_whitespace)
+        if self.slash_dismissed || self.overlay.is_some() {
+            return false;
+        }
+        let text = self.input.text();
+        if !text.starts_with('/') {
+            return false;
+        }
+        if text.contains(char::is_whitespace) {
+            // Past the command comes its argument: `/effort <value>` shows
+            // effort completion instead of closing the menu.
+            self.effort_argument_query().is_some() && !self.effort_suggestions().is_empty()
+        } else {
+            true
+        }
     }
 
     pub fn slash_matches(&self) -> Vec<&'static str> {
@@ -1561,6 +1731,84 @@ impl App {
             .map(|(command, _)| *command)
             .filter(|command| command.starts_with(&input))
             .collect()
+    }
+
+    /// `("/effort", "xh")` when the composer holds `/effort <prefix>` (or
+    /// `/thinking <prefix>`) with a single-token prefix.
+    pub fn effort_argument_query(&self) -> Option<(String, String)> {
+        let text = self.input.text();
+        let whitespace = text.find(char::is_whitespace)?;
+        let (command, rest) = text.split_at(whitespace);
+        if command != "/effort" && command != "/thinking" {
+            return None;
+        }
+        let prefix = rest.trim();
+        if prefix.contains(char::is_whitespace) {
+            return None;
+        }
+        Some((command.to_string(), prefix.to_string()))
+    }
+
+    /// Effort rows matching the typed `/effort` argument prefix: every
+    /// effort the picker would show (fetched model-specific ones included),
+    /// filtered by wire value or label prefix.
+    pub fn effort_suggestions(&self) -> Vec<ThinkingEffortRow> {
+        let Some((_, prefix)) = self.effort_argument_query() else {
+            return Vec::new();
+        };
+        let needle = prefix.to_ascii_lowercase();
+        self.thinking_rows()
+            .into_iter()
+            .filter(|row| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let value = row
+                    .effort
+                    .as_ref()
+                    .map_or("auto", |effort| effort.as_str());
+                value.to_ascii_lowercase().starts_with(&needle)
+                    || row.label.to_ascii_lowercase().starts_with(&needle)
+            })
+            .collect()
+    }
+
+    fn completion_len(&self) -> usize {
+        if self.effort_argument_query().is_some() {
+            self.effort_suggestions().len()
+        } else {
+            self.slash_matches().len()
+        }
+    }
+
+    /// Applies the `index`-th `/effort` suggestion: rewrites the composer
+    /// to `/effort <value>` and, with `submit`, sends it (Enter/click) or
+    /// just completes it and dismisses the menu (Tab).
+    fn apply_effort_suggestion(&mut self, index: usize, submit: bool) -> Action {
+        let Some((command, _)) = self.effort_argument_query() else {
+            return Action::None;
+        };
+        let suggestions = self.effort_suggestions();
+        let Some(row) = suggestions.get(index) else {
+            return Action::None;
+        };
+        let value = row
+            .effort
+            .as_ref()
+            .map_or("auto", |effort| effort.as_str())
+            .to_string();
+        self.input.take();
+        for character in format!("{command} {value}").chars() {
+            self.input.insert(character);
+        }
+        self.slash_selected = 0;
+        if submit {
+            self.slash_dismissed = false;
+            Action::Submit(self.input.take())
+        } else {
+            self.slash_dismissed = true;
+            Action::None
+        }
     }
 
     /// Active @mention query at the cursor (Some("src/ma") for "@src/ma").
@@ -1633,7 +1881,8 @@ impl App {
     }
 
     pub fn slash_selected(&self) -> usize {
-        self.slash_selected.min(self.slash_matches().len().saturating_sub(1))
+        self.slash_selected
+            .min(self.completion_len().saturating_sub(1))
     }
 
     pub fn open_models(&mut self) {
@@ -1675,9 +1924,177 @@ impl App {
         request_id
     }
 
+    /// Picker rows for the current model: the fetched supported efforts
+    /// (when the provider advertised any for this model) plus everything
+    /// else that must stay visible. See [`build_thinking_rows`].
+    pub fn thinking_rows(&self) -> Vec<ThinkingEffortRow> {
+        build_thinking_rows(
+            self.effective_supported_efforts(),
+            &self.model,
+            self.thinking_effort.as_ref(),
+        )
+    }
+
+    /// Advertised efforts valid for the current model (empty when none
+    /// were fetched/seeded for exactly this model).
+    pub fn effective_supported_efforts(&self) -> &[ThinkingEffort] {
+        if self.supported_efforts_model.as_deref() == Some(self.model.as_str()) {
+            &self.supported_thinking_efforts
+        } else {
+            &[]
+        }
+    }
+
+    /// Detects a provider rejection that looks like "this thinking effort
+    /// is not supported" for the currently selected effort, and picks the
+    /// advertised effort to fall back to. Conservative on purpose: the
+    /// message must mention an effort, look like a rejection, and the
+    /// failed effort must not be one the model itself advertised.
+    fn detect_unsupported_effort(&self, message: &str) -> Option<PendingEffortRecovery> {
+        let failed = self.thinking_effort.clone()?;
+        let lower = message.to_ascii_lowercase();
+        let mentions_effort = lower.contains("reasoning_effort")
+            || lower.contains("reasoning effort")
+            || lower.contains("thinking_effort")
+            || lower.contains("thinking effort")
+            || lower.contains("effort");
+        if !mentions_effort {
+            return None;
+        }
+        let rejected = [
+            "unsupported",
+            "not supported",
+            "invalid",
+            "unrecognized",
+            "unknown",
+            "not allowed",
+            "bad request",
+            "http 400",
+            "status 400",
+            ": 400",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if !rejected {
+            return None;
+        }
+        let supported = self.effective_supported_efforts();
+        if !supported.is_empty()
+            && supported
+                .iter()
+                .any(|effort| effort.canonical() == failed.canonical())
+        {
+            return None;
+        }
+        let suggestion = if supported.is_empty() {
+            None // Auto: stop sending an explicit effort at all.
+        } else if let Some(high) = supported
+            .iter()
+            .find(|effort| effort.canonical() == "high")
+        {
+            Some(high.clone())
+        } else {
+            supported
+                .iter()
+                .filter(|effort| effort.is_builtin())
+                .max_by_key(|effort| effort_rank(&effort.canonical()))
+                .cloned()
+                .or_else(|| supported.first().cloned())
+        };
+        Some(PendingEffortRecovery {
+            failed,
+            suggestion,
+        })
+    }
+
     pub fn open_thinking(&mut self) {
-        let selected = effort_index(self.thinking_effort);
-        self.overlay = Some(Overlay::Thinking(ThinkingModal { selected }));
+        let rows = self.thinking_rows();
+        let selected = thinking_row_index(&rows, self.thinking_effort.as_ref());
+        let fetched = self
+            .supported_efforts_model
+            .as_deref()
+            .is_some_and(|model| model == self.model.as_str())
+            && !self.supported_thinking_efforts.is_empty();
+        self.overlay = Some(Overlay::Thinking(ThinkingModal {
+            selected,
+            rows,
+            loading: self.pending_thinking_fetch.is_some(),
+            fetched,
+            fetched_at: fetched.then_some(self.supported_efforts_fetched_at).flatten(),
+        }));
+    }
+
+    /// Starts a supported-efforts fetch for the current model and returns
+    /// the request id the response must carry back. Opening `/thinking`
+    /// while the fetch runs shows the built-in rows with a loading note;
+    /// the rows are rebuilt in place when the response lands.
+    pub fn begin_thinking_fetch(&mut self) -> u64 {
+        self.thinking_fetch_seq = self.thinking_fetch_seq.wrapping_add(1);
+        if self.thinking_fetch_seq == 0 {
+            self.thinking_fetch_seq = 1;
+        }
+        self.pending_thinking_fetch = Some(self.thinking_fetch_seq);
+        if let Some(Overlay::Thinking(modal)) = &mut self.overlay {
+            modal.loading = true;
+        }
+        self.thinking_fetch_seq
+    }
+
+    /// Applies a supported-efforts response. Returns true only when the
+    /// response belonged to the pending fetch *and* the thinking picker is
+    /// still on screen, so a stale or already-closed fetch can update the
+    /// cache quietly without disturbing a newer modal.
+    pub fn finish_thinking_fetch_for(
+        &mut self,
+        request_id: u64,
+        model: String,
+        result: Result<Vec<ThinkingEffort>, String>,
+    ) -> bool {
+        if self.pending_thinking_fetch != Some(request_id) {
+            return false;
+        }
+        self.pending_thinking_fetch = None;
+        if let Ok(efforts) = result {
+            self.supported_thinking_efforts = efforts;
+            self.supported_efforts_model = Some(model);
+            self.supported_efforts_fetched_at = Some(unix_now_secs());
+        } else if self.supported_efforts_model.as_deref() != Some(model.as_str()) {
+            // Keep a still-valid cache for this model; drop a stale one
+            // fetched for a previous model so built-ins are used instead.
+            self.supported_thinking_efforts.clear();
+            self.supported_efforts_model = None;
+            self.supported_efforts_fetched_at = None;
+        }
+        let modal_open = matches!(self.overlay, Some(Overlay::Thinking(_)));
+        if !modal_open {
+            return false;
+        }
+        let preserved: Option<ThinkingEffort> = match &self.overlay {
+            Some(Overlay::Thinking(modal)) => modal
+                .rows
+                .get(modal.selected)
+                .and_then(|row| row.effort.clone()),
+            _ => None,
+        };
+        let rows = self.thinking_rows();
+        let selected = preserved
+            .as_ref()
+            .and_then(|effort| thinking_row_index_of(&rows, Some(effort)))
+            .unwrap_or_else(|| thinking_row_index(&rows, self.thinking_effort.as_ref()));
+        let fetched = self
+            .supported_efforts_model
+            .as_deref()
+            .is_some_and(|cached| cached == self.model.as_str())
+            && !self.supported_thinking_efforts.is_empty();
+        let fetched_at = fetched.then_some(self.supported_efforts_fetched_at).flatten();
+        if let Some(Overlay::Thinking(modal)) = &mut self.overlay {
+            modal.selected = selected;
+            modal.rows = rows;
+            modal.fetched = fetched;
+            modal.fetched_at = fetched_at;
+            modal.loading = false;
+        }
+        true
     }
 
     pub fn open_sessions(&mut self, entries: Vec<SessionSummary>) {
@@ -1709,7 +2126,7 @@ impl App {
     pub fn finish_model_fetch_for(
         &mut self,
         request_id: u64,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<ModelInfo>, String>,
     ) -> bool {
         if self.pending_model_fetch != Some(request_id) {
             return false;
@@ -1726,6 +2143,9 @@ impl App {
     }
 
     pub fn finish_model_fetch(&mut self, result: Result<Vec<String>, String>) {
+        // Historical convenience path (bare model names, e.g. tests):
+        // adapt it to the ModelInfo-carrying typed path.
+        let result = result.map(|models| models.into_iter().map(ModelInfo::new).collect());
         if let Some(request_id) = self.pending_model_fetch {
             self.finish_model_fetch_for(request_id, result);
             return;
@@ -1742,7 +2162,7 @@ impl App {
     fn complete_model_fetch(
         &mut self,
         connection: Connection,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<ModelInfo>, String>,
     ) {
         self.overlay = None;
         match result {
@@ -1948,6 +2368,7 @@ impl App {
                 Action::None
             }
             ClickAction::Command(command) => Action::Submit(command.to_string()),
+            ClickAction::EffortSuggestion(index) => self.apply_effort_suggestion(index, true),
             ClickAction::Provider(index) => {
                 if let Some(Overlay::Models(ModelModal::Providers { selected, .. })) =
                     &mut self.overlay
@@ -2067,7 +2488,7 @@ impl App {
 
     pub fn scroll_overlay(&mut self, delta: i32) {
         if self.overlay.is_none() && self.slash_menu_visible() {
-            let count = self.slash_matches().len();
+            let count = self.completion_len();
             if count > 0 {
                 if delta < 0 {
                     self.slash_selected = self.slash_selected.saturating_sub(delta.unsigned_abs() as usize);
@@ -2109,7 +2530,7 @@ impl App {
                 }
             }
             Overlay::Checkpoints(modal) => step(&mut modal.selected, modal.entries.len()),
-            Overlay::Thinking(modal) => step(&mut modal.selected, THINKING_EFFORTS.len()),
+            Overlay::Thinking(modal) => step(&mut modal.selected, modal.rows.len()),
             Overlay::Welcome(modal) => step(&mut modal.selected, 3),
             _ => {}
         }
@@ -2170,12 +2591,12 @@ impl App {
         }
     }
 
-    pub fn effort_label(&self) -> &'static str {
-        effort_label(self.thinking_effort)
+    pub fn effort_label(&self) -> String {
+        effort_label(&self.thinking_effort)
     }
 
     pub fn effort_color(&self) -> Color {
-        effort_color(self.thinking_effort)
+        effort_color(&self.thinking_effort)
     }
 
     /// Right side of the composer status row.
@@ -2589,10 +3010,15 @@ impl App {
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
                     KeyCode::Down => {
-                        modal.selected = (modal.selected + 1).min(THINKING_EFFORTS.len() - 1);
+                        let last = modal.rows.len().saturating_sub(1);
+                        modal.selected = (modal.selected + 1).min(last);
                     }
                     KeyCode::Enter => {
-                        return (None, Action::SetThinking(THINKING_EFFORTS[modal.selected].0));
+                        let effort = modal.rows.get(modal.selected).and_then(|row| row.effort.clone());
+                        return (None, Action::SetThinking(effort));
+                    }
+                    KeyCode::Char('r' | 'R') => {
+                        return (Some(Overlay::Thinking(modal)), Action::RefreshThinkingEfforts);
                     }
                     KeyCode::Esc => return (None, Action::None),
                     _ => {}
@@ -3092,7 +3518,7 @@ impl App {
                             // Honor the effort selected before connecting
                             // (via /thinking); it is then persisted with
                             // this profile on connect.
-                            thinking_effort: self.thinking_effort,
+                            thinking_effort: self.thinking_effort.clone(),
                         };
                         let request_id = self.allocate_model_fetch();
                         (
@@ -3272,7 +3698,21 @@ impl App {
                     }
                     KeyCode::Char('e' | 'E') => {
                         let mut connection = connection;
-                        connection.thinking_effort = next_effort(connection.thinking_effort);
+                        // Cycle within the selected model's advertised
+                        // efforts when it lists any, else the built-ins —
+                        // the same cycle Ctrl+E uses after connecting.
+                        let advertised: &[ThinkingEffort] = filtered
+                            .get(selected)
+                            .and_then(|&index| models.get(index))
+                            .map(|model| model.supported_efforts.as_slice())
+                            .unwrap_or(&[]);
+                        let candidates = effort_cycle_candidates(
+                            advertised,
+                            connection.thinking_effort.as_ref(),
+                        );
+                        let current = connection.thinking_effort.clone();
+                        connection.thinking_effort =
+                            next_effort_among(current.as_ref(), &candidates);
                         return (
                             Some(Overlay::Models(ModelModal::Models {
                                 connection,
@@ -3289,7 +3729,7 @@ impl App {
                     KeyCode::Enter => {
                         if let Some(model) = filtered.get(selected).and_then(|&index| models.get(index).cloned()) {
                             let mut connection = connection;
-                            connection.model = model;
+                            connection.model = model.id;
                             return (None, Action::ConnectProvider(connection));
                         }
                         // Empty list: Enter re-runs detection and lists every
@@ -3506,6 +3946,9 @@ impl App {
         self.pending_copy.take()
     }
 
+    // Retained for the block-focus workflow; Ctrl+E now cycles effort, so
+    // clicks and Ctrl+T are the remaining ways to toggle a focused block.
+    #[allow(dead_code)]
     fn toggle_focused_block(&mut self) {
         if let Some(id) = self.focused_block.clone() {
             self.toggle_block(&id);
@@ -3595,27 +4038,249 @@ pub const THINKING_EFFORTS: &[(Option<ThinkingEffort>, &str, &str)] = &[
     (Some(ThinkingEffort::Max), "Max", "Maximum (model-dependent)"),
 ];
 
-fn effort_index(effort: Option<ThinkingEffort>) -> usize {
-    THINKING_EFFORTS.iter().position(|row| row.0 == effort).unwrap_or(0)
+/// Coarse ordering of canonical effort names, for fallback suggestions.
+fn effort_rank(canonical: &str) -> u8 {
+    match canonical {
+        "minimal" | "min" | "minimum" => 0,
+        "low" => 1,
+        "medium" | "med" => 2,
+        "high" => 3,
+        "xhigh" | "x-high" | "x_high" => 4,
+        "max" | "maximum" => 5,
+        _ => 3,
+    }
 }
 
-pub fn effort_label(effort: Option<ThinkingEffort>) -> &'static str {
-    effort.map_or("auto", ThinkingEffort::as_str)
+fn effort_index(effort: Option<&ThinkingEffort>) -> usize {
+    THINKING_EFFORTS
+        .iter()
+        .position(|row| row.0.as_ref() == effort)
+        .unwrap_or(0)
 }
 
-pub fn effort_color(effort: Option<ThinkingEffort>) -> Color {
+/// Builds every row the `/thinking` picker shows. Fetched (model-advertised)
+/// efforts come first, in the order the provider listed them, including
+/// model-specific names with no built-in equivalent. Built-in efforts the
+/// model did not advertise remain listed afterwards, marked as such, so
+/// nothing that used to be selectable disappears; a currently selected
+/// custom effort is always present too. With no fetched efforts (provider
+/// advertises none, or no fetch has landed yet) the row set is exactly the
+/// built-in list plus Auto.
+pub fn build_thinking_rows(
+    supported: &[ThinkingEffort],
+    model: &str,
+    current: Option<&ThinkingEffort>,
+) -> Vec<ThinkingEffortRow> {
+    let mut rows = vec![ThinkingEffortRow {
+        effort: None,
+        label: "Auto".to_string(),
+        description: "Keep the provider default".to_string(),
+        advertised: true,
+    }];
+    let mut seen: Vec<String> = Vec::new();
+    if supported.is_empty() {
+        for (effort, label, description) in THINKING_EFFORTS.iter().skip(1) {
+            if let Some(effort) = effort {
+                seen.push(effort.canonical());
+            }
+            rows.push(ThinkingEffortRow {
+                effort: effort.clone(),
+                label: label.to_string(),
+                description: description.to_string(),
+                advertised: true,
+            });
+        }
+    } else {
+        for effort in supported {
+            let key = effort.canonical();
+            if matches!(key.as_str(), "auto" | "default") || seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            let builtin_description = THINKING_EFFORTS
+                .iter()
+                .find(|(builtin, _, _)| {
+                    builtin
+                        .as_ref()
+                        .is_some_and(|builtin| builtin.canonical() == key)
+                })
+                .map(|(_, _, description)| *description);
+            let description = match builtin_description {
+                Some(description) => format!("{description} · supported by {model}"),
+                None => format!("Supported by {model} · model-specific"),
+            };
+            rows.push(ThinkingEffortRow {
+                effort: Some(effort.clone()),
+                label: effort.display_name(),
+                description,
+                advertised: true,
+            });
+        }
+        for (effort, label, description) in THINKING_EFFORTS.iter().skip(1) {
+            let key = effort.as_ref().map(ThinkingEffort::canonical);
+            if key.is_some_and(|key| seen.contains(&key)) {
+                continue;
+            }
+            rows.push(ThinkingEffortRow {
+                effort: effort.clone(),
+                label: label.to_string(),
+                description: format!("{description} · built-in, not advertised by {model}"),
+                advertised: false,
+            });
+        }
+    }
+    if let Some(current) = current {
+        let key = current.canonical();
+        if !rows.iter().any(|row| {
+            row.effort
+                .as_ref()
+                .is_some_and(|effort| effort.canonical() == key)
+        }) {
+            rows.push(ThinkingEffortRow {
+                effort: Some(current.clone()),
+                label: current.display_name(),
+                description: if supported.is_empty() {
+                    "Currently selected · model-specific".to_string()
+                } else {
+                    format!("Currently selected · not advertised by {model}")
+                },
+                advertised: false,
+            });
+        }
+    }
+    rows
+}
+
+fn thinking_row_index(rows: &[ThinkingEffortRow], effort: Option<&ThinkingEffort>) -> usize {
+    thinking_row_index_of(rows, effort).unwrap_or(0)
+}
+
+fn thinking_row_index_of(
+    rows: &[ThinkingEffortRow],
+    effort: Option<&ThinkingEffort>,
+) -> Option<usize> {
+    rows.iter().position(|row| {
+        row.effort.as_ref().map(ThinkingEffort::canonical)
+            == effort.map(ThinkingEffort::canonical)
+    })
+}
+
+pub fn effort_label(effort: &Option<ThinkingEffort>) -> String {
+    match effort {
+        Some(effort) => effort.as_str().to_string(),
+        None => "auto".to_string(),
+    }
+}
+
+pub fn effort_color(effort: &Option<ThinkingEffort>) -> Color {
     match effort {
         None => Color::DarkGray,
+        Some(ThinkingEffort::Minimal) => Color::Rgb(153, 246, 228),
         Some(ThinkingEffort::Low) => Color::Rgb(94, 207, 170),
         Some(ThinkingEffort::Medium) => Color::Rgb(245, 183, 83),
         Some(ThinkingEffort::High) => Color::Rgb(245, 104, 111),
         Some(ThinkingEffort::XHigh) => Color::Rgb(223, 170, 253),
         Some(ThinkingEffort::Max) => Color::Rgb(174, 119, 249),
+        // Model-specific efforts get a stable, name-derived color so every
+        // fetched effort is visibly color-coded, even ones we have no
+        // built-in palette entry for.
+        Some(ThinkingEffort::Custom(name)) => custom_effort_color(name),
     }
 }
 
+fn custom_effort_color(name: &str) -> Color {
+    // FNV-1a hash of the canonical name -> hue, so the same advertised
+    // effort always renders in the same color across runs and rows.
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.trim().to_ascii_lowercase().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let hue = f32::from((hash % 360) as u16);
+    let (red, green, blue) = hsl_to_rgb(hue, 0.72, 0.68);
+    Color::Rgb(red, green, blue)
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> (u8, u8, u8) {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let x = chroma * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let offset = lightness - chroma / 2.0;
+    let (red, green, blue) = if hue < 60.0 {
+        (chroma, x, 0.0)
+    } else if hue < 120.0 {
+        (x, chroma, 0.0)
+    } else if hue < 180.0 {
+        (0.0, chroma, x)
+    } else if hue < 240.0 {
+        (0.0, x, chroma)
+    } else if hue < 300.0 {
+        (x, 0.0, chroma)
+    } else {
+        (chroma, 0.0, x)
+    };
+    let channel = |value: f32| (value + offset).clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8;
+    (channel(red), channel(green), channel(blue))
+}
+
 pub fn next_effort(effort: Option<ThinkingEffort>) -> Option<ThinkingEffort> {
-    THINKING_EFFORTS[(effort_index(effort) + 1) % THINKING_EFFORTS.len()].0
+    THINKING_EFFORTS[(effort_index(effort.as_ref()) + 1) % THINKING_EFFORTS.len()]
+        .0
+        .clone()
+}
+
+/// Effort cycle order for Ctrl+E / model-modal `e`: Auto first, then the
+/// model's advertised efforts in provider order (or the built-ins when the
+/// model advertises none), with the current effort appended if it is not
+/// already in the cycle.
+pub fn effort_cycle_candidates(
+    supported: &[ThinkingEffort],
+    current: Option<&ThinkingEffort>,
+) -> Vec<Option<ThinkingEffort>> {
+    let mut candidates: Vec<Option<ThinkingEffort>> = vec![None];
+    let mut seen: Vec<String> = Vec::new();
+    if supported.is_empty() {
+        for (effort, _, _) in THINKING_EFFORTS.iter().skip(1) {
+            if let Some(effort) = effort {
+                seen.push(effort.canonical());
+                candidates.push(effort.clone());
+            }
+        }
+    } else {
+        for effort in supported {
+            let key = effort.canonical();
+            if matches!(key.as_str(), "auto" | "default") || seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            candidates.push(Some(effort.clone()));
+        }
+    }
+    if let Some(current) = current {
+        let key = current.canonical();
+        if key != "auto" && !seen.contains(&key) {
+            candidates.push(Some(current.clone()));
+        }
+    }
+    candidates
+}
+
+/// Next effort after `current` in `candidates` (wrapping); a current value
+/// outside the cycle restarts at the first candidate (Auto).
+pub fn next_effort_among(
+    current: Option<&ThinkingEffort>,
+    candidates: &[Option<ThinkingEffort>],
+) -> Option<ThinkingEffort> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let key = current.map(ThinkingEffort::canonical);
+    match candidates
+        .iter()
+        .position(|candidate| candidate.as_ref().map(ThinkingEffort::canonical) == key)
+    {
+        Some(index) => candidates[(index + 1) % candidates.len()].clone(),
+        None => candidates.first().cloned().flatten(),
+    }
 }
 
 /// Dark end of the Pondering/Thinking gradient; the crest eases toward white,
@@ -4588,8 +5253,8 @@ mod tests {
 
         app.finish_catalogue_fetch(
             vec![
-                CatalogueEntry { connection: profiles[0].clone(), model: "MiniMax-M2".into() },
-                CatalogueEntry { connection: profiles[1].clone(), model: "GLM-5".into() },
+                CatalogueEntry { connection: profiles[0].clone(), model: "MiniMax-M2".into(), supported_efforts: Vec::new() },
+                CatalogueEntry { connection: profiles[1].clone(), model: "GLM-5".into(), supported_efforts: Vec::new() },
             ],
             Vec::new(),
         );
@@ -4609,7 +5274,7 @@ mod tests {
         let dahl = GONKA_BROKERS.iter().position(|broker| broker.id == "dahl").unwrap();
         assert_eq!(broker_filter(Some("dahl")), vec![dahl]);
         assert_eq!(
-            model_filter(&["GLM-5".to_string(), "gpt-4o".to_string()], Some("glm")),
+            model_filter(&[ModelInfo::new("GLM-5"), ModelInfo::new("gpt-4o")], Some("glm")),
             vec![0]
         );
     }
@@ -5239,6 +5904,187 @@ mod tests {
     }
 
     #[test]
+    fn thinking_rows_include_fetched_custom_and_unadvertised_builtins() {
+        let mut app = App::new("mock", "mock-model", 0, None);
+        let fetch = app.begin_thinking_fetch();
+        app.open_thinking();
+        assert!(app.finish_thinking_fetch_for(
+            fetch,
+            "mock-model".into(),
+            Ok(vec![
+                ThinkingEffort::Minimal,
+                ThinkingEffort::High,
+                ThinkingEffort::Custom("ultra".into()),
+            ]),
+        ));
+        let Some(Overlay::Thinking(modal)) = &app.overlay else {
+            panic!("thinking picker should be open");
+        };
+        let labels: Vec<&str> = modal.rows.iter().map(|row| row.label.as_str()).collect();
+        // Fetched efforts first (including the model-specific "ultra"),
+        // then every built-in the model did not advertise.
+        assert_eq!(
+            labels,
+            vec!["Auto", "Minimal", "High", "ultra", "Low", "Medium", "XHigh", "Max"]
+        );
+        let ultra = modal
+            .rows
+            .iter()
+            .find(|row| row.effort == Some(ThinkingEffort::Custom("ultra".into())))
+            .unwrap();
+        assert!(ultra.advertised);
+        assert!(ultra.description.contains("mock-model"), "{}", ultra.description);
+        let medium = modal
+            .rows
+            .iter()
+            .find(|row| row.effort == Some(ThinkingEffort::Medium))
+            .unwrap();
+        assert!(!medium.advertised);
+        assert!(medium.description.contains("not advertised"), "{}", medium.description);
+        assert!(modal.fetched);
+        assert!(!modal.loading);
+    }
+
+    #[test]
+    fn thinking_fetch_keeps_the_selected_effort_even_when_unadvertised() {
+        let mut app = App::new("mock", "mock-model", 0, None);
+        app.set_thinking_effort(Some(ThinkingEffort::High));
+        let fetch = app.begin_thinking_fetch();
+        app.open_thinking();
+        assert!(app.finish_thinking_fetch_for(
+            fetch,
+            "mock-model".into(),
+            Ok(vec![ThinkingEffort::Custom("ultra".into())]),
+        ));
+        // High is not advertised by this model, but it stays listed and
+        // stays selected instead of the selection jumping to Auto.
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::SetThinking(Some(ThinkingEffort::High))
+        );
+    }
+
+    #[test]
+    fn thinking_menu_keeps_a_current_custom_effort_visible_and_selectable() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.set_thinking_effort(Some(ThinkingEffort::Custom("ultra".into())));
+        app.open_thinking();
+        let Some(Overlay::Thinking(modal)) = &app.overlay else {
+            panic!("thinking picker should be open");
+        };
+        assert_eq!(modal.selected, modal.rows.len() - 1);
+        assert_eq!(
+            modal.rows[modal.selected].effort,
+            Some(ThinkingEffort::Custom("ultra".into()))
+        );
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::SetThinking(Some(ThinkingEffort::Custom("ultra".into())))
+        );
+    }
+
+    #[test]
+    fn custom_effort_colors_are_stable_colored_and_distinct() {
+        let ultra = effort_color(&Some(ThinkingEffort::Custom("ultra".into())));
+        assert_ne!(ultra, Color::DarkGray);
+        assert_eq!(
+            ultra,
+            effort_color(&Some(ThinkingEffort::Custom("ULTRA".into())))
+        );
+        assert_ne!(
+            ultra,
+            effort_color(&Some(ThinkingEffort::Custom("none".into())))
+        );
+        assert_ne!(ultra, effort_color(&Some(ThinkingEffort::High)));
+        assert_eq!(effort_color(&None), Color::DarkGray);
+    }
+
+    #[test]
+    fn effort_argument_completion_suggests_and_applies_fetched_efforts() {
+        let mut app = App::new("mock", "mock-model", 0, None);
+        app.seed_supported_efforts(
+            "mock-model".into(),
+            vec![
+                ThinkingEffort::Minimal,
+                ThinkingEffort::Custom("ultra".into()),
+            ],
+            Some(123),
+        );
+        for character in "/effort u".chars() {
+            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert!(app.slash_menu_visible());
+        let suggestions: Vec<Option<ThinkingEffort>> =
+            app.effort_suggestions().iter().map(|row| row.effort.clone()).collect();
+        assert_eq!(suggestions, vec![Some(ThinkingEffort::Custom("ultra".into()))]);
+        // Tab completes in place without submitting.
+        assert_eq!(app.handle_key(KeyCode::Tab, KeyModifiers::NONE), Action::None);
+        assert_eq!(app.input.text(), "/effort ultra");
+        assert!(!app.slash_menu_visible());
+        // Backspace reopens the menu; Enter then applies the suggestion.
+        app.handle_key(KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(app.slash_menu_visible());
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::Submit("/effort ultra".into())
+        );
+    }
+
+    #[test]
+    fn ctrl_e_cycles_through_fetched_efforts_and_wraps_to_auto() {
+        let mut app = App::new("mock", "mock-model", 0, None);
+        app.seed_supported_efforts(
+            "mock-model".into(),
+            vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Custom("ultra".into()),
+            ],
+            Some(123),
+        );
+        let cycle = |app: &mut App| app.handle_key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(cycle(&mut app), Action::SetThinking(Some(ThinkingEffort::Low)));
+        assert_eq!(
+            cycle(&mut app),
+            Action::SetThinking(Some(ThinkingEffort::Custom("ultra".into())))
+        );
+        assert_eq!(cycle(&mut app), Action::SetThinking(None));
+    }
+
+    #[test]
+    fn unsupported_effort_error_offers_fallback_and_f_applies_it() {
+        let mut app = App::new("mock", "mock-model", 0, None);
+        app.seed_supported_efforts(
+            "mock-model".into(),
+            vec![ThinkingEffort::Low, ThinkingEffort::High],
+            Some(123),
+        );
+        app.set_thinking_effort(Some(ThinkingEffort::Custom("ultra".into())));
+        app.handle_event(AgentEvent::Error(
+            "LLM: provider: HTTP 400: unsupported reasoning_effort 'ultra'".into(),
+        ));
+        let recovery = app.pending_effort_recovery.clone().unwrap();
+        assert_eq!(recovery.failed, ThinkingEffort::Custom("ultra".into()));
+        assert_eq!(recovery.suggestion, Some(ThinkingEffort::High));
+        assert!(
+            app.footer.as_ref().unwrap().text.contains("press f to fall back to high"),
+            "{}",
+            app.footer.as_ref().unwrap().text
+        );
+        assert_eq!(
+            app.handle_key(KeyCode::Char('f'), KeyModifiers::NONE),
+            Action::SetThinking(Some(ThinkingEffort::High))
+        );
+        assert_eq!(app.thinking_effort, Some(ThinkingEffort::High));
+        assert!(app.pending_effort_recovery.is_none());
+
+        // An advertised effort being rejected is not blamed on the effort.
+        app.handle_event(AgentEvent::Error(
+            "LLM: provider: HTTP 400: unsupported reasoning_effort".into(),
+        ));
+        assert!(app.pending_effort_recovery.is_none());
+    }
+
+    #[test]
     fn read_tool_shows_numbered_file_lines() {
         let mut app = App::new("mock", "mock", 0, None);
         app.handle_event(AgentEvent::ToolCall {
@@ -5328,7 +6174,8 @@ mod tests {
         assert!(render_text(&app, 80).contains("third"));
         app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(app.take_pending_copy().as_deref(), Some("first\nsecond\nthird"));
-        app.handle_key(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        // Ctrl+E now cycles thinking effort; Ctrl+T toggles the block shut.
+        app.handle_key(KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert!(!render_text(&app, 80).contains("third"));
     }
 
@@ -5389,20 +6236,20 @@ mod tests {
         };
         assert_ne!(first, second);
         // The slow first response arrives while the second modal loads.
-        assert!(!app.finish_model_fetch_for(first, Ok(vec!["stale-model".into()])));
+        assert!(!app.finish_model_fetch_for(first, Ok(vec![ModelInfo::new("stale-model")])));
         assert!(matches!(
             &app.overlay,
             Some(Overlay::Models(ModelModal::Loading { connection }))
                 if connection.name == "JoinGonka"
         ));
         // The current response still applies.
-        assert!(app.finish_model_fetch_for(second, Ok(vec!["fresh-model".into()])));
+        assert!(app.finish_model_fetch_for(second, Ok(vec![ModelInfo::new("fresh-model")])));
         assert!(matches!(
             &app.overlay,
             Some(Overlay::Models(ModelModal::Models { connection, models, .. }))
                 if connection.name == "JoinGonka"
                     && models.len() == 1
-                    && models[0] == "fresh-model"
+                    && models[0].id == "fresh-model"
         ));
     }
 
@@ -5422,12 +6269,12 @@ mod tests {
         let Action::FetchModels(request_id, _) = app.handle_mouse_click(2, 2) else {
             panic!("profile click should start a model fetch");
         };
-        assert!(!app.finish_model_fetch_for(request_id + 999, Ok(vec!["stale".into()])));
+        assert!(!app.finish_model_fetch_for(request_id + 999, Ok(vec![ModelInfo::new("stale")])));
         assert!(matches!(
             app.overlay,
             Some(Overlay::Models(ModelModal::Loading { .. }))
         ));
-        assert!(app.finish_model_fetch_for(request_id, Ok(vec!["fresh".into()])));
+        assert!(app.finish_model_fetch_for(request_id, Ok(vec![ModelInfo::new("fresh")])));
     }
 
     #[test]
@@ -5454,6 +6301,7 @@ mod tests {
             vec![CatalogueEntry {
                 connection: profiles[0].clone(),
                 model: "stale".into(),
+                supported_efforts: Vec::new(),
             }],
             Vec::new(),
         ));
@@ -5467,6 +6315,7 @@ mod tests {
             vec![CatalogueEntry {
                 connection: profiles[1].clone(),
                 model: "fresh".into(),
+                supported_efforts: Vec::new(),
             }],
             Vec::new(),
         ));

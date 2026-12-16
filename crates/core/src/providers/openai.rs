@@ -121,7 +121,7 @@ impl OpenAiProvider {
         if self.config.include_usage {
             body["stream_options"] = json!({ "include_usage": true });
         }
-        if let Some(effort) = self.config.thinking_effort {
+        if let Some(effort) = &self.config.thinking_effort {
             body["reasoning_effort"] = json!(effort.as_str());
         }
         if !request.tools.is_empty() {

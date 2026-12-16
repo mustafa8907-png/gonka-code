@@ -14,7 +14,9 @@ use tokio::sync::mpsc;
 
 use crate::{
     app::{Action, App, CatalogueEntry, FooterTone, GitModal},
-    providers::Connection,
+    providers::{
+        unix_now_secs, Connection, ModelInfo, SUPPORTED_EFFORTS_CACHE_TTL_SECS,
+    },
     terminal, ui, update,
 };
 
@@ -34,8 +36,9 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /model      connect a provider and choose a model\n\
   /disconnect remove the saved provider connection\n\
   /update     check for and install the latest release\n\
-  /thinking   select thinking effort (Auto/Low/Medium/High/XHigh/Max)\n\
-  /effort     alias for /thinking\n\
+  /thinking   select thinking effort: Auto, every effort the model advertises\n\
+              (fetched live, incl. model-specific ones), plus the built-ins\n\
+  /effort     alias for /thinking; /effort <value> (e.g. xhigh) sets it directly\n\
   /quit       exit (also /q)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
@@ -205,7 +208,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let history_for_agent = history.clone();
     let thinking_effort = connection
         .as_ref()
-        .and_then(|connection| connection.thinking_effort);
+        .and_then(|connection| connection.thinking_effort.clone());
     let agent = spawn_agent(&config, provider, session.clone(), history_for_agent)?;
     let (update_tx, mut update_rx) = mpsc::channel::<UpdateEvent>(4);
     let mut runtime = Runtime {
@@ -235,7 +238,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(Duration::from_secs(4)),
         );
     }
-    app.set_thinking_effort(runtime.thinking_effort);
+    app.set_thinking_effort(runtime.thinking_effort.clone());
+    if let Some(connection) = &runtime.connection {
+        if let Some((efforts, fetched_at)) = connection.cached_supported_efforts() {
+            app.seed_supported_efforts(connection.model.clone(), efforts, Some(fetched_at));
+        }
+    }
     app.restore_history(&history);
     app.push_notice(session_notice);
     if let Some(notice) = connection_notice {
@@ -264,9 +272,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Fetch responses carry the request id of the loading modal they were
     // started for, so a stale response can never replace a newer modal.
     let (fetch_tx, mut fetch_rx) =
-        mpsc::channel::<(u64, Result<Vec<String>, String>)>(1);
+        mpsc::channel::<(u64, Result<Vec<ModelInfo>, String>)>(1);
     let (catalogue_tx, mut catalogue_rx) =
         mpsc::channel::<(u64, Vec<CatalogueEntry>, Vec<String>)>(1);
+    let (thinking_tx, mut thinking_rx) =
+        mpsc::channel::<(u64, Connection, Result<Vec<ThinkingEffort>, String>)>(1);
     terminal::install_panic_hook();
     // Fullscreen viewport: stay in this terminal, start at the top, and use the
     // whole TUI area without opening an external terminal or alternate screen.
@@ -299,14 +309,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         let action = app.handle_key(key.code, key.modifiers);
-                        if handle_action(action, &mut app, &mut runtime, &fetch_tx, &catalogue_tx, &update_tx).await? {
+                        if handle_action(action, &mut app, &mut runtime, &fetch_tx, &catalogue_tx, &thinking_tx, &update_tx).await? {
                             break;
                         }
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
                             let action = app.handle_mouse_click(mouse.column, mouse.row);
-                            if handle_action(action, &mut app, &mut runtime, &fetch_tx, &catalogue_tx, &update_tx).await? {
+                            if handle_action(action, &mut app, &mut runtime, &fetch_tx, &catalogue_tx, &thinking_tx, &update_tx).await? {
                                 break;
                             }
                         }
@@ -361,6 +371,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     app.finish_catalogue_fetch_for(request_id, entries, errors);
                 }
             }
+            thinking_result = thinking_rx.recv() => {
+                if let Some((request_id, connection, result)) = thinking_result {
+                    let model = connection.model.clone();
+                    if let Ok(efforts) = &result {
+                        // Persist per endpoint+model so the picker (and
+                        // /effort completion) is instant next launch.
+                        let _ = connection.store_supported_efforts_cache(efforts);
+                    }
+                    let error = result.as_ref().err().cloned();
+                    if app.finish_thinking_fetch_for(request_id, model, result) {
+                        if let Some(error) = error {
+                            app.set_footer(
+                                format!("Supported efforts fetch failed: {error} · showing built-in efforts"),
+                                FooterTone::Error,
+                                Some(Duration::from_secs(15)),
+                            );
+                        }
+                    }
+                }
+            }
             fetch_result = fetch_rx.recv() => {
                 if let Some((request_id, result)) = fetch_result {
                     let error = result.as_ref().err().cloned();
@@ -408,8 +438,9 @@ async fn handle_action(
     action: Action,
     app: &mut App,
     runtime: &mut Runtime,
-    fetch_tx: &mpsc::Sender<(u64, Result<Vec<String>, String>)>,
+    fetch_tx: &mpsc::Sender<(u64, Result<Vec<ModelInfo>, String>)>,
     catalogue_tx: &mpsc::Sender<(u64, Vec<CatalogueEntry>, Vec<String>)>,
+    thinking_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ThinkingEffort>, String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match action {
@@ -423,7 +454,7 @@ async fn handle_action(
             let _ = runtime.agent.command_tx.send(UserCommand::Cancel).await;
         }
         Action::Submit(text) => {
-            if submit_command(text, app, runtime, fetch_tx, update_tx).await? {
+            if submit_command(text, app, runtime, fetch_tx, thinking_tx, update_tx).await? {
                 return Ok(true);
             }
         }
@@ -465,18 +496,14 @@ async fn handle_action(
         Action::FetchModels(request_id, connection) => {
             let tx = fetch_tx.clone();
             tokio::spawn(async move {
-                let _ = tx.send((request_id, connection.fetch_models().await)).await;
+                let _ = tx.send((request_id, connection.fetch_model_infos().await)).await;
             });
         }
         Action::SetThinking(effort) => {
-            runtime.thinking_effort = effort;
-            app.set_thinking_effort(effort);
-            if let Some(mut connection) = runtime.connection.clone() {
-                connection.thinking_effort = effort;
-                switch_provider(app, runtime, connection, SwitchKind::Thinking).await?;
-            }
-            let label = effort.map_or("auto (provider default)", ThinkingEffort::as_str);
-            app.push_notice(format!("thinking effort: {label}"));
+            apply_thinking_effort(app, runtime, effort).await?;
+        }
+        Action::RefreshThinkingEfforts => {
+            start_thinking_fetch(app, runtime, thinking_tx);
         }
         Action::ConnectProvider(connection) => {
             switch_provider(app, runtime, connection, SwitchKind::FullReset).await?;
@@ -493,11 +520,12 @@ async fn handle_action(
                 let mut entries: Vec<CatalogueEntry> = Vec::new();
                 let mut errors: Vec<String> = Vec::new();
                 for connection in &connections {
-                    match connection.fetch_models().await {
+                    match connection.fetch_model_infos().await {
                         Ok(models) => {
                             entries.extend(models.into_iter().map(|model| CatalogueEntry {
                                 connection: connection.clone(),
-                                model,
+                                model: model.id,
+                                supported_efforts: model.supported_efforts,
                             }));
                         }
                         Err(error) => errors.push(format!("{}: {error}", connection.name)),
@@ -569,11 +597,52 @@ async fn handle_action(
     Ok(false)
 }
 
+/// Applies a thinking-effort choice (picker selection or `/effort <value>`):
+/// updates the runtime/app state and restarts the provider with the new
+/// effort stamped onto the saved connection.
+async fn apply_thinking_effort(
+    app: &mut App,
+    runtime: &mut Runtime,
+    effort: Option<ThinkingEffort>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    runtime.thinking_effort = effort.clone();
+    app.set_thinking_effort(effort.clone());
+    if let Some(mut connection) = runtime.connection.clone() {
+        connection.thinking_effort = effort.clone();
+        switch_provider(app, runtime, connection, SwitchKind::Thinking).await?;
+    }
+    let label = effort
+        .as_ref()
+        .map_or("auto (provider default)", |effort| effort.as_str());
+    app.push_notice(format!("thinking effort: {label}"));
+    Ok(())
+}
+
+/// Begins a background supported-efforts fetch for the connected model
+/// (if any) and spawns it; the response lands on the thinking channel and
+/// rebuilds an open picker in place.
+fn start_thinking_fetch(
+    app: &mut App,
+    runtime: &Runtime,
+    thinking_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ThinkingEffort>, String>)>,
+) {
+    let Some(connection) = runtime.connection.clone() else {
+        return;
+    };
+    let request_id = app.begin_thinking_fetch();
+    let tx = thinking_tx.clone();
+    tokio::spawn(async move {
+        let fetched = connection.fetch_supported_efforts().await;
+        let _ = tx.send((request_id, connection, fetched)).await;
+    });
+}
+
 async fn submit_command(
     text: String,
     app: &mut App,
     runtime: &mut Runtime,
-    fetch_tx: &mpsc::Sender<(u64, Result<Vec<String>, String>)>,
+    fetch_tx: &mpsc::Sender<(u64, Result<Vec<ModelInfo>, String>)>,
+    thinking_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ThinkingEffort>, String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let text = text.trim();
@@ -599,7 +668,7 @@ async fn submit_command(
                 let request_id = app.start_model_fetch(connection.clone());
                 let tx = fetch_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx.send((request_id, connection.fetch_models().await)).await;
+                    let _ = tx.send((request_id, connection.fetch_model_infos().await)).await;
                 });
             } else {
                 app.open_models();
@@ -609,7 +678,35 @@ async fn submit_command(
         // OpenAI-compatible endpoint) can be connected while one is active.
         "/models" => app.open_models(),
         "/disconnect" | "/remove-provider" => disconnect_provider(app, runtime).await?,
-        "/thinking" | "/effort" => app.open_thinking(),
+        "/thinking" | "/effort" => {
+            // Fetch the efforts the connected model itself advertises so
+            // the picker can show every one of them — including names
+            // outside our built-in list. The picker opens immediately on
+            // the cached/built-in rows and is rebuilt in place when the
+            // fetch lands; with no provider connected there is nothing to
+            // fetch from.
+            // A fresh on-disk cache (< TTL) is seeded and trusted as-is —
+            // no spinner on every open. Stale or missing cache refetches in
+            // the background; `r` in the picker forces a refetch any time.
+            let fresh_cache = runtime.connection.as_ref().and_then(|connection| {
+                connection.cached_supported_efforts().map(|(efforts, fetched_at)| {
+                    (
+                        connection.model.clone(),
+                        efforts,
+                        fetched_at,
+                        unix_now_secs().saturating_sub(fetched_at)
+                            < SUPPORTED_EFFORTS_CACHE_TTL_SECS,
+                    )
+                })
+            });
+            match fresh_cache {
+                Some((model, efforts, fetched_at, true)) => {
+                    app.seed_supported_efforts(model, efforts, Some(fetched_at));
+                }
+                _ => start_thinking_fetch(app, runtime, thinking_tx),
+            }
+            app.open_thinking();
+        }
         "/update" => start_update(app, runtime, update_tx),
         "/sessions" => {
             let manager = SessionManager::for_workspace(&runtime.workspace);
@@ -666,6 +763,21 @@ async fn submit_command(
         "/checkpoints" => {
             let store = CheckpointStore::for_workspace(&runtime.workspace);
             app.open_checkpoints(store.list_snapshots());
+        }
+        // Direct form: `/effort xhigh`, `/thinking ultra` — any single-token
+        // effort name works, including model-specific ones outside the
+        // built-in list. Without an argument the picker opens (above).
+        command
+            if command.starts_with("/thinking ")
+                || command.starts_with("/effort ") =>
+        {
+            let argument = command.split_whitespace().nth(1).unwrap_or_default();
+            match ThinkingEffort::from_config(argument) {
+                Ok(effort) => apply_thinking_effort(app, runtime, effort).await?,
+                Err(error) => app.push_notice(format!(
+                    "unsupported thinking effort '{argument}': {error}; open /thinking to see every effort the model advertises"
+                )),
+            }
         }
         other if other.starts_with('/') => {
             app.push_notice("unknown command; type /help");
@@ -834,7 +946,7 @@ async fn switch_provider(
     let preserve_chat = matches!(kind, SwitchKind::Thinking);
     if preserve_chat {
         // A /thinking change: the just-selected effort is authoritative.
-        connection.thinking_effort = runtime.thinking_effort;
+        connection.thinking_effort = runtime.thinking_effort.clone();
     }
     // On a plain connect, honor the effort carried by the connection the
     // user picked — the per-profile value, a catalogue entry's value, or
@@ -846,8 +958,8 @@ async fn switch_provider(
         app.push_notice(format!("provider connection failed: {error}"));
         return Ok(());
     }
-    runtime.thinking_effort = connection.thinking_effort;
-    app.set_thinking_effort(connection.thinking_effort);
+    runtime.thinking_effort = connection.thinking_effort.clone();
+    app.set_thinking_effort(connection.thinking_effort.clone());
     let history = if preserve_chat {
         match runtime.session.as_ref() {
             Some(session) => session.messages()?,
@@ -984,6 +1096,13 @@ async fn restart_agent(
     runtime.session = session;
     runtime.connection = connection;
     app.set_provider(provider_name, provider_model, session_id);
+    // Seed the new model's cached efforts after set_provider (which clears
+    // the previous model's cache on a model change).
+    if let Some(connection) = &runtime.connection {
+        if let Some((efforts, fetched_at)) = connection.cached_supported_efforts() {
+            app.seed_supported_efforts(connection.model.clone(), efforts, Some(fetched_at));
+        }
+    }
     app.set_session_title(
         runtime
             .session
@@ -1146,7 +1265,7 @@ fn print_help() {
               GONKA_CONTEXT_WINDOW (tokens, drives the ctx gauge)\n\
               GONKA_PRUNE_AFTER_TURNS, GONKA_PRUNE_MIN_CHARS\n\
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
-              GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max\n\
+              GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
          commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\

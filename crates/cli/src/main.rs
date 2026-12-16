@@ -513,7 +513,7 @@ fn print_help() {
               GONKA_CACHE_READ_PRICE / GONKA_CACHE_WRITE_PRICE\n\
               GONKA_PRUNE_AFTER_TURNS, GONKA_PRUNE_MIN_CHARS\n\
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
-              GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max\n\
+              GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
          commands: /help, /compact, /undo, /plan, /todos, /quit; approvals: y = allow, n = deny"
     );

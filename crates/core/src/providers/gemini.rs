@@ -128,14 +128,8 @@ impl GeminiProvider {
     fn request_body(&self, request: &ChatRequest) -> Value {
         let (system, contents) = convert_messages(&request.messages);
         let mut generation = json!({ "temperature": self.config.temperature });
-        if let Some(effort) = self.config.thinking_effort {
-            let budget = match effort {
-                ThinkingEffort::Low => 512,
-                ThinkingEffort::Medium => 2_048,
-                ThinkingEffort::High => 8_192,
-                ThinkingEffort::XHigh => 12_288,
-                ThinkingEffort::Max => 24_576,
-            };
+        if let Some(effort) = &self.config.thinking_effort {
+            let budget = effort.budget_tokens(128, 512, 2_048, 8_192, 12_288, 24_576);
             generation["thinkingConfig"] = json!({ "thinkingBudget": budget });
         }
         if let Some(max_tokens) = self.config.max_tokens {

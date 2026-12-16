@@ -8,35 +8,93 @@ use thiserror::Error;
 pub mod openai;
 pub mod unconfigured;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// A reasoning/thinking effort level.
+///
+/// The built-in levels cover the values most providers share, but the type is
+/// deliberately open-ended: a model or broker may advertise effort names that
+/// are not built in here (for example `ultra` or `none`), and those are kept
+/// verbatim as [`ThinkingEffort::Custom`] so they can be listed in the picker
+/// and sent back to the provider unchanged. Serializes as the plain wire
+/// string (`"high"`, `"ultra"`, ...) for backward compatibility with saved
+/// provider files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ThinkingEffort {
+    Minimal,
     Low,
     Medium,
     High,
     XHigh,
     Max,
+    /// A model/provider-advertised effort with no built-in equivalent. The
+    /// string is the exact token the provider advertised (trimmed).
+    Custom(String),
 }
 
 impl ThinkingEffort {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Custom(name) => name.as_str(),
         }
     }
 
+    /// Lower-cased wire name, for case-insensitive comparisons and dedup
+    /// (a fetched `"HIGH"` and the built-in `High` are the same effort).
+    pub fn canonical(&self) -> String {
+        self.as_str().trim().to_ascii_lowercase()
+    }
+
+    /// Whether this effort is one of the built-in levels (as opposed to a
+    /// model-specific [`ThinkingEffort::Custom`] value).
+    pub fn is_builtin(&self) -> bool {
+        !matches!(self, Self::Custom(_))
+    }
+
+    /// Display name for pickers: the familiar title for built-ins, and the
+    /// provider-advertised token verbatim for custom efforts.
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Minimal => "Minimal".to_string(),
+            Self::Low => "Low".to_string(),
+            Self::Medium => "Medium".to_string(),
+            Self::High => "High".to_string(),
+            Self::XHigh => "XHigh".to_string(),
+            Self::Max => "Max".to_string(),
+            Self::Custom(name) => name.clone(),
+        }
+    }
+
+    /// Parses a single effort token. Known names (and common synonyms) map to
+    /// the built-in levels; any other single token (letters, digits, `-`,
+    /// `_`, `.`) is preserved as [`ThinkingEffort::Custom`]. Returns `None`
+    /// for empty/`auto`/`default` input and for anything that is not a single
+    /// token.
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let value = value.trim();
+        if value.is_empty()
+            || value.len() > 64
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        match value.to_ascii_lowercase().as_str() {
+            "auto" | "default" => None,
+            "minimal" | "min" | "minimum" => Some(Self::Minimal),
             "low" => Some(Self::Low),
             "medium" | "med" => Some(Self::Medium),
             "high" => Some(Self::High),
-            "xhigh" => Some(Self::XHigh),
-            "max" => Some(Self::Max),
-            _ => None,
+            "xhigh" | "x-high" | "x_high" | "extrahigh" | "extra-high" | "extra_high" => {
+                Some(Self::XHigh)
+            }
+            "max" | "maximum" => Some(Self::Max),
+            _ => Some(Self::Custom(value.to_string())),
         }
     }
 
@@ -47,6 +105,96 @@ impl ThinkingEffort {
                 .map(Some)
                 .ok_or_else(|| LlmError::Config(format!("unsupported thinking effort: {other}"))),
         }
+    }
+
+    /// Maps an effort onto a provider token budget scale (Anthropic
+    /// `budget_tokens`, Gemini `thinkingBudget`). Custom efforts are mapped
+    /// by name: minimal/none-like values get the smallest budget, anything
+    /// mentioning extra-high/xhigh gets the xhigh budget, ultra/maximum the
+    /// largest, and unknown names fall back to the high budget so a
+    /// model-specific effort always enables meaningful thinking.
+    pub fn budget_tokens(
+        &self,
+        minimal: u32,
+        low: u32,
+        medium: u32,
+        high: u32,
+        xhigh: u32,
+        max: u32,
+    ) -> u32 {
+        match self {
+            Self::Minimal => minimal,
+            Self::Low => low,
+            Self::Medium => medium,
+            Self::High => high,
+            Self::XHigh => xhigh,
+            Self::Max => max,
+            Self::Custom(_) => {
+                let name = self.canonical();
+                if matches!(
+                    name.as_str(),
+                    "minimal" | "min" | "minimum" | "none" | "off" | "disabled" | "no"
+                ) {
+                    minimal
+                } else if name.contains("ultra")
+                    || name.contains("maximum")
+                    || name == "supreme"
+                {
+                    max
+                } else if name.contains("xhigh")
+                    || name.contains("x-high")
+                    || name.contains("extra")
+                {
+                    xhigh
+                } else if name.contains("high") {
+                    high
+                } else if name.contains("medium") || name.contains("med") {
+                    medium
+                } else if name.contains("low") {
+                    low
+                } else {
+                    high
+                }
+            }
+        }
+    }
+}
+
+impl Serialize for ThinkingEffort {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThinkingEffort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EffortVisitor;
+
+        impl serde::de::Visitor<'_> for EffortVisitor {
+            type Value = ThinkingEffort;
+
+            fn expecting(
+                &self,
+                formatter: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                formatter.write_str("a thinking effort string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                // `parse` rejects auto/default (the picker-only pseudo
+                // level); a serialized effort is always a real level, so
+                // keep even those tokens verbatim instead of failing the
+                // whole saved-connection load.
+                Ok(ThinkingEffort::parse(value)
+                    .unwrap_or_else(|| ThinkingEffort::Custom(value.trim().to_string())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+        }
+
+        deserializer.deserialize_str(EffortVisitor)
     }
 }
 
@@ -359,6 +507,71 @@ mod tests {
             error.retry_after(),
             Some(std::time::Duration::from_secs(120))
         );
+    }
+
+    #[test]
+    fn parses_builtin_synonyms_and_model_specific_efforts() {
+        use super::ThinkingEffort;
+
+        assert_eq!(ThinkingEffort::parse("minimal"), Some(ThinkingEffort::Minimal));
+        assert_eq!(ThinkingEffort::parse("minimum"), Some(ThinkingEffort::Minimal));
+        assert_eq!(ThinkingEffort::parse("med"), Some(ThinkingEffort::Medium));
+        assert_eq!(ThinkingEffort::parse("x-high"), Some(ThinkingEffort::XHigh));
+        assert_eq!(ThinkingEffort::parse("maximum"), Some(ThinkingEffort::Max));
+        // Names outside the built-in list are preserved verbatim instead of
+        // being rejected, so a model advertising them stays selectable.
+        assert_eq!(
+            ThinkingEffort::parse("ultra"),
+            Some(ThinkingEffort::Custom("ultra".into()))
+        );
+        assert_eq!(
+            ThinkingEffort::parse("none"),
+            Some(ThinkingEffort::Custom("none".into()))
+        );
+        assert_eq!(
+            ThinkingEffort::from_config("ultra").unwrap(),
+            Some(ThinkingEffort::Custom("ultra".into()))
+        );
+        assert_eq!(ThinkingEffort::from_config("auto").unwrap(), None);
+        assert_eq!(ThinkingEffort::parse("auto"), None);
+        assert_eq!(ThinkingEffort::parse(""), None);
+        assert_eq!(ThinkingEffort::parse("deep think"), None);
+        assert_eq!(ThinkingEffort::parse("high!"), None);
+    }
+
+    #[test]
+    fn effort_serializes_as_wire_string_and_round_trips() {
+        use super::ThinkingEffort;
+
+        assert_eq!(
+            serde_json::to_string(&ThinkingEffort::High).unwrap(),
+            "\"high\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThinkingEffort::Custom("ultra".into())).unwrap(),
+            "\"ultra\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ThinkingEffort>("\"high\"").unwrap(),
+            ThinkingEffort::High
+        );
+        assert_eq!(
+            serde_json::from_str::<ThinkingEffort>("\"ultra\"").unwrap(),
+            ThinkingEffort::Custom("ultra".into())
+        );
+    }
+
+    #[test]
+    fn custom_effort_budgets_follow_the_advertised_name() {
+        use super::ThinkingEffort;
+
+        let budget = |effort: &ThinkingEffort| effort.budget_tokens(512, 1_024, 4_096, 8_192, 12_288, 16_384);
+        assert_eq!(budget(&ThinkingEffort::Minimal), 512);
+        assert_eq!(budget(&ThinkingEffort::Custom("none".into())), 512);
+        assert_eq!(budget(&ThinkingEffort::Custom("ultra".into())), 16_384);
+        assert_eq!(budget(&ThinkingEffort::Custom("extra-deep".into())), 12_288);
+        // Unknown names still enable thinking at the high budget.
+        assert_eq!(budget(&ThinkingEffort::Custom("turbo".into())), 8_192);
     }
 
     #[test]

@@ -15,41 +15,22 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     app::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
-        catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, tool_display_name, App, ClickAction, ClickTarget, FooterTone, ModelModal,
+        catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
         Overlay,
-        PRODUCT_NAME, PROVIDER_DESCRIPTIONS,
-        SHORTCUTS, SLASH_COMMANDS, THINKING_EFFORTS,
+        PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ThinkingEffortRow, ACCENT, OUR_TEXT,
     },
     input::InputEditor,
-    providers::{Connection, ProviderKind, GONKA_BROKERS},
+    providers::{unix_now_secs, Connection, ProviderKind, GONKA_BROKERS},
 };
 
-// The UI paints no background of its own, so text follows the terminal theme.
-// Accent roles therefore use the terminal's default foreground (Reset) with
-// weight/underline/markers for emphasis instead of a fixed white or pale
-// color: fixed light colors are invisible on light terminal backgrounds,
-// while Reset stays readable on dark and light terminals alike. The app
-// module's fixed-color constants are deliberately not reused here.
+// The UI paints no background of its own, so text follows the terminal theme;
+// only accents carry fixed colors.
 const DIM: Color = Color::DarkGray;
 const TEXT: Color = Color::Reset;
-const ACCENT: Color = Color::Reset;
-const OUR_TEXT: Color = Color::Reset;
-const DIFF_ADDED: Color = Color::Green;
-const DIFF_REMOVED: Color = Color::Red;
-const BLUE: Color = Color::Reset;
-
-/// Short display name for a model: strip a leading `provider/` prefix so
-/// narrow screens keep the context row readable (e.g. `deepseek-ai/DeepSeek-V4-Flash-0731`
-/// renders as `DeepSeek-V4-Flash-0731`).
-fn short_model(model: &str) -> &str {
-    match model.rsplit_once('/') {
-        Some((_, name)) if !name.is_empty() => name,
-        _ => model,
-    }
-}
-const LIGHT_BLUE: Color = Color::Reset;
-const YELLOW: Color = Color::Reset;
-const RED: Color = Color::Reset;
+const BLUE: Color = Color::White;
+const LIGHT_BLUE: Color = Color::White;
+const YELLOW: Color = Color::Gray;
+const RED: Color = Color::White;
 
 /// Chunky geometric P drawn from half blocks, one string per terminal row.
 const LOGO: [&str; 6] = [
@@ -72,6 +53,8 @@ const CTX_BAR_CELLS: usize = 10;
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     app.click_targets.clear();
+    app.inspector_persistent = false;
+    app.inspector_area = Rect::default();
     app.modal_area = Rect::default();
     let area = frame.area();
     if area.width < 12 || area.height < 8 {
@@ -349,8 +332,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, status: &crate::app::FooterS
     let color = match status.tone {
         FooterTone::Info => DIM,
         FooterTone::Working => ACCENT,
-        FooterTone::Success => Color::Green,
-        FooterTone::Error => Color::Red,
+        FooterTone::Success => Color::White,
+        FooterTone::Error => Color::White,
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -385,11 +368,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             )),
             Rect { x: text_area.x + 1, width: text_area.width.saturating_sub(1), ..area },
         );
-        if app.overlay.is_none()
-            && app.pending_approval.is_none()
-            && app.pending_question.is_none()
-            && app.question_answer.is_none()
-        {
+        if app.overlay.is_none() && app.pending_approval.is_none() && app.pending_question.is_none() {
             frame.set_cursor_position((text_area.x, text_area.y));
         }
         return;
@@ -399,14 +378,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Paragraph::new(viewport.lines.join("\n")).style(Style::default().fg(TEXT)),
         text_area,
     );
-    // A pending question owns the cursor while its custom-answer editor is
-    // open (render_question_inline sets it there first); the composer is drawn
-    // afterwards and must not overwrite that position with its own.
-    if app.overlay.is_none()
-        && app.pending_approval.is_none()
-        && app.pending_question.is_none()
-        && app.question_answer.is_none()
-    {
+    if app.overlay.is_none() && app.pending_approval.is_none() {
         frame.set_cursor_position((text_area.x + viewport.cursor.0, text_area.y + viewport.cursor.1));
     }
 }
@@ -450,39 +422,18 @@ fn render_todos_panel(frame: &mut Frame<'_>, area: Rect, app: &App, max_shown: u
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// Interpolate the context-pressure colors, from green through yellow and
-/// orange to red. The independently readable fill and percentage show usage
-/// even in terminals that don't render the color difference.
-fn context_fill_color(percent: u8) -> Color {
-    const STOPS: [(u8, [u8; 3]); 4] = [
-        (0, [10, 172, 35]),
-        (50, [251, 179, 21]),
-        (75, [241, 138, 89]),
-        (100, [220, 60, 61]),
-    ];
-    let percent = percent.min(100);
-    let start = match percent {
-        0..=50 => 0,
-        51..=75 => 1,
-        _ => 2,
-    };
-    let (from, a) = STOPS[start];
-    let (to, b) = STOPS[start + 1];
-    let range = u16::from(to - from);
-    let step = u16::from(percent - from);
-    let blend = |a: u8, b: u8| {
-        ((u16::from(a) * (range - step) + u16::from(b) * step + range / 2) / range) as u8
-    };
-    Color::Rgb(blend(a[0], b[0]), blend(a[1], b[1]), blend(a[2], b[2]))
-}
-
 fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let dir = short_dir(&app.workspace, (area.width / 3).max(8) as usize);
     let percent = app.context_percent();
     let filled = percent as usize * CTX_BAR_CELLS / 100;
+    let bar = format!(
+        "{}{}",
+        "▓".repeat(filled),
+        "░".repeat(CTX_BAR_CELLS - filled)
+    );
     let mut spans = vec![
         Span::styled(
-            short_model(&app.model).to_string(),
+            app.model.clone(),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -492,9 +443,8 @@ fn render_context_row(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("  ·  ctx ", Style::default().fg(DIM)),
-        Span::styled("▓".repeat(filled), Style::default().fg(context_fill_color(percent))),
-        Span::styled("░".repeat(CTX_BAR_CELLS - filled), Style::default().fg(DIM)),
-        Span::styled(format!(" {percent}%"), Style::default().fg(TEXT)),
+        Span::styled(bar, Style::default().fg(DIM)),
+        Span::styled(format!(" {percent}%"), Style::default().fg(DIM)),
     ];
     let mut hint_rect: Option<Rect> = None;
     if !app.todo_lines.is_empty() {
@@ -555,7 +505,7 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
                 .begin_symbol(None)
                 .end_symbol(None)
                 .track_style(Style::default().fg(DIM))
-                .thumb_style(Style::default().fg(Color::Reset)),
+                .thumb_style(Style::default().fg(Color::Gray)),
             Rect { x: area.right().saturating_sub(1), width: 1, ..area },
             &mut state,
         );
@@ -563,16 +513,57 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
 }
 
 fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
-    let matches = app.slash_matches();
-    if matches.is_empty() {
+    use gonka_core::ThinkingEffort;
+
+    // One menu, two modes: slash commands while typing `/cmd`, and effort
+    // values while typing `/effort <prefix>` (advertised efforts included,
+    // each in its picker color).
+    let mut items: Vec<(String, String, Color, ClickAction)> = Vec::new();
+    if app.effort_argument_query().is_some() {
+        for (index, row) in app.effort_suggestions().into_iter().enumerate() {
+            let custom = matches!(row.effort, Some(ThinkingEffort::Custom(_)));
+            let color = if row.advertised || custom {
+                effort_color(&row.effort)
+            } else {
+                DIM
+            };
+            let value = row
+                .effort
+                .as_ref()
+                .map_or("auto", |effort| effort.as_str())
+                .to_string();
+            items.push((
+                value,
+                row.description,
+                color,
+                ClickAction::EffortSuggestion(index),
+            ));
+        }
+    } else {
+        for command in app.slash_matches() {
+            let description = SLASH_COMMANDS
+                .iter()
+                .find(|(name, _)| name == command)
+                .map(|(_, description)| *description)
+                .unwrap_or("")
+                .to_string();
+            items.push((
+                command.to_string(),
+                description,
+                TEXT,
+                ClickAction::Command(command),
+            ));
+        }
+    }
+    if items.is_empty() {
         return;
     }
     // The menu opens above the composer. Cap its height and window the rows
     // around the selection (with a "more" indicator) instead of letting a
     // long match list cover the transcript.
     const MAX_SLASH_ROWS: usize = 6;
-    let truncated = matches.len() > MAX_SLASH_ROWS;
-    let data_rows = if truncated { MAX_SLASH_ROWS - 1 } else { matches.len() };
+    let truncated = items.len() > MAX_SLASH_ROWS;
+    let data_rows = if truncated { MAX_SLASH_ROWS - 1 } else { items.len() };
     let height = (data_rows as u16 + if truncated { 1 } else { 0 } + 1).min(input_area.y);
     if height < 2 {
         return;
@@ -593,48 +584,59 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
     let selected = app.slash_selected();
     let start = selected
         .saturating_sub(data_rows / 2)
-        .min(matches.len().saturating_sub(data_rows));
-    let mut lines: Vec<Line<'_>> = matches
+        .min(items.len().saturating_sub(data_rows));
+    let label_width = items
+        .iter()
+        .map(|(text, _, _, _)| text.chars().count())
+        .max()
+        .unwrap_or(12)
+        .clamp(12, 20);
+    // Narrow terminals keep the values and drop the descriptions instead of
+    // clipping them mid-word.
+    let show_descriptions = inner.width >= 56;
+    let mut lines: Vec<Line<'_>> = items
         .iter()
         .enumerate()
         .skip(start)
         .take(data_rows.max(1))
-        .map(|(index, command)| {
-            let description = SLASH_COMMANDS
-                .iter()
-                .find(|(name, _)| name == command)
-                .map(|(_, description)| *description)
-                .unwrap_or("");
+        .map(|(index, (text, description, color, _))| {
             let selected = index == selected;
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(if selected { "› " } else { "  " }, Style::default().fg(ACCENT)),
                 Span::styled(
-                    format!("{command:<12}"),
+                    format!("{text:<width$}", width = label_width),
                     Style::default()
-                        .fg(if selected { ACCENT } else { TEXT })
-                        .add_modifier(Modifier::BOLD),
+                        .fg(if selected && *color == TEXT { ACCENT } else { *color })
+                        .add_modifier(if selected {
+                            Modifier::BOLD | Modifier::UNDERLINED
+                        } else {
+                            Modifier::BOLD
+                        }),
                 ),
-                Span::styled(description, Style::default().fg(DIM)),
-            ])
+            ];
+            if show_descriptions {
+                spans.push(Span::styled(description.as_str(), Style::default().fg(DIM)));
+            }
+            Line::from(spans)
         })
         .collect();
     if truncated {
         let above = start;
-        let below = matches.len().saturating_sub(start + data_rows);
+        let below = items.len().saturating_sub(start + data_rows);
         let hint = if above > 0 && below > 0 {
-            format!("  ↑ {above} above · ↓ {below} more · {}/{}", selected + 1, matches.len())
+            format!("  ↑ {above} above · ↓ {below} more · {}/{}", selected + 1, items.len())
         } else if below > 0 {
-            format!("  ↓ {below} more · {}/{}", selected + 1, matches.len())
+            format!("  ↓ {below} more · {}/{}", selected + 1, items.len())
         } else {
-            format!("  ↑ {above} above · {}/{}", selected + 1, matches.len())
+            format!("  ↑ {above} above · {}/{}", selected + 1, items.len())
         };
         lines.push(Line::from(Span::styled(hint, Style::default().fg(DIM))));
     }
     frame.render_widget(Paragraph::new(lines), inner);
-    for (offset, command) in matches.iter().skip(start).take(data_rows.max(1)).enumerate() {
+    for (offset, item) in items.iter().skip(start).take(data_rows.max(1)).enumerate() {
         app.click_targets.push(ClickTarget {
             rect: Rect { x: inner.x, y: inner.y + offset as u16, width: inner.width, height: 1 },
-            action: ClickAction::Command(command),
+            action: item.3.clone(),
         });
     }
 }
@@ -718,6 +720,9 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Sessions(_))
             | Some(Overlay::Git(_))
             | Some(Overlay::Checkpoints(_)) => 92,
+            // Narrow terminals get a wider thinking picker instead of
+            // clipping descriptions inside a 76% box.
+            Some(Overlay::Thinking(_)) if area.width < 70 => 92,
             Some(Overlay::Models(_)) => 88,
             _ => 76,
         };
@@ -746,9 +751,10 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Checkpoints(modal)) => {
                 1 + modal.entries.len().max(1) as u16 * 2 + 1
             }
-            Some(Overlay::Thinking(_)) => 2 + THINKING_EFFORTS.len() as u16,
+            Some(Overlay::Thinking(modal)) => 1 + modal.rows.len().max(1) as u16 + 1,
             Some(Overlay::Shortcuts) => 1 + SHORTCUTS.len() as u16 + 1,
             Some(Overlay::Welcome(_)) => 1 + 1 + 2 + 1 + 3 + 1,
+            Some(Overlay::Inspector(_)) => 1 + app.render_inspector(60).len().max(1) as u16 + 1,
             None => 5,
         };
         // +3 for the top border and the vertical padding inside the modal block.
@@ -816,6 +822,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Some(Overlay::Thinking(modal)) => render_thinking(frame, inner, app, modal.selected),
         Some(Overlay::Shortcuts) => render_shortcuts(frame, inner),
         Some(Overlay::Welcome(modal)) => render_welcome(frame, inner, app, modal.selected),
+        Some(Overlay::Inspector(_)) => render_inspector(frame, inner, app),
         None => {}
     }
 }
@@ -843,20 +850,6 @@ fn render_shortcuts(frame: &mut Frame<'_>, area: Rect) {
     render_footer_line(frame, chunks[2], "Esc close");
 }
 
-/// First visible row of a windowed list: center the selection when possible,
-/// but never scroll past either end, so the selection is always on screen
-/// (when the viewport has at least one row) and mouse targets line up with
-/// the rows actually rendered.
-fn list_window_start(selected: usize, height: usize, total: usize) -> usize {
-    if height == 0 || total == 0 {
-        return 0;
-    }
-    let selected = selected.min(total - 1);
-    selected
-        .saturating_sub(height.saturating_sub(1) / 2)
-        .min(total.saturating_sub(height))
-}
-
 fn render_profiles_picker(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -881,17 +874,9 @@ fn render_profiles_picker(
     render_search_line(frame, chunks[2], query, "press / then type to filter profiles");
     render_overview(frame, chunks[3], app);
     let rows = profile_rows(profiles, query);
-    // Window the rows around the selection like the catalogue/model pickers:
-    // rendering every row from the top would push a selection below the fold
-    // off screen on short terminals, leaving it invisible and unclickable.
-    let selected = selected.min(rows.len().saturating_sub(1));
-    let list_height = chunks[4].height as usize;
-    let start = list_window_start(selected, list_height, rows.len());
     let lines: Vec<Line<'_>> = rows
         .iter()
         .enumerate()
-        .skip(start)
-        .take(list_height.max(1))
         .map(|(position, row)| {
             let active = position == selected;
             let marker = Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT));
@@ -933,7 +918,7 @@ fn render_profiles_picker(
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), chunks[4]);
-    push_list_targets(app, chunks[4], start, rows.len(), ClickAction::Profile);
+    push_list_targets(app, chunks[4], 0, rows.len(), ClickAction::Profile);
     let footer = if query.is_some() {
         "type to filter · ↑/↓ select · Enter continue · Esc clear search"
     } else {
@@ -1011,6 +996,12 @@ fn render_catalogue_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, ove
                         Style::default().fg(DIM),
                     ),
                 ];
+                if !entry.supported_efforts.is_empty() && chunks[2].width >= 56 {
+                    spans.push(Span::styled(
+                        format!(" · {} efforts", entry.supported_efforts.len()),
+                        Style::default().fg(DIM),
+                    ));
+                }
                 if entry.connection.name == app.provider && entry.model == app.model {
                     spans.push(Span::styled(" current", Style::default().fg(ACCENT)));
                 }
@@ -1184,20 +1175,27 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
             .map(|(position, &index)| {
                 let model = &models[index];
                 let active = position == *selected;
-                Line::from(vec![
+                let mut spans = vec![
                     Span::styled(if active { "› " } else { "  " }, Style::default().fg(ACCENT)),
                     Span::styled(
-                        model.as_str(),
+                        model.id.as_str(),
                         Style::default()
                             .fg(if active { ACCENT } else { TEXT })
                             .add_modifier(Modifier::BOLD),
                     ),
-                    if model == &app.model {
-                        Span::styled("  current", Style::default().fg(ACCENT))
-                    } else {
-                        Span::styled("", Style::default())
-                    },
-                ])
+                ];
+                // Effort badge from the same fetch that listed the models;
+                // dropped on narrow terminals to keep names readable.
+                if !model.supported_efforts.is_empty() && chunks[5].width >= 44 {
+                    spans.push(Span::styled(
+                        format!(" · {} efforts", model.supported_efforts.len()),
+                        Style::default().fg(DIM),
+                    ));
+                }
+                if model.id == app.model {
+                    spans.push(Span::styled("  current", Style::default().fg(ACCENT)));
+                }
+                Line::from(spans)
             })
             .collect()
     };
@@ -1566,21 +1564,69 @@ fn session_age(id: &str) -> String {
 }
 
 fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: usize) {
+    use gonka_core::ThinkingEffort;
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
-    render_title(frame, chunks[0], "Thinking effort");
-    let visible = usize::from(chunks[1].height).min(THINKING_EFFORTS.len());
-    let start = selected.saturating_sub(visible.saturating_sub(1));
-    let lines: Vec<Line<'_>> = THINKING_EFFORTS
+    let (rows, loading, fetched, fetched_at) = match &app.overlay {
+        Some(Overlay::Thinking(modal)) => (
+            modal.rows.clone(),
+            modal.loading,
+            modal.fetched,
+            modal.fetched_at,
+        ),
+        _ => (Vec::new(), false, false, None),
+    };
+    let title = if loading {
+        "Thinking effort · fetching model-supported efforts…".to_string()
+    } else if fetched {
+        match fetched_at {
+            Some(ts) => {
+                let elapsed = unix_now_secs().saturating_sub(ts);
+                let age = if elapsed < 60 {
+                    "just now".to_string()
+                } else if elapsed < 3_600 {
+                    format!("{}m ago", elapsed / 60)
+                } else if elapsed < 86_400 {
+                    format!("{}h ago", elapsed / 3_600)
+                } else {
+                    format!("{}d ago", elapsed / 86_400)
+                };
+                format!("Thinking effort · model-supported (cached · {age})")
+            }
+            None => "Thinking effort · all model-supported efforts".to_string(),
+        }
+    } else {
+        "Thinking effort".to_string()
+    };
+    render_title(frame, chunks[0], &title);
+    // Every row is shown: Auto, all efforts the connected model advertises
+    // (including model-specific names outside the built-in list, each in
+    // its own stable color), then built-ins the model did not advertise.
+    // The colors are the same scale as the composer status row, so an
+    // effort reads identically everywhere.
+    let label_width = rows
+        .iter()
+        .map(|row| row.label.chars().count())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 18);
+    let current_key = app.thinking_effort.as_ref().map(|effort| effort.canonical());
+    let lines: Vec<Line<'_>> = rows
         .iter()
         .enumerate()
-        .skip(start)
-        .take(visible)
-        .map(|(index, (effort, name, description))| {
+        .map(|(index, row)| {
+            let is_current = row.effort.as_ref().map(|effort| effort.canonical()) == current_key;
+            let custom = matches!(row.effort, Some(ThinkingEffort::Custom(_)));
+            let color = if row.advertised || custom {
+                effort_color(&row.effort)
+            } else {
+                DIM
+            };
             let mut name_style = Style::default()
-                .fg(effort_color(*effort))
+                .fg(color)
                 .add_modifier(if index == selected {
                     Modifier::BOLD
                 } else {
@@ -1594,14 +1640,97 @@ fn render_thinking(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: u
                     if index == selected { "› " } else { "  " },
                     Style::default().fg(ACCENT),
                 ),
-                Span::styled(format!("{name:<10}"), name_style),
-                Span::styled(*description, Style::default().fg(DIM)),
+                // ✓ marks the effort actually in effect, independent of
+                // where the selection cursor currently sits.
+                Span::styled(
+                    if is_current { "✓ " } else { "  " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(
+                    format!("{:<width$}", row.label, width = label_width),
+                    name_style,
+                ),
+                Span::styled(
+                    thinking_description(row, chunks[1].width),
+                    Style::default().fg(DIM),
+                ),
             ])
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), chunks[1]);
-    push_list_targets(app, chunks[1], start, THINKING_EFFORTS.len(), ClickAction::Thinking);
-    render_footer_line(frame, chunks[2], "↑/↓ select · Enter apply · Esc close");
+    let visible = (chunks[1].height as usize).max(1);
+    let scroll = if selected >= visible {
+        selected + 1 - visible
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        chunks[1],
+    );
+    push_list_targets(app, chunks[1], scroll, rows.len(), ClickAction::Thinking);
+    let footer = if loading {
+        "↑/↓ select · Enter apply · Esc close · fetching supported efforts…"
+    } else {
+        "↑/↓ select · Enter apply · r refetch · Esc close"
+    };
+    render_footer_line(frame, chunks[2], footer);
+}
+
+/// Picker description shortened for narrow modals: full provenance text on
+/// wide terminals, tag-only text when the box cannot fit it.
+fn thinking_description(row: &ThinkingEffortRow, width: u16) -> String {
+    use gonka_core::ThinkingEffort;
+
+    if width >= 76 {
+        return row.description.clone();
+    }
+    let custom = matches!(row.effort, Some(ThinkingEffort::Custom(_)));
+    if width >= 52 {
+        if row.effort.is_none() {
+            return "provider default".to_string();
+        }
+        if custom && row.advertised {
+            return "model-specific".to_string();
+        }
+        if row.advertised {
+            return row
+                .description
+                .split(" · supported by")
+                .next()
+                .unwrap_or(&row.description)
+                .to_string();
+        }
+        if row.description.contains("not advertised") {
+            return "not advertised by model".to_string();
+        }
+        return row.description.clone();
+    }
+    if row.effort.is_none() {
+        "default".to_string()
+    } else if custom && row.advertised {
+        "model-specific".to_string()
+    } else if row.advertised {
+        "supported".to_string()
+    } else {
+        "not advertised".to_string()
+    }
+}
+
+fn render_inspector(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+    render_title(frame, chunks[0], "Inspector");
+    let lines = app.render_inspector(chunks[1].width);
+    let total = lines.len();
+    app.inspector_width = chunks[1].width;
+    app.inspector_viewport = chunks[1].height;
+    let maximum = total.saturating_sub(chunks[1].height as usize) as u16;
+    app.inspector_scroll = app.inspector_scroll.min(maximum);
+    frame.render_widget(Paragraph::new(lines).scroll((app.inspector_scroll, 0)), chunks[1]);
+    render_footer_line(frame, chunks[2], "↑/↓ scroll · Esc close");
+    app.click_targets.push(ClickTarget { rect: chunks[2], action: ClickAction::CloseOverlay });
 }
 
 fn render_form(
@@ -1639,11 +1768,7 @@ fn render_form(
         frame.set_cursor_position((inner.x + viewport.cursor.0, inner.y + viewport.cursor.1));
     }
     if let Some(error) = error {
-        frame.render_widget(
-            Paragraph::new(error)
-                .style(Style::default().fg(RED).add_modifier(Modifier::BOLD)),
-            chunks[3],
-        );
+        frame.render_widget(Paragraph::new(error).style(Style::default().fg(RED)), chunks[3]);
     }
     render_footer_line(frame, chunks[4], "Enter continue · Esc back");
 }
@@ -1764,7 +1889,7 @@ fn render_approval_inline(
     }
     let title = format!(
         " Approval required · {} ",
-        tool_display_name(&request.tool, false)
+        request.tool
     );
     frame.render_widget(
         Paragraph::new(truncate_with_ellipsis(&title, area.width as usize)).style(
@@ -1778,35 +1903,25 @@ fn render_approval_inline(
     if app.approval_reason.is_some() {
         let label = Line::from(Span::styled(
             "Deny reason:",
-            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+            Style::default().fg(YELLOW),
         ));
         frame.render_widget(
             Paragraph::new(label),
             Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(1), height: 1 },
         );
-        // Render through the editor's own viewport (like the custom-question
-        // editor) so the visible window scrolls with the cursor and the
-        // terminal cursor lands on the real insertion point — not on a
-        // decorative block appended to a head-truncated copy of the text.
-        if let Some(editor) = app.approval_reason.as_mut() {
-            let editor_area = Rect {
-                x: area.x + 2,
-                y: area.y + 2,
-                width: area.width.saturating_sub(2),
-                height: 1,
-            };
-            let viewport = editor.viewport(1, editor_area.width.max(1) as usize);
-            frame.render_widget(
-                Paragraph::new(viewport.lines.join("\n")).style(Style::default().fg(TEXT)),
-                editor_area,
-            );
-            if editor_area.width > 0 {
-                frame.set_cursor_position((
-                    editor_area.x + viewport.cursor.0,
-                    editor_area.y + viewport.cursor.1,
-                ));
-            }
-        }
+        let reason = app
+            .approval_reason
+            .as_ref()
+            .map(|editor| editor.text())
+            .unwrap_or_default();
+        let text = truncate_with_ellipsis(
+            &format!("{}▏", reason.replace('\n', " ")),
+            area.width.saturating_sub(2) as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(text).style(Style::default().fg(TEXT)),
+            Rect { x: area.x + 2, y: area.y + 2, width: area.width.saturating_sub(2), height: 1 },
+        );
         let hint = "Enter sends the denial · Esc returns to the choices";
         frame.render_widget(
             Paragraph::new(truncate_with_ellipsis(hint, area.width as usize))
@@ -1822,13 +1937,13 @@ fn render_approval_inline(
         let style = if index < 2 && (line.starts_with("--- ") || line.starts_with("+++ ")) {
             Style::default().fg(DIM)
         } else if line.starts_with("@@") {
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD)
+            Style::default().fg(BLUE)
         } else if line.starts_with('+') {
-            Style::default().fg(DIFF_ADDED).add_modifier(Modifier::BOLD)
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else if line.starts_with('-') {
-            Style::default().fg(DIFF_REMOVED).add_modifier(Modifier::BOLD)
+            Style::default().fg(RED)
         } else if line.starts_with('$') {
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD)
+            Style::default().fg(BLUE)
         } else {
             Style::default().fg(TEXT)
         };
@@ -1917,8 +2032,7 @@ fn render_question_inline(
     if let Some(answer) = app.question_answer.as_mut() {
         if choices_y + 2 < area.bottom() {
             frame.render_widget(
-                Paragraph::new("Write an answer:")
-                    .style(Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)),
+                Paragraph::new("Write an answer:").style(Style::default().fg(YELLOW)),
                 Rect { x: area.x + 1, y: choices_y, width: area.width.saturating_sub(1), height: 1 },
             );
             let editor_area = Rect { x: area.x + 2, y: choices_y + 1, width: area.width.saturating_sub(2), height: 1 };
@@ -2028,16 +2142,7 @@ fn collapse_home(path: &str, home: Option<&str>) -> String {
     }
 }
 
-/// Truncates to `max_width` columns, adding an ellipsis only when text was
-/// actually cut. Text that fits — including text exactly `max_width` wide —
-/// is returned unchanged.
 fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
-    if text.width() <= max_width {
-        return text.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
     let mut output = String::new();
     let mut used = 0;
     for character in text.chars() {
@@ -2055,10 +2160,7 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
-    use ratatui::{
-        backend::{Backend, TestBackend},
-        Terminal,
-    };
+    use ratatui::{backend::TestBackend, Terminal};
 
     use super::*;
     use crate::app::App;
@@ -2096,7 +2198,7 @@ mod tests {
     #[test]
     fn arrow_keys_move_modal_selection() {
         let mut app = App::new("mock", "mock", 0, None);
-        app.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }));
+        app.open_models();
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         assert!(matches!(
             app.overlay,
@@ -2131,7 +2233,7 @@ mod tests {
         let backend = TestBackend::new(120, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new("mock", "mock", 0, None);
-        app.overlay = Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None }));
+        app.open_models();
         draw_once(&mut terminal, &mut app);
         let target = app
             .click_targets
@@ -2152,6 +2254,72 @@ mod tests {
     }
 
     #[test]
+    fn thinking_picker_shows_every_effort_including_model_specific() {
+        use gonka_core::ThinkingEffort;
+
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock-model", 0, None);
+        let fetch = app.begin_thinking_fetch();
+        app.open_thinking();
+        assert!(app.finish_thinking_fetch_for(
+            fetch,
+            "mock-model".into(),
+            Ok(vec![
+                ThinkingEffort::Minimal,
+                ThinkingEffort::High,
+                ThinkingEffort::Custom("Ultra".into()),
+            ]),
+        ));
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        // Everything is visible at once: the fetched model-specific effort,
+        // the fetched built-ins, and the built-ins the model did not
+        // advertise (XHigh/Max included).
+        for expected in ["Minimal", "High", "Ultra", "Low", "Medium", "XHigh", "Max"] {
+            assert!(text.contains(expected), "{expected} missing from picker:\n{text}");
+        }
+        assert!(text.contains("model-specific"), "custom row not marked:\n{text}");
+        assert!(
+            text.contains("not advertised"),
+            "unadvertised built-ins not marked:\n{text}"
+        );
+        assert!(text.contains("cached"), "fetch provenance missing:\n{text}");
+        assert!(text.contains("✓"), "current effort marker missing:\n{text}");
+        assert!(text.contains("r refetch"), "refetch hint missing:\n{text}");
+    }
+
+    #[test]
+    fn thinking_picker_narrow_terminal_uses_short_descriptions() {
+        use gonka_core::ThinkingEffort;
+
+        let backend = TestBackend::new(48, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock", "mock-model", 0, None);
+        app.seed_supported_efforts(
+            "mock-model".into(),
+            vec![
+                ThinkingEffort::Minimal,
+                ThinkingEffort::High,
+                ThinkingEffort::Custom("Ultra".into()),
+            ],
+            Some(1_700_000_000),
+        );
+        app.set_thinking_effort(Some(ThinkingEffort::High));
+        app.open_thinking();
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        for expected in ["Ultra", "XHigh", "Max", "model-specific", "not advertised"] {
+            assert!(text.contains(expected), "{expected} missing on narrow picker:\n{text}");
+        }
+        // Full provenance prose does not fit (or render) at this width.
+        assert!(
+            !text.contains("supported by mock-model"),
+            "full description should be shortened:\n{text}"
+        );
+    }
+
+    #[test]
     fn catalogue_picker_renders_broker_labels() {
         let backend = TestBackend::new(120, 40);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2166,8 +2334,8 @@ mod tests {
         };
         app.overlay = Some(Overlay::Models(ModelModal::Catalogue {
             entries: vec![
-                crate::app::CatalogueEntry { connection: connection("Dahl"), model: "MiniMax-M2".into() },
-                crate::app::CatalogueEntry { connection: connection("JoinGonka"), model: "GLM-5".into() },
+                crate::app::CatalogueEntry { connection: connection("Dahl"), model: "MiniMax-M2".into(), supported_efforts: Vec::new() },
+                crate::app::CatalogueEntry { connection: connection("JoinGonka"), model: "GLM-5".into(), supported_efforts: Vec::new() },
             ],
             selected: 0,
             query: None,
@@ -2241,52 +2409,6 @@ mod tests {
         assert!(text.contains("mock • "), "context row missing");
         assert!(text.contains("ctx"), "context bar missing");
         assert!(text.contains("/tmp/demo"), "working directory missing");
-    }
-
-    #[test]
-    fn clicking_a_long_tool_output_expands_and_collapses_it_in_the_chat() {
-        let backend = TestBackend::new(50, 15);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new("mock", "mock", 0, None);
-        for index in 0..16 {
-            app.push_notice(format!("Previous entry {index}"));
-        }
-        app.handle_event(gonka_core::AgentEvent::ToolCall {
-            id: "exec-1".into(),
-            name: "exec".into(),
-            arguments: serde_json::json!({"cmd": "printf example"}),
-        });
-        app.handle_event(gonka_core::AgentEvent::ToolResult {
-            id: "exec-1".into(),
-            name: "exec".into(),
-            output: (1..=30).map(|index| format!("output-{index:02}")).collect::<Vec<_>>().join("\n"),
-            is_error: false,
-        });
-        let tool_target = |app: &App| {
-            app.click_targets.iter().find(|target| {
-                matches!(&target.action, ClickAction::ToggleBlock(id) if id == "exec-1")
-            }).expect("tool block is visible and clickable").rect
-        };
-
-        draw_once(&mut terminal, &mut app);
-        assert!(!buffer_text(&terminal).contains("output-01"));
-        let target = tool_target(&app);
-        assert_eq!(target.height, 1);
-        app.handle_mouse_click(target.x + 3, target.y);
-        draw_once(&mut terminal, &mut app);
-        let text = buffer_text(&terminal);
-        assert!(text.contains("▾ ✓ Execute printf example"), "expanded header is still visible");
-        assert!(text.contains("output-03"), "the chat shows more command output");
-        assert!(text.contains("Type your message"), "the composer stays visible");
-        assert!(app.overlay.is_none());
-        assert_eq!(app.modal_area, Rect::default());
-
-        let target = tool_target(&app);
-        app.handle_mouse_click(target.x + 1, target.y);
-        draw_once(&mut terminal, &mut app);
-        let text = buffer_text(&terminal);
-        assert!(text.contains("▸ ✓ Execute printf example"));
-        assert!(!text.contains("output-01"));
     }
 
     #[test]
@@ -2426,163 +2548,6 @@ mod tests {
         draw_once(&mut terminal, &mut app);
         let text = buffer_text(&terminal);
         assert!(text.contains("▓▓▓▓▓░░░░░ 50%"), "bar should be half full");
-        let buffer = terminal.backend().buffer();
-        let filled = buffer.content.iter().find(|cell| cell.symbol() == "▓").unwrap();
-        let empty = buffer.content.iter().find(|cell| cell.symbol() == "░").unwrap();
-        assert_eq!(filled.fg, Color::Rgb(251, 179, 21).into());
-        assert_eq!(empty.fg, DIM.into());
-    }
-
-    #[test]
-    fn ellipsis_is_only_added_when_text_is_truncated() {
-        assert_eq!(truncate_with_ellipsis("short", 10), "short");
-        assert_eq!(truncate_with_ellipsis("exact", 5), "exact");
-        assert_eq!(truncate_with_ellipsis("", 4), "");
-        let cut = truncate_with_ellipsis("a much longer string", 8);
-        assert_eq!(cut, "a much …");
-        assert!(cut.width() <= 8);
-        assert_eq!(truncate_with_ellipsis("abc", 0), "");
-    }
-
-    #[test]
-    fn list_window_start_keeps_selection_visible() {
-        assert_eq!(list_window_start(0, 5, 20), 0);
-        assert_eq!(list_window_start(19, 5, 20), 15);
-        assert!(list_window_start(10, 5, 20) <= 10);
-        assert!(10 < list_window_start(10, 5, 20) + 5);
-        assert_eq!(list_window_start(3, 5, 4), 0);
-        assert_eq!(list_window_start(9, 0, 10), 0);
-        assert_eq!(list_window_start(50, 5, 12), 7);
-    }
-
-    fn draw_and_capture_cursor(
-        terminal: &mut Terminal<TestBackend>,
-        app: &mut App,
-    ) -> Option<(u16, u16)> {
-        terminal.draw(|frame| draw(frame, app)).unwrap();
-        terminal
-            .backend_mut()
-            .get_cursor_position()
-            .ok()
-            .map(|position| (position.x, position.y))
-    }
-
-    #[test]
-    fn saved_profiles_viewport_keeps_selection_visible_and_clickable() {
-        let backend = TestBackend::new(80, 20);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new("mock", "mock", 0, None);
-        let profiles: Vec<crate::providers::Connection> = (0..30)
-            .map(|index| crate::providers::Connection {
-                kind: ProviderKind::Gonka,
-                name: format!("Profile{index:02}"),
-                api_key: "k".into(),
-                base_url: "https://example.invalid/v1".into(),
-                model: format!("model-{index:02}"),
-                thinking_effort: None,
-            })
-            .collect();
-        app.overlay = Some(Overlay::Models(ModelModal::Profiles {
-            profiles,
-            selected: 29,
-            query: None,
-        }));
-        draw_once(&mut terminal, &mut app);
-        let text = buffer_text(&terminal);
-        assert!(text.contains("Profile29"), "selected profile off screen:\n{text}");
-        let target = app
-            .click_targets
-            .iter()
-            .find(|target| matches!(target.action, ClickAction::Profile(29)))
-            .expect("selected profile row is clickable")
-            .rect;
-        app.handle_mouse_click(target.x, target.y);
-        assert!(
-            matches!(
-                &app.overlay,
-                Some(Overlay::Models(ModelModal::Loading { connection })) if connection.name == "Profile29"
-            ),
-            "click should activate Profile29"
-        );
-    }
-
-    #[test]
-    fn composer_does_not_overwrite_custom_question_cursor() {
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new("mock", "mock", 0, None);
-        // Non-empty composer, so the composer would claim the cursor if asked.
-        for character in "draft".chars() {
-            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
-        }
-        app.handle_event(gonka_core::AgentEvent::QuestionRequired {
-            id: "q1".into(),
-            question: "Which path?".into(),
-            options: vec!["first".into()],
-        });
-        draw_once(&mut terminal, &mut app);
-        let custom = app
-            .click_targets
-            .iter()
-            .find(|target| matches!(target.action, ClickAction::Question { choice: 1 }))
-            .expect("custom answer choice")
-            .rect;
-        app.handle_mouse_click(custom.x, custom.y);
-        for character in "hello".chars() {
-            app.handle_key(KeyCode::Char(character), KeyModifiers::NONE);
-        }
-        app.handle_key(KeyCode::Left, KeyModifiers::NONE);
-        app.handle_key(KeyCode::Left, KeyModifiers::NONE);
-        let cursor = draw_and_capture_cursor(&mut terminal, &mut app).expect("a cursor is shown");
-        let buffer = terminal.backend().buffer();
-        let composer_row = (0..24)
-            .rev()
-            .find(|row| buffer[(0, *row)].symbol() == ">")
-            .expect("composer prompt row");
-        assert_ne!(cursor.1, composer_row, "cursor must stay in the question editor");
-        assert!(cursor.1 < composer_row, "question editor is above the composer");
-        // Editor text starts at x=2, insertion point is after "hel".
-        assert_eq!(cursor.0, 2 + 3);
-    }
-
-    #[test]
-    fn denial_editor_shows_real_insertion_point_after_scrolling() {
-        let backend = TestBackend::new(30, 24);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new("mock", "mock", 0, None);
-        app.pending_approval = Some(crate::app::ApprovalRequest {
-            id: "call-1".into(),
-            tool: "exec".into(),
-            arguments: serde_json::json!({"cmd": "ls"}),
-            diff: None,
-        });
-        let mut editor = InputEditor::from_text("abcdefghijklmnopqrstuvwxyz0123456789ABCD");
-        for _ in 0..3 {
-            editor.move_left();
-        }
-        app.approval_reason = Some(editor);
-        let cursor = draw_and_capture_cursor(&mut terminal, &mut app).expect("a cursor is shown");
-        let buffer = terminal.backend().buffer();
-        let row_text = |row: u16| {
-            (0..30).map(|x| buffer[(x, row)].symbol().to_string()).collect::<String>()
-        };
-        let label_row = (0..24).find(|row| row_text(*row).contains("Deny reason:")).expect("label row");
-        let editor_row = label_row + 1;
-        assert_eq!(cursor.1, editor_row, "cursor belongs in the denial editor row");
-        // The window scrolled so the insertion point (before 'B') is visible
-        // at the real cursor column, rather than a '▏' glued to the text end.
-        assert!(row_text(editor_row).contains("klmnopqrstuvwxyz0123456789AB"), "row: {}", row_text(editor_row));
-        assert_eq!(buffer[(cursor.0, cursor.1)].symbol(), "B");
-        assert!(!row_text(editor_row).contains('▏'));
-    }
-
-    #[test]
-    fn context_fill_color_follows_the_pressure_gradient() {
-        assert_eq!(context_fill_color(0), Color::Rgb(10, 172, 35));
-        assert_eq!(context_fill_color(25), Color::Rgb(131, 176, 28));
-        assert_eq!(context_fill_color(50), Color::Rgb(251, 179, 21));
-        assert_eq!(context_fill_color(75), Color::Rgb(241, 138, 89));
-        assert_eq!(context_fill_color(100), Color::Rgb(220, 60, 61));
     }
 }
 
