@@ -83,6 +83,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
+    ("/mcp", "Manage MCP connections"),
+    ("/mcps", "Manage MCP connections"),
     ("/disconnect", "Remove the saved provider connection"),
     ("/update", "Check for and install the latest Gonka Code release"),
     ("/thinking", "Select thinking effort"),
@@ -184,6 +186,7 @@ pub struct ClickTarget {
 
 #[derive(Debug, Clone)]
 pub enum ClickAction {
+    McpRow(usize),
     ToggleBlock(String),
     Command(&'static str),
     Provider(usize),
@@ -235,6 +238,7 @@ pub struct ChatViewport {
 
 #[derive(Debug, Clone)]
 pub enum Overlay {
+    Mcp(McpModal),
     Models(ModelModal),
     Sessions(SessionsModal),
     Thinking(ThinkingModal),
@@ -247,6 +251,13 @@ pub enum Overlay {
     /// Session/provider/context summary (`/inspector` or Alt+I). Scroll
     /// state lives on the App (`inspector_scroll`), like the chat scroll.
     Inspector,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpModal {
+    pub rows: Vec<gonka_core::mcp::ServerRow>,
+    pub selected: usize,
+    pub input: Option<InputEditor>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +402,9 @@ pub struct CheckpointsModal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
+    AddMcp(String),
+    ConnectMcp(String),
+    OpenMcpLogin(String),
     Submit(String),
     Quit,
     Cancel,
@@ -1946,6 +1960,25 @@ impl App {
         }));
     }
 
+    pub fn open_mcp(&mut self, rows: Vec<gonka_core::mcp::ServerRow>, add: bool) {
+        self.overlay = Some(Overlay::Mcp(McpModal {
+            rows,
+            selected: 0,
+            input: add.then(InputEditor::default),
+        }));
+    }
+
+    pub fn update_mcp_rows(&mut self, rows: Vec<gonka_core::mcp::ServerRow>, login: Option<&str>) {
+        if let Some(Overlay::Mcp(modal)) = &mut self.overlay {
+            let previous = modal.selected.checked_sub(1).and_then(|index| modal.rows.get(index));
+            modal.selected = rows.iter().position(|row| {
+                login.is_some_and(|link| row.login_url.as_deref() == Some(link))
+                    || (login.is_none() && previous.is_some_and(|old| old.url == row.url))
+            }).map_or(0, |index| index + 1);
+            modal.rows = rows;
+        }
+    }
+
     pub fn open_welcome(&mut self) {
         self.overlay = Some(Overlay::Welcome(WelcomeModal { selected: 0 }));
     }
@@ -2426,7 +2459,8 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         if let Some(overlay) = &mut self.overlay {
             match overlay {
-                Overlay::Models(ModelModal::ProviderName { input, .. }) => {
+                Overlay::Mcp(McpModal { input: Some(input), .. })
+                | Overlay::Models(ModelModal::ProviderName { input, .. }) => {
                     for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
                         input.insert(character);
                     }
@@ -2547,6 +2581,12 @@ impl App {
             ClickAction::CloseOverlay => {
                 self.overlay = None;
                 Action::None
+            }
+            ClickAction::McpRow(index) => {
+                if let Some(Overlay::Mcp(modal)) = &mut self.overlay {
+                    modal.selected = index.min(modal.rows.len());
+                }
+                self.activate_overlay(KeyCode::Enter)
             }
             ClickAction::Command(command) => Action::Submit(command.to_string()),
             ClickAction::EffortSuggestion(index) => self.apply_effort_suggestion(index, true),
@@ -2677,6 +2717,7 @@ impl App {
             }
         };
         match overlay {
+            Overlay::Mcp(modal) if modal.input.is_none() => step(&mut modal.selected, modal.rows.len() + 1),
             Overlay::Models(ModelModal::Providers { selected, query }) => {
                 step(selected, provider_filter(query.as_deref()).len());
             }
@@ -3158,6 +3199,40 @@ impl App {
             return (Some(overlay), Action::None);
         }
         match overlay {
+            Overlay::Mcp(mut modal) => {
+                let mut action = Action::None;
+                if let Some(input) = &mut modal.input {
+                    match code {
+                        KeyCode::Esc => modal.input = None,
+                        KeyCode::Enter if !input.text().trim().is_empty() => {
+                            action = Action::AddMcp(input.take());
+                            modal.input = None;
+                        }
+                        _ => { Self::edit_form_input(input, code, modifiers); }
+                    }
+                } else {
+                    let selected = modal.selected.checked_sub(1).and_then(|index| modal.rows.get(index));
+                    match code {
+                        KeyCode::Esc => return (None, Action::None),
+                        KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                        KeyCode::Down => modal.selected = (modal.selected + 1).min(modal.rows.len()),
+                        KeyCode::Enter => match selected {
+                            None => modal.input = Some(InputEditor::default()),
+                            Some(row) => action = match &row.login_url {
+                                Some(url) => Action::OpenMcpLogin(url.clone()),
+                                None => Action::ConnectMcp(row.url.clone()),
+                            },
+                        },
+                        KeyCode::Char('c' | 'C') => {
+                            if let Some(link) = selected.and_then(|row| row.login_url.clone()) {
+                                self.pending_copy = Some(link);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (Some(Overlay::Mcp(modal)), action)
+            }
             Overlay::Shortcuts => match code {
                 KeyCode::Esc => (None, Action::None),
                 _ => (Some(Overlay::Shortcuts), Action::None),
@@ -4995,6 +5070,9 @@ pub fn tool_display_name(name: &str, completed: bool) -> Cow<'static, str> {
         "patch_file" if completed => "Edited",
         "patch_file" => "Edit",
         "grep" => "Search",
+        "web_search" => "Web Search",
+        "web_fetch" => "Fetch",
+        "mcp_login" => "MCP Sign-in",
         "glob" => "Find Files",
         "git_status" => "Git Status",
         "git_diff" => "Git Diff",
@@ -5005,6 +5083,10 @@ pub fn tool_display_name(name: &str, completed: bool) -> Cow<'static, str> {
         "spawn_agent" => "Run Agent",
         "spawn_agents" => "Run Agents",
         "tool" | "" => "Tool",
+        remote if remote.starts_with("mcp__") => {
+            let label = remote[5..].rsplit_once('_').map_or(&remote[5..], |(label, _)| label);
+            return Cow::Owned(format!("MCP {}", label.replace('_', " ")));
+        }
         other => {
             let title = other
                 .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
@@ -5029,6 +5111,8 @@ fn tool_subject(tool: &ToolBlock) -> Option<&str> {
         }
         "exec" => string_argument(args, "cmd").or_else(|| string_argument(args, "command")),
         "grep" | "glob" => string_argument(args, "pattern"),
+        "web_search" => string_argument(args, "query"),
+        "web_fetch" | "mcp_login" => string_argument(args, "url"),
         "use_skill" | "spawn_agent" => string_argument(args, "name"),
         _ => None,
     }
@@ -5043,10 +5127,14 @@ fn tool_heading(tool: &ToolBlock, expanded: bool) -> String {
         let mut rows = subject.lines();
         if let Some(line) = rows.next() {
             let clean: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let subject = if rows.next().is_some() { format!("{clean}…") } else { clean };
             title.push(' ');
-            title.push_str(&truncate_width(&clean, 96));
-            if rows.next().is_some() && !title.ends_with('…') {
-                title.push('…');
+            if tool.name == "web_search" {
+                title.push('"');
+            }
+            title.push_str(&truncate_width(&subject, 96));
+            if tool.name == "web_search" {
+                title.push('"');
             }
         }
     }
@@ -5755,6 +5843,45 @@ mod tests {
         assert!(lines
             .iter()
             .any(|line| line_text(line).contains("✓ Execute ls · 1.2s")));
+    }
+
+    #[test]
+    fn mcp_picker_accepts_a_url_and_opens_or_copies_the_login_link() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_mcp(Vec::new(), false);
+        assert_eq!(app.handle_key(KeyCode::Enter, KeyModifiers::NONE), Action::None);
+        app.handle_paste("https://example.com/mcp\n");
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::AddMcp("https://example.com/mcp".into())
+        );
+        let login = "https://example.com/authorize?state=example";
+        app.update_mcp_rows(vec![gonka_core::mcp::ServerRow {
+            url: "https://example.com/mcp".into(),
+            status: "Waiting for browser sign-in".into(),
+            login_url: Some(login.into()),
+        }], Some(login));
+        assert_eq!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::OpenMcpLogin(login.into())
+        );
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE);
+        assert_eq!(app.take_pending_copy().as_deref(), Some(login));
+    }
+
+    #[test]
+    fn web_tool_activity_shows_the_query_and_address() {
+        let mut app = App::new("mock", "mock", 0, None);
+        for (id, name, arguments) in [
+            ("s", "web_search", json!({"query": "Rust official docs"})),
+            ("f", "web_fetch", json!({"url": "https://doc.rust-lang.org/book/"})),
+        ] {
+            app.handle_event(AgentEvent::ToolCall { id: id.into(), name: name.into(), arguments });
+        }
+        assert_eq!(
+            render_text(&app, 80),
+            "▸ ⏳ Web Search \"Rust official docs\"\n▸ ⏳ Fetch https://doc.rust-lang.org/book/"
+        );
     }
 
     #[test]

@@ -116,6 +116,15 @@ pub enum Decision {
 /// Evaluates a tool call: destructive filter first, then the mode policy.
 /// `read_lines` (and any future read-only tool) is always allowed.
 pub async fn decide(mode: PermissionMode, tool: &str, arguments: &Value) -> Decision {
+    if tool == "mcp_login" || tool.starts_with("mcp__") {
+        return if mode.is_plan() {
+            Decision::Reject("MCP calls are unavailable in read-only plan mode".into())
+        } else if tool == "mcp_login" || mode == PermissionMode::Yolo {
+            Decision::Allow
+        } else {
+            Decision::AskUser
+        };
+    }
     if tool != "patch_file" && tool != "create_file" && tool != "exec" {
         return Decision::Allow;
     }

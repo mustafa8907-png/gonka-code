@@ -363,8 +363,10 @@ dependencies = [
 name = "gonka-core"
 version = "0.2.4"
 dependencies = [
+ "base64",
  "futures-util",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

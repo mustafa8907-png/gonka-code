@@ -85,6 +85,7 @@ impl Default for Pricing {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub workspace: PathBuf,
+    pub mcp: Option<crate::mcp::McpManager>,
     /// How much the agent may do before it has to ask. The destructive
     /// filter applies in every mode.
     pub mode: PermissionMode,
@@ -109,6 +110,7 @@ impl AgentConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            mcp: None,
             mode: PermissionMode::default(),
             max_steps: DEFAULT_MAX_STEPS,
             llm_retries: DEFAULT_LLM_RETRIES,
@@ -154,7 +156,8 @@ impl Agent {
         let skills = SkillRegistry::discover(&config.workspace);
         let tools = ToolRegistry::new(&config.workspace)
             .map_err(AgentError::Config)?
-            .with_skill_summary(skills.summary());
+            .with_skill_summary(skills.summary())
+            .with_mcp(config.mcp.clone());
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(config.mode.code()));
         Ok(Self {
             provider,
@@ -657,6 +660,11 @@ impl Agent {
             pruner.prune(messages);
             let mode = self.current_mode();
             let mut tools = self.tools.specs();
+            if !mode.is_plan() {
+                if let Some(mcp) = &self.config.mcp {
+                    tools.extend(mcp.specs());
+                }
+            }
             if session.is_some() {
                 tools.push(ToolRegistry::session_search_spec());
             }
@@ -1474,6 +1482,8 @@ impl Agent {
         let approval = self.preview_approval(call, arguments).await;
         let diff = match &approval {
             Approval::ApplyPatch(preview) => preview.as_ref().map(|preview| preview.diff.clone()),
+            _ if call.name.starts_with("mcp__") => self.config.mcp.as_ref()
+                .and_then(|mcp| mcp.approval_preview(&call.name, arguments)),
             _ => self.tools.preview_diff(&call.name, arguments).await,
         };
         emit(

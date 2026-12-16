@@ -10,6 +10,7 @@ pub mod context_pruner;
 pub mod diff;
 pub mod event;
 pub mod llm;
+pub mod mcp;
 pub mod permissions;
 pub mod paths;
 pub mod prompt;

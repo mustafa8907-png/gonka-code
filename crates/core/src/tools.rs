@@ -17,6 +17,8 @@ use tokio::{
 use crate::checkpoint::CheckpointStore;
 use crate::llm::{ToolCall, ToolSpec};
 
+mod web;
+
 const MAX_READ_LINES: usize = 400;
 const DEFAULT_READ_WINDOW: usize = 200;
 /// Line-numbered read output is capped here (below the generic 8 000-char
@@ -276,6 +278,7 @@ pub struct ToolRegistry {
     exec_timeout: Duration,
     /// When skills were discovered, their summary powers the `use_skill` spec.
     skills_summary: Option<String>,
+    mcp: Option<crate::mcp::McpManager>,
     /// Long-lived shell for `exec` calls with `persistent: true`; its working
     /// directory and exported variables survive between calls. Shared by
     /// clones (sub-agents) so their persistent commands stay serialized.
@@ -293,6 +296,7 @@ impl Clone for ToolRegistry {
             max_output_chars: self.max_output_chars,
             exec_timeout: self.exec_timeout,
             skills_summary: self.skills_summary.clone(),
+            mcp: self.mcp.clone(),
             shell: std::sync::Arc::clone(&self.shell),
             checkpoints: self.checkpoints.clone(),
             todos: std::sync::Arc::clone(&self.todos),
@@ -315,6 +319,7 @@ impl ToolRegistry {
             max_output_chars: MAX_OUTPUT_CHARS,
             exec_timeout: EXEC_TIMEOUT,
             skills_summary: None,
+            mcp: None,
             shell: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             checkpoints,
             todos: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -326,6 +331,11 @@ impl ToolRegistry {
     pub fn with_skill_summary(mut self, summary: impl Into<String>) -> Self {
         let summary = summary.into();
         self.skills_summary = (!summary.is_empty()).then_some(summary);
+        self
+    }
+
+    pub(crate) fn with_mcp(mut self, mcp: Option<crate::mcp::McpManager>) -> Self {
+        self.mcp = mcp;
         self
     }
 
@@ -412,6 +422,29 @@ impl ToolRegistry {
 
     fn all_specs() -> Vec<ToolSpec> {
         vec![
+            ToolSpec {
+                name: "web_search".into(),
+                description: "Search the public web for pages or current documentation. Returns titles, source URLs, and snippets. Args: query, max_results (1–8, default 5).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "minLength": 1, "maxLength": 512 },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 8 }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "web_fetch".into(),
+                description: "Read a public HTTP or HTTPS page as Markdown. Use a known address or a URL returned by web_search. Returns the page content and source URL.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"],
+                    "additionalProperties": false
+                }),
+            },
             ToolSpec {
                 name: "read".into(),
                 description: "Read part of a text file by 1-based line range; every output \
@@ -675,6 +708,8 @@ their labeled reports are returned together."
             "read" | "read_lines" => self.read(&arguments).await,
             "grep" => self.grep(&arguments).await,
             "glob" => self.glob(&arguments).await,
+            "web_search" => web::search(&arguments).await,
+            "web_fetch" => web::fetch(&arguments).await,
             "git_status" => self.git_status().await,
             "git_diff" => self.git_diff(&arguments).await,
             "git_log" => self.git_log(&arguments).await,
@@ -686,6 +721,10 @@ their labeled reports are returned together."
             // routing was skipped.
             "ask_user" => Err("ask_user is answered by the client, not executed".into()),
             "use_skill" => Err("use_skill is resolved by the agent loop".into()),
+            name if name == "mcp_login" || name.starts_with("mcp__") => match &self.mcp {
+                Some(mcp) => mcp.execute(name, &arguments).await,
+                None => Err("MCP is unavailable in this client".into()),
+            },
             other => Err(format!("unknown tool: {other}")),
         };
 

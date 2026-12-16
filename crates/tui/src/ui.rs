@@ -16,7 +16,7 @@ use crate::{
     app::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
         catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
-        Overlay,
+        McpModal, Overlay,
         PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ThinkingEffortRow, ACCENT,
         OUR_TEXT, USER_BOX_BG, USER_BOX_BORDER, USER_BOX_TEXT,
     },
@@ -774,6 +774,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     } else {
         let percent_x = match overlay.as_ref() {
             Some(Overlay::Sessions(_))
+            | Some(Overlay::Mcp(_))
             | Some(Overlay::Git(_))
             | Some(Overlay::Checkpoints(_)) => 92,
             // Narrow terminals get a wider thinking picker instead of
@@ -786,6 +787,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         // fixed tiny box, then `centered_rect` clamps it to the terminal with a
         // small margin so large content is never squeezed into a small modal.
         let inner_lines = match overlay.as_ref() {
+            Some(Overlay::Mcp(modal)) => (modal.rows.len().min(12) as u16 + 4).max(7),
             Some(Overlay::Models(ModelModal::Providers { .. })) => {
                 1 + 1 + 1 + 5 + ProviderKind::ALL.len() as u16 + 1
             }
@@ -826,6 +828,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(block, modal);
 
     match overlay.as_ref() {
+        Some(Overlay::Mcp(modal)) => render_mcp(frame, inner, app, modal),
         Some(Overlay::Models(ModelModal::Models { manual: false, .. })) => {
             if let Some(overlay) = overlay.as_ref() {
                 render_model_picker(frame, inner, app, overlay);
@@ -881,6 +884,44 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Some(Overlay::Inspector) => render_inspector(frame, inner, app),
         None => {}
     }
+}
+
+fn render_mcp(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &McpModal) {
+    if let Some(input) = &modal.input {
+        render_form(frame, area, "Add MCP server · Streamable HTTP URL", input, false, None);
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    render_title(frame, chunks[0], "MCP Connections");
+    let list = chunks[1];
+    let visible = usize::from(list.height);
+    let start = (modal.selected + 1).saturating_sub(visible);
+    for index in (start..=modal.rows.len()).take(visible) {
+        let row = Rect { y: list.y + (index - start) as u16, height: 1, ..list };
+        let selected = index == modal.selected;
+        let label = if index == 0 {
+            "+ Add".to_string()
+        } else {
+            let server = &modal.rows[index - 1];
+            format!("{} · {}", server.status, server.url)
+        };
+        let label = label.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+        let style = if selected { Style::default().fg(OUR_TEXT).add_modifier(Modifier::BOLD) } else { Style::default().fg(TEXT) };
+        frame.render_widget(Paragraph::new(format!("{} {label}", if selected { "›" } else { " " })).style(style), row);
+        app.click_targets.push(ClickTarget { rect: row, action: ClickAction::McpRow(index) });
+    }
+    let link = modal.selected.checked_sub(1).and_then(|index| modal.rows.get(index)).and_then(|row| row.login_url.as_deref());
+    if let Some(link) = link {
+        frame.render_widget(Paragraph::new(link).style(Style::default().fg(DIM)), chunks[2]);
+    }
+    render_footer_line(frame, chunks[3], if link.is_some() {
+        "Enter open browser · c copy sign-in link · Esc close"
+    } else {
+        "↑/↓ select · Enter add or connect · Esc close"
+    });
 }
 
 fn render_shortcuts(frame: &mut Frame<'_>, area: Rect) {

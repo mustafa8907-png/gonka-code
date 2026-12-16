@@ -9,6 +9,7 @@ use gonka_core::{
     ThinkingEffort, UnconfiguredProvider, UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
     DEFAULT_RETRY_DELAY_MS,
 };
+use gonka_core::mcp::McpManager;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
@@ -34,6 +35,8 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /checkpoints  list edit checkpoints and rewind to one\n\
   /help       show this help\n\
   /model      connect a provider and choose a model\n\
+  /mcp        manage MCP connections; /mcps is an alias\n\
+  /mcp add    enter a remote MCP server URL\n\
   /disconnect remove the saved provider connection\n\
   /update     check for and install the latest release\n\
   /thinking   select thinking effort: Auto, every effort the model advertises\n\
@@ -74,7 +77,13 @@ struct Runtime {
     thinking_effort: Option<ThinkingEffort>,
     sessions_enabled: bool,
     update_running: bool,
+    mcp_tx: mpsc::Sender<McpEvent>,
     agent: AgentHandle,
+}
+
+enum McpEvent {
+    Connection(Result<Option<String>, String>),
+    BrowserUnavailable(String),
 }
 
 enum UpdateEvent {
@@ -148,6 +157,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut config = AgentConfig::new(&workspace);
+    let mcp_error = match McpManager::load(&workspace) {
+        Ok(mcp) => {
+            mcp.restore();
+            config.mcp = Some(mcp);
+            None
+        }
+        Err(error) => Some(error),
+    };
     config.mode = options.mode;
     config.max_steps = env_usize("GONKA_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
     config.llm_retries = env_usize("GONKA_LLM_RETRIES", DEFAULT_LLM_RETRIES)?;
@@ -222,6 +239,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         history_for_agent,
     )?;
     let (update_tx, mut update_rx) = mpsc::channel::<UpdateEvent>(4);
+    let (mcp_tx, mut mcp_rx) = mpsc::channel(8);
     let mut runtime = Runtime {
         workspace,
         config,
@@ -230,6 +248,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         thinking_effort,
         sessions_enabled: options.session,
         update_running: false,
+        mcp_tx,
         agent,
     };
 
@@ -259,6 +278,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     app.push_notice(session_notice);
     if let Some(notice) = connection_notice {
         app.push_notice(notice);
+    }
+    if let Some(error) = mcp_error {
+        app.push_notice(format!("Could not load MCP connections: {error}"));
     }
     let discovered = SkillRegistry::discover(&runtime.workspace);
     let skill_count = discovered.skills().len() + discovered.injected().len();
@@ -442,7 +464,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            _ = ticker.tick() => app.tick(),
+            Some(event) = mcp_rx.recv() => match event {
+                McpEvent::Connection(Ok(login)) => {
+                    if let Some(mcp) = &runtime.config.mcp {
+                        app.update_mcp_rows(mcp.rows(), login.as_deref());
+                    }
+                    if login.is_some() {
+                        app.set_footer("MCP sign-in ready · use /mcp to open or copy the link", FooterTone::Info, Some(Duration::from_secs(10)));
+                    } else {
+                        app.set_footer("MCP connected", FooterTone::Success, Some(Duration::from_secs(6)));
+                    }
+                }
+                McpEvent::Connection(Err(error)) => {
+                    app.push_notice(format!("MCP connection failed: {error}"));
+                    app.set_footer(format!("MCP: {error}"), FooterTone::Error, Some(Duration::from_secs(12)));
+                }
+                McpEvent::BrowserUnavailable(url) => {
+                    app.pending_copy = Some(url.clone());
+                    app.push_notice(format!("Open this MCP sign-in link in your browser:\n{url}"));
+                    app.set_footer("Browser unavailable · sign-in link sent to clipboard", FooterTone::Info, Some(Duration::from_secs(10)));
+                }
+            },
+            _ = ticker.tick() => {
+                app.tick();
+                if matches!(app.overlay, Some(crate::app::Overlay::Mcp(_))) {
+                    if let Some(mcp) = &runtime.config.mcp {
+                        app.update_mcp_rows(mcp.rows(), None);
+                    }
+                }
+            },
         }
     }
 
@@ -463,6 +513,16 @@ async fn handle_action(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match action {
         Action::None => {}
+        Action::AddMcp(url) => start_mcp_connection(app, runtime, url, true),
+        Action::ConnectMcp(url) => start_mcp_connection(app, runtime, url, false),
+        Action::OpenMcpLogin(url) => {
+            let sender = runtime.mcp_tx.clone();
+            tokio::spawn(async move {
+                if !open_browser(&url).await {
+                    let _ = sender.send(McpEvent::BrowserUnavailable(url)).await;
+                }
+            });
+        }
         Action::Quit => {
             let _ = runtime.agent.command_tx.send(UserCommand::Quit).await;
             return Ok(true);
@@ -615,6 +675,31 @@ async fn handle_action(
     Ok(false)
 }
 
+fn start_mcp_connection(app: &mut App, runtime: &Runtime, url: String, add: bool) {
+    let Some(mcp) = runtime.config.mcp.clone() else {
+        app.push_notice("MCP connections could not be loaded");
+        return;
+    };
+    app.set_footer("Connecting to MCP…", FooterTone::Working, Some(Duration::from_secs(10)));
+    let sender = runtime.mcp_tx.clone();
+    tokio::spawn(async move {
+        let result = if add { mcp.add(&url).await } else { mcp.login(&url).await };
+        let _ = sender.send(McpEvent::Connection(result)).await;
+    });
+}
+
+async fn open_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let (program, args) = ("open", vec![url]);
+    #[cfg(target_os = "windows")]
+    let (program, args) = ("rundll32", vec!["url.dll,FileProtocolHandler", url]);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (program, args) = ("xdg-open", vec![url]);
+    tokio::process::Command::new(program).args(args)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().await.is_ok_and(|status| status.success())
+}
+
 /// Applies a thinking-effort choice (picker selection or `/effort <value>`):
 /// updates the runtime/app state and restarts the provider with the new
 /// effort stamped onto the saved connection.
@@ -695,6 +780,13 @@ async fn submit_command(
         // Always reachable so a new provider (including a custom
         // OpenAI-compatible endpoint) can be connected while one is active.
         "/models" => app.open_models(),
+        "/mcp" | "/mcps" | "/mcp add" | "/mcps add" => {
+            if let Some(mcp) = &runtime.config.mcp {
+                app.open_mcp(mcp.rows(), text.ends_with(" add"));
+            } else {
+                app.push_notice("MCP connections could not be loaded");
+            }
+        }
         "/disconnect" | "/remove-provider" => disconnect_provider(app, runtime).await?,
         "/inspector" => app.open_inspector(),
         "/thinking" | "/effort" => {
@@ -1295,7 +1387,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q, /exit\n\
+         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /mcp, /mcps, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q, /exit\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );
