@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 futures-util.workspace = true
 reqwest.workspace = true
 ring = "0.17"
