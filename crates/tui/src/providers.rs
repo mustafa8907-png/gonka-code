@@ -731,7 +731,11 @@ impl Connection {
     /// into the picker at startup/connect so it opens instantly with the
     /// model's real efforts instead of a network round-trip.
     pub fn cached_supported_efforts(&self) -> Option<(Vec<ThinkingEffort>, u64)> {
-        let cache = load_supported_efforts_cache_at(&supported_efforts_cache_path());
+        self.cached_supported_efforts_at(&supported_efforts_cache_path())
+    }
+
+    fn cached_supported_efforts_at(&self, path: &Path) -> Option<(Vec<ThinkingEffort>, u64)> {
+        let cache = load_supported_efforts_cache_at(path);
         cache
             .get(&supported_efforts_cache_key(self))
             .map(|entry| (entry.efforts.clone(), entry.fetched_at))
@@ -743,9 +747,16 @@ impl Connection {
         &self,
         efforts: &[ThinkingEffort],
     ) -> Result<(), String> {
-        let path = supported_efforts_cache_path();
-        let _lock = lock_profiles(&path)?;
-        let mut cache = load_supported_efforts_cache_at(&path);
+        self.store_supported_efforts_cache_at(&supported_efforts_cache_path(), efforts)
+    }
+
+    fn store_supported_efforts_cache_at(
+        &self,
+        path: &Path,
+        efforts: &[ThinkingEffort],
+    ) -> Result<(), String> {
+        let _lock = lock_profiles(path)?;
+        let mut cache = load_supported_efforts_cache_at(path);
         cache.insert(
             supported_efforts_cache_key(self),
             SupportedEffortsCacheEntry {
@@ -755,7 +766,7 @@ impl Connection {
         );
         let payload =
             serde_json::to_vec_pretty(&cache).map_err(|error| error.to_string())?;
-        write_private_file(&path, &payload)
+        write_private_file(path, &payload)
     }
 
     /// Fetches the reasoning/thinking efforts this connection's model
@@ -1513,16 +1524,16 @@ mod tests {
             "gonka-code-efforts-cache-{}-{unique}",
             std::process::id()
         ));
-        std::env::set_var("GONKA_HOME", &root);
+        let path = root.join("efforts.json");
         let connection = local_connection("http://localhost:11434/v1");
-        assert_eq!(connection.cached_supported_efforts(), None);
+        assert_eq!(connection.cached_supported_efforts_at(&path), None);
         connection
-            .store_supported_efforts_cache(&[
-                ThinkingEffort::Low,
-                ThinkingEffort::Custom("ultra".into()),
-            ])
+            .store_supported_efforts_cache_at(
+                &path,
+                &[ThinkingEffort::Low, ThinkingEffort::Custom("ultra".into())],
+            )
             .unwrap();
-        let (efforts, fetched_at) = connection.cached_supported_efforts().unwrap();
+        let (efforts, fetched_at) = connection.cached_supported_efforts_at(&path).unwrap();
         assert_eq!(
             efforts,
             vec![ThinkingEffort::Low, ThinkingEffort::Custom("ultra".into())]
@@ -1531,8 +1542,7 @@ mod tests {
         // A different model on the same endpoint has its own cache slot.
         let mut other = connection.clone();
         other.model = "other-model".into();
-        assert_eq!(other.cached_supported_efforts(), None);
-        std::env::remove_var("GONKA_HOME");
+        assert_eq!(other.cached_supported_efforts_at(&path), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
