@@ -39,6 +39,7 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /thinking   select thinking effort: Auto, every effort the model advertises\n\
               (fetched live, incl. model-specific ones), plus the built-ins\n\
   /effort     alias for /thinking; /effort <value> (e.g. xhigh) sets it directly\n\
+              /inspector  (or Alt+I) show provider, session, context and effort details\n\
   /quit       exit (also /q)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
@@ -678,6 +679,7 @@ async fn submit_command(
         // OpenAI-compatible endpoint) can be connected while one is active.
         "/models" => app.open_models(),
         "/disconnect" | "/remove-provider" => disconnect_provider(app, runtime).await?,
+        "/inspector" => app.open_inspector(),
         "/thinking" | "/effort" => {
             // Fetch the efforts the connected model itself advertises so
             // the picker can show every one of them — including names
@@ -1267,7 +1269,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );

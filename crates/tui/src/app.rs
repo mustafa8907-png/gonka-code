@@ -87,6 +87,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/update", "Check for and install the latest Gonka Code release"),
     ("/thinking", "Select thinking effort"),
     ("/effort", "Select thinking effort"),
+    ("/inspector", "Show provider, session, context and effort inspector"),
     ("/quit", "Exit Gonka Code"),
     ("/q", "Exit Gonka Code"),
 ];
@@ -104,6 +105,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Click / Ctrl+T", "Expand or collapse a tool or thinking block in the chat"),
     ("Ctrl+O", "Toggle the pinned todo panel above the prompt"),
     ("Ctrl+E", "Cycle the thinking effort for this model"),
+    ("Alt+I / /inspector", "Show the session and provider inspector"),
     ("Ctrl+Y", "Copy the last reply or the focused block"),
     ("@ in prompt", "Mention a workspace file"),
     ("Esc Esc", "Stop the model while it is working"),
@@ -201,6 +203,9 @@ pub enum ClickAction {
     EffortSuggestion(usize),
     /// The `? for shortcuts` hint in the transcript footer.
     OpenShortcuts,
+    /// A modal footer/header area acting as its own close button
+    /// (the inspector footer's click target).
+    CloseOverlay,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +232,9 @@ pub enum Overlay {
     Shortcuts,
     /// Startup onboarding shown when no provider is connected yet.
     Welcome(WelcomeModal),
+    /// Session/provider/context summary (`/inspector` or Alt+I). Scroll
+    /// state lives on the App (`inspector_scroll`), like the chat scroll.
+    Inspector,
 }
 
 #[derive(Debug, Clone)]
@@ -488,6 +496,15 @@ pub struct App {
     pub pending_effort_recovery: Option<PendingEffortRecovery>,
     thinking_fetch_seq: u64,
     pending_thinking_fetch: Option<u64>,
+    /// Inspector panel state, maintained by the UI layer each frame:
+    /// `inspector_persistent`/`inspector_area` are reset at the top of
+    /// `draw` and would be set by a persistent (non-modal) rendering;
+    /// width/viewport/scroll drive the modal's clamped scrolling.
+    pub inspector_persistent: bool,
+    pub inspector_area: Rect,
+    pub inspector_width: u16,
+    pub inspector_viewport: u16,
+    pub inspector_scroll: u16,
 }
 
 /// One-line descriptions for the provider rows, aligned with
@@ -757,6 +774,11 @@ impl App {
             pending_effort_recovery: None,
             thinking_fetch_seq: 0,
             pending_thinking_fetch: None,
+            inspector_persistent: false,
+            inspector_area: Rect::default(),
+            inspector_width: 0,
+            inspector_viewport: 0,
+            inspector_scroll: 0,
         }
     }
 
@@ -1226,6 +1248,16 @@ impl App {
             let suggestion = recovery.suggestion.clone();
             self.set_thinking_effort(suggestion.clone());
             return Action::SetThinking(suggestion);
+        }
+
+        // Alt+I opens the inspector from the composer (Ctrl+I is Tab in
+        // most terminals, so it cannot be used reliably).
+        if modifiers.contains(KeyModifiers::ALT)
+            && !modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('i' | 'I'))
+        {
+            self.open_inspector();
+            return Action::None;
         }
 
         if self.pending_question.is_none() && self.slash_menu_visible() {
@@ -2118,6 +2150,131 @@ impl App {
         }));
     }
 
+    pub fn open_inspector(&mut self) {
+        self.inspector_scroll = 0;
+        self.overlay = Some(Overlay::Inspector);
+    }
+
+    /// Inspector panel lines at `width`: provider/model/effort, session,
+    /// permission mode, context and cost, advertised efforts, todos, and
+    /// pending prompts — everything known about the current run in one
+    /// scrollable place. Values wrap under their label column.
+    pub fn render_inspector(&self, width: u16) -> Vec<Line<'static>> {
+        let width = (width as usize).max(24);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        inspector_heading(&mut lines, "Connection");
+        inspector_kv(&mut lines, "Provider", &self.provider, width);
+        inspector_kv(&mut lines, "Model", &self.model, width);
+        lines.push(Line::from(vec![
+            Span::styled(format!("{:<13}", "Effort"), Style::default().fg(DIM)),
+            Span::styled(
+                self.effort_label(),
+                Style::default()
+                    .fg(self.effort_color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        inspector_kv(
+            &mut lines,
+            "Workspace",
+            if self.workspace.is_empty() { "—" } else { &self.workspace },
+            width,
+        );
+        inspector_heading(&mut lines, "Session");
+        inspector_kv(
+            &mut lines,
+            "Mode",
+            &format!(
+                "{}{}",
+                self.permission_mode_text(),
+                if self.busy { " · working" } else { "" }
+            ),
+            width,
+        );
+        inspector_kv(
+            &mut lines,
+            "Session",
+            &match (&self.session_id, &self.session_title) {
+                (Some(id), Some(title)) => format!("{id} · {title}"),
+                (Some(id), None) => id.clone(),
+                (None, _) => "in-memory (sessions disabled)".to_string(),
+            },
+            width,
+        );
+        inspector_kv(
+            &mut lines,
+            "Context",
+            &format!(
+                "{} tokens · repo map {} tokens",
+                self.context_window, self.repo_map_tokens
+            ),
+            width,
+        );
+        if let Some(cost) = &self.cost {
+            inspector_kv(
+                &mut lines,
+                "Cost",
+                &format!(
+                    "${:.4} this session · {} in / {} out tokens",
+                    cost.session_usd, cost.input_tokens, cost.output_tokens
+                ),
+                width,
+            );
+        }
+        inspector_kv(
+            &mut lines,
+            "Transcript",
+            &format!("{} entries", self.entries.len()),
+            width,
+        );
+        if let Some(approval) = &self.pending_approval {
+            inspector_kv(
+                &mut lines,
+                "Pending",
+                &format!("approval needed: {}", approval.tool),
+                width,
+            );
+        } else if self.pending_question.is_some() {
+            inspector_kv(&mut lines, "Pending", "question awaiting an answer", width);
+        }
+        let supported = self.effective_supported_efforts();
+        if !supported.is_empty() {
+            lines.push(Line::from(""));
+            inspector_heading(&mut lines, "Supported efforts");
+            let names: Vec<String> = supported
+                .iter()
+                .map(|effort| effort.display_name())
+                .collect();
+            inspector_kv(&mut lines, "Advertised", &names.join(", "), width);
+            if let Some(fetched_at) = self.supported_efforts_fetched_at {
+                let elapsed = unix_now_secs().saturating_sub(fetched_at);
+                let age = if elapsed < 60 {
+                    "just now".to_string()
+                } else if elapsed < 3_600 {
+                    format!("{}m ago", elapsed / 60)
+                } else if elapsed < 86_400 {
+                    format!("{}h ago", elapsed / 3_600)
+                } else {
+                    format!("{}d ago", elapsed / 86_400)
+                };
+                inspector_kv(&mut lines, "Fetched", &age, width);
+            }
+        }
+        if !self.todo_lines.is_empty() {
+            lines.push(Line::from(""));
+            inspector_heading(&mut lines, "Todos");
+            for todo in &self.todo_lines {
+                for wrapped in wrap_inspector_text(todo, width.saturating_sub(2).max(1)) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {wrapped}"),
+                        Style::default().fg(TEXT),
+                    )));
+                }
+            }
+        }
+        lines
+    }
+
     /// Applies a model-fetch response only when `request_id` is still the
     /// pending fetch and its loading modal is still on screen. A stale
     /// response (user backed out and started a newer fetch, via keyboard
@@ -2367,6 +2524,10 @@ impl App {
                 self.overlay = Some(Overlay::Shortcuts);
                 Action::None
             }
+            ClickAction::CloseOverlay => {
+                self.overlay = None;
+                Action::None
+            }
             ClickAction::Command(command) => Action::Submit(command.to_string()),
             ClickAction::EffortSuggestion(index) => self.apply_effort_suggestion(index, true),
             ClickAction::Provider(index) => {
@@ -2532,6 +2693,15 @@ impl App {
             Overlay::Checkpoints(modal) => step(&mut modal.selected, modal.entries.len()),
             Overlay::Thinking(modal) => step(&mut modal.selected, modal.rows.len()),
             Overlay::Welcome(modal) => step(&mut modal.selected, 3),
+            Overlay::Inspector => {
+                if delta < 0 {
+                    self.inspector_scroll =
+                        self.inspector_scroll.saturating_sub(delta.unsigned_abs() as u16);
+                } else {
+                    self.inspector_scroll =
+                        self.inspector_scroll.saturating_add(delta as u16);
+                }
+            }
             _ => {}
         }
     }
@@ -2873,6 +3043,28 @@ impl App {
                 KeyCode::Esc => (None, Action::None),
                 _ => (Some(Overlay::Shortcuts), Action::None),
             },
+            Overlay::Inspector => {
+                let page = (self.inspector_viewport as usize).max(1);
+                match code {
+                    KeyCode::Up => {
+                        self.inspector_scroll = self.inspector_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        self.inspector_scroll = self.inspector_scroll.saturating_add(1);
+                    }
+                    KeyCode::PageUp => {
+                        self.inspector_scroll =
+                            self.inspector_scroll.saturating_sub(page.min(u16::MAX as usize) as u16);
+                    }
+                    KeyCode::PageDown => {
+                        self.inspector_scroll =
+                            self.inspector_scroll.saturating_add(page.min(u16::MAX as usize) as u16);
+                    }
+                    KeyCode::Esc => return (None, Action::None),
+                    _ => {}
+                }
+                (Some(Overlay::Inspector), Action::None)
+            }
             Overlay::Welcome(mut modal) => {
                 match code {
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
@@ -3954,6 +4146,89 @@ impl App {
             self.toggle_block(&id);
         }
     }
+}
+
+fn inspector_heading(lines: &mut Vec<Line<'static>>, title: &str) {
+    lines.push(Line::from(Span::styled(
+        title.to_string(),
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    )));
+}
+
+/// One `Label       value` inspector row, wrapped under the value column.
+fn inspector_kv(lines: &mut Vec<Line<'static>>, label: &str, value: &str, width: usize) {
+    const LABEL_WIDTH: usize = 13;
+    for (index, part) in wrap_inspector_text(value, width.saturating_sub(LABEL_WIDTH).max(1))
+        .iter()
+        .enumerate()
+    {
+        let label_text = if index == 0 {
+            format!("{label:<LABEL_WIDTH$}")
+        } else {
+            " ".repeat(LABEL_WIDTH)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(label_text, Style::default().fg(DIM)),
+            Span::styled(part.clone(), Style::default().fg(TEXT)),
+        ]));
+    }
+}
+
+/// Word-wraps `text` to `width` columns, hard-splitting overlong words.
+fn wrap_inspector_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 || text.trim().is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let mut rest = word;
+        while !rest.is_empty() {
+            let used = current.width() + usize::from(!current.is_empty());
+            let available = width.saturating_sub(used);
+            if rest.width() <= available {
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(rest);
+                rest = "";
+            } else if available == 0 {
+                lines.push(std::mem::take(&mut current));
+            } else {
+                // Fill this line with as much of the word as fits.
+                let mut take_width = 0usize;
+                let mut take_chars = 0usize;
+                for character in rest.chars() {
+                    let char_width = character.width().unwrap_or(0);
+                    if take_width + char_width > available {
+                        break;
+                    }
+                    take_width += char_width;
+                    take_chars += character.len_utf8();
+                }
+                if take_chars == 0 {
+                    if current.is_empty() {
+                        // Single character wider than the column: take it anyway.
+                        take_chars = rest.chars().next().map(char::len_utf8).unwrap_or(0);
+                    } else {
+                        lines.push(std::mem::take(&mut current));
+                        continue;
+                    }
+                }
+                let (head, tail) = rest.split_at(take_chars);
+                if !current.is_empty() {
+                    current.push(' ');
+                }
+                current.push_str(head);
+                lines.push(std::mem::take(&mut current));
+                rest = tail;
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 pub fn approval_preview(request: &ApprovalRequest) -> Vec<String> {
@@ -6082,6 +6357,67 @@ mod tests {
             "LLM: provider: HTTP 400: unsupported reasoning_effort".into(),
         ));
         assert!(app.pending_effort_recovery.is_none());
+    }
+
+    #[test]
+    fn inspector_renders_state_and_closes_with_keys_and_click() {
+        let mut app = App::new("mock-provider", "mock-model", 10, Some("s1".into()));
+        app.workspace = "/tmp/ws".into();
+        app.set_thinking_effort(Some(ThinkingEffort::High));
+        app.seed_supported_efforts(
+            "mock-model".into(),
+            vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Custom("ultra".into()),
+            ],
+            Some(unix_now_secs()),
+        );
+        let text: String = app
+            .render_inspector(60)
+            .iter()
+            .map(|line| {
+                let mut row: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.clone().into_owned())
+                    .collect();
+                row.push('\n');
+                row
+            })
+            .collect();
+        assert!(text.contains("mock-provider"), "{text}");
+        assert!(text.contains("mock-model"), "{text}");
+        assert!(text.contains("Advertised"), "{text}");
+        assert!(text.contains("ultra"), "{text}");
+
+        app.open_inspector();
+        assert!(matches!(app.overlay, Some(Overlay::Inspector)));
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.inspector_scroll, 1);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.overlay.is_none());
+
+        // The footer close target rendered by the UI closes the modal.
+        app.open_inspector();
+        app.modal_area = Rect::new(0, 0, 80, 20);
+        app.click_targets.push(ClickTarget {
+            rect: Rect::new(2, 18, 20, 1),
+            action: ClickAction::CloseOverlay,
+        });
+        app.handle_mouse_click(3, 18);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn wrap_inspector_text_hard_splits_long_words() {
+        assert_eq!(
+            wrap_inspector_text("abcdefghij", 4),
+            vec!["abcd".to_string(), "efgh".to_string(), "ij".to_string()]
+        );
+        assert_eq!(
+            wrap_inspector_text("one two three", 7),
+            vec!["one two".to_string(), "three".to_string()]
+        );
     }
 
     #[test]

@@ -754,7 +754,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
             Some(Overlay::Thinking(modal)) => 1 + modal.rows.len().max(1) as u16 + 1,
             Some(Overlay::Shortcuts) => 1 + SHORTCUTS.len() as u16 + 1,
             Some(Overlay::Welcome(_)) => 1 + 1 + 2 + 1 + 3 + 1,
-            Some(Overlay::Inspector(_)) => 1 + app.render_inspector(60).len().max(1) as u16 + 1,
+            Some(Overlay::Inspector) => 1 + app.render_inspector(60).len().max(1) as u16 + 1,
             None => 5,
         };
         // +3 for the top border and the vertical padding inside the modal block.
@@ -822,7 +822,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         Some(Overlay::Thinking(modal)) => render_thinking(frame, inner, app, modal.selected),
         Some(Overlay::Shortcuts) => render_shortcuts(frame, inner),
         Some(Overlay::Welcome(modal)) => render_welcome(frame, inner, app, modal.selected),
-        Some(Overlay::Inspector(_)) => render_inspector(frame, inner, app),
+        Some(Overlay::Inspector) => render_inspector(frame, inner, app),
         None => {}
     }
 }
@@ -2317,6 +2317,20 @@ mod tests {
             !text.contains("supported by mock-model"),
             "full description should be shortened:\n{text}"
         );
+    }
+
+    #[test]
+    fn inspector_modal_renders_state() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new("mock-provider", "mock-model", 0, None);
+        app.open_inspector();
+        draw_once(&mut terminal, &mut app);
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Inspector"), "inspector title missing:\n{text}");
+        assert!(text.contains("mock-provider"), "provider missing:\n{text}");
+        assert!(text.contains("mock-model"), "model missing:\n{text}");
+        assert!(text.contains("scroll"), "scroll hint missing:\n{text}");
     }
 
     #[test]
