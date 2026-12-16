@@ -1431,10 +1431,11 @@ mod tests {
             vec![ThinkingEffort::Low, ThinkingEffort::Custom("turbo".into())]
         );
         let mapped = json!({"id":"m","reasoning_effort":{"low":true,"high":{"budget":1024},"enabled":true}});
-        assert_eq!(
-            parse_supported_efforts(&mapped, "m", false),
-            vec![ThinkingEffort::Low, ThinkingEffort::High]
-        );
+        // JSON object members do not have a provider-defined order.
+        let mapped_efforts = parse_supported_efforts(&mapped, "m", false);
+        assert_eq!(mapped_efforts.len(), 2);
+        assert!(mapped_efforts.contains(&ThinkingEffort::Low));
+        assert!(mapped_efforts.contains(&ThinkingEffort::High));
         let comma = json!({"id":"m","supported_thinking_levels":"low, ultra"});
         assert_eq!(
             parse_supported_efforts(&comma, "m", false),
