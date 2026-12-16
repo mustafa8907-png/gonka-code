@@ -536,32 +536,26 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
         return;
     }
     let text_width = area.width.saturating_sub(1).max(1);
-    let rendered = app.render_chat(text_width);
-    let total = rendered.lines.len();
     app.chat_width = text_width;
     app.chat_viewport = area.height;
-    let scroll = app.current_scroll(total) as usize;
+    let viewport = app.render_chat_viewport(text_width);
     frame.render_widget(
-        Paragraph::new(rendered.lines).scroll((scroll as u16, 0)),
+        Paragraph::new(viewport.chat.lines),
         Rect { width: text_width, ..area },
     );
-    for block in rendered.blocks {
-        let start = block.start.saturating_sub(scroll);
-        let end = block.end.saturating_sub(scroll).min(area.height as usize);
-        if start < area.height as usize && end > start {
-            app.click_targets.push(ClickTarget {
-                rect: Rect {
-                    x: area.x,
-                    y: area.y + start as u16,
-                    width: text_width,
-                    height: (end - start) as u16,
-                },
-                action: ClickAction::ToggleBlock(block.id),
-            });
-        }
+    for block in viewport.chat.blocks {
+        app.click_targets.push(ClickTarget {
+            rect: Rect {
+                x: area.x,
+                y: area.y + block.start as u16,
+                width: text_width,
+                height: (block.end - block.start) as u16,
+            },
+            action: ClickAction::ToggleBlock(block.id),
+        });
     }
-    if total > area.height as usize {
-        let mut state = ScrollbarState::new(total.saturating_sub(area.height as usize)).position(scroll);
+    if let Some((maximum, position)) = viewport.scrollbar {
+        let mut state = ScrollbarState::new(maximum).position(position);
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)

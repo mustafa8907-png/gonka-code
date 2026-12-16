@@ -393,6 +393,23 @@ impl ToolRegistry {
             .collect()
     }
 
+    pub(crate) fn session_search_spec() -> ToolSpec {
+        ToolSpec {
+            name: "session_search".into(),
+            description: "Search the current saved session's original messages, tool calls and results, including history removed from context by compaction. Case-sensitive literal substring. Returns excerpts newest first. Use before with the supplied record number to page back.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 12 },
+                    "before": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
     fn all_specs() -> Vec<ToolSpec> {
         vec![
             ToolSpec {

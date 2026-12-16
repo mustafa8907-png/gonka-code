@@ -222,6 +222,17 @@ pub struct RenderedChat {
     pub blocks: Vec<BlockRange>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ChatPosition {
+    entry: usize,
+    line: usize,
+}
+
+pub struct ChatViewport {
+    pub chat: RenderedChat,
+    pub scrollbar: Option<(usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Overlay {
     Models(ModelModal),
@@ -460,7 +471,7 @@ pub struct App {
     pub auto_approve_session: bool,
     pub busy: bool,
     pub follow_tail: bool,
-    pub chat_scroll: u16,
+    chat_scroll: ChatPosition,
     pub chat_viewport: u16,
     pub chat_width: u16,
     pub input: InputEditor,
@@ -751,7 +762,7 @@ impl App {
             auto_approve_session: false,
             busy: false,
             follow_tail: true,
-            chat_scroll: 0,
+            chat_scroll: ChatPosition::default(),
             chat_viewport: 1,
             chat_width: 40,
             input: InputEditor::default(),
@@ -925,7 +936,7 @@ impl App {
         self.question_answer = None;
         self.busy = false;
         self.follow_tail = true;
-        self.chat_scroll = 0;
+        self.chat_scroll = ChatPosition::default();
         self.focused_block = None;
         self.stop_armed = false;
         self.stop_deadline = None;
@@ -988,7 +999,7 @@ impl App {
         self.entries.push(ChatEntry::User(text));
         self.busy = true;
         self.follow_tail = true;
-        self.chat_scroll = 0;
+        self.chat_scroll = ChatPosition::default();
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>) {
@@ -2632,28 +2643,15 @@ impl App {
     }
 
     pub fn scroll_chat(&mut self, delta: i32) {
-        let total = self.render_chat(self.chat_width).lines.len() as u32;
-        let viewport = self.chat_viewport.max(1) as u32;
-        let maximum = total.saturating_sub(viewport);
+        let width = self.chat_width;
+        let tail = self.chat_tail(width);
         let current = if self.follow_tail {
-            maximum
+            tail
         } else {
-            self.chat_scroll as u32
+            self.chat_scroll.min(tail)
         };
-        let next = if delta < 0 {
-            current.saturating_sub(delta.unsigned_abs())
-        } else {
-            current.saturating_add(delta as u32).min(maximum)
-        };
-        if next == maximum {
-            self.follow_tail = true;
-            self.chat_scroll = 0;
-        } else {
-            self.follow_tail = false;
-            // Paragraph::scroll takes u16; saturate instead of wrapping on
-            // transcripts longer than u16::MAX lines.
-            self.chat_scroll = next.min(u16::MAX as u32) as u16;
-        }
+        self.chat_scroll = self.move_chat_position(width, current, delta).min(tail);
+        self.follow_tail = self.chat_scroll == tail;
     }
 
     pub fn scroll_overlay(&mut self, delta: i32) {
@@ -2712,16 +2710,6 @@ impl App {
                 }
             }
             _ => {}
-        }
-    }
-
-    pub fn current_scroll(&self, total_lines: usize) -> u16 {
-        let maximum = total_lines.saturating_sub(self.chat_viewport as usize);
-        let maximum = maximum.min(u16::MAX as usize) as u16;
-        if self.follow_tail {
-            maximum
-        } else {
-            self.chat_scroll.min(maximum)
         }
     }
 
@@ -2852,28 +2840,144 @@ impl App {
 
     #[cfg(test)]
     pub fn chat_lines(&self, width: u16) -> Vec<Line<'static>> {
-        self.render_chat(width).lines
+        (0..self.chat_entry_count())
+            .flat_map(|index| self.render_chat_entry(width, index).lines)
+            .collect()
     }
 
-    pub fn render_chat(&self, width: u16) -> RenderedChat {
+    fn chat_entry_count(&self) -> usize {
+        self.entries.len() + usize::from(self.is_pondering())
+    }
+
+    fn chat_tail(&self, width: u16) -> ChatPosition {
+        let mut remaining = usize::from(self.chat_viewport.max(1));
+        for entry in (0..self.chat_entry_count()).rev() {
+            let lines = self.render_chat_entry(width, entry).lines.len();
+            if lines >= remaining {
+                return ChatPosition { entry, line: lines - remaining };
+            }
+            remaining -= lines;
+        }
+        ChatPosition::default()
+    }
+
+    fn move_chat_position(&self, width: u16, start: ChatPosition, delta: i32) -> ChatPosition {
+        if delta == 0 {
+            return start;
+        }
+        let mut remaining = delta.unsigned_abs() as usize;
+        let count = self.chat_entry_count();
+        if delta < 0 {
+            for entry in (0..=start.entry.min(count)).rev() {
+                let lines = self.render_chat_entry(width, entry).lines.len();
+                if lines == 0 {
+                    continue;
+                }
+                let line = if entry == start.entry {
+                    start.line.min(lines - 1)
+                } else {
+                    lines - 1
+                };
+                if remaining <= line {
+                    return ChatPosition { entry, line: line - remaining };
+                }
+                remaining -= line + 1;
+            }
+            ChatPosition::default()
+        } else {
+            for entry in start.entry..count {
+                let lines = self.render_chat_entry(width, entry).lines.len();
+                if lines == 0 {
+                    continue;
+                }
+                let line = if entry == start.entry { start.line.min(lines - 1) } else { 0 };
+                if remaining < lines - line {
+                    return ChatPosition { entry, line: line + remaining };
+                }
+                remaining -= lines - line;
+            }
+            ChatPosition { entry: count, line: 0 }
+        }
+    }
+
+    pub fn render_chat_viewport(&self, width: u16) -> ChatViewport {
+        if self.follow_tail {
+            return self.chat_viewport_from(width, self.chat_tail(width));
+        }
+        let viewport = self.chat_viewport_from(width, self.chat_scroll);
+        if viewport.chat.lines.len() < usize::from(self.chat_viewport) {
+            self.chat_viewport_from(width, self.chat_tail(width))
+        } else {
+            viewport
+        }
+    }
+
+    fn chat_viewport_from(&self, width: u16, start: ChatPosition) -> ChatViewport {
+        let height = usize::from(self.chat_viewport.max(1));
+        let count = self.chat_entry_count();
+        let mut chat = RenderedChat { lines: Vec::new(), blocks: Vec::new() };
+        let mut first = None;
+        let mut last = 0;
+        let mut has_more = false;
+        // The scrollbar uses entry positions, with a fractional position for
+        // long entries. Measuring its exact height would lay out old messages.
+        const ENTRY_SCALE: usize = 100;
+        for entry in start.entry..count {
+            let rendered = self.render_chat_entry(width, entry);
+            let total = rendered.lines.len();
+            if total == 0 {
+                continue;
+            }
+            let from = if entry == start.entry { start.line.min(total - 1) } else { 0 };
+            let to = total.min(from + height - chat.lines.len());
+            let offset = chat.lines.len();
+            chat.lines.extend(rendered.lines.into_iter().skip(from).take(to - from));
+            for block in rendered.blocks {
+                let block_start = block.start.max(from);
+                let block_end = block.end.min(to);
+                if block_start < block_end {
+                    chat.blocks.push(BlockRange {
+                        id: block.id,
+                        start: offset + block_start - from,
+                        end: offset + block_end - from,
+                    });
+                }
+            }
+            if first.is_none() {
+                first = Some(entry * ENTRY_SCALE + from * ENTRY_SCALE / total);
+                has_more = from > 0 || self.entries[..entry].iter().rev().any(Self::chat_entry_visible);
+            }
+            last = entry * ENTRY_SCALE + to * ENTRY_SCALE / total;
+            if chat.lines.len() == height {
+                has_more |= to < total
+                    || (entry < self.entries.len()
+                        && (self.entries[entry + 1..].iter().any(Self::chat_entry_visible)
+                            || self.is_pondering()));
+                break;
+            }
+        }
+        let scrollbar = first.and_then(|first| {
+            let maximum = (count * ENTRY_SCALE).saturating_sub(last - first);
+            has_more.then_some((maximum.max(1), first))
+        });
+        ChatViewport { chat, scrollbar }
+    }
+
+    fn render_chat_entry(&self, width: u16, index: usize) -> RenderedChat {
         let message_width = usize::from(width);
         let width = width.max(20) as usize;
         let mut lines = Vec::new();
         let mut blocks = Vec::new();
-        let mut previous_compact = false;
-        for entry in &self.entries {
-            if matches!(entry, ChatEntry::Tool(tool) if tool.name == "use_skill") {
-                continue;
-            }
-            let compact = match entry {
+        if let Some(entry) = self.entries.get(index).filter(|entry| Self::chat_entry_visible(entry)) {
+            let compact = |entry: &ChatEntry| match entry {
                 ChatEntry::Thinking { expanded, .. } => !*expanded,
                 ChatEntry::Tool(tool) => !tool.expanded && tool.name != "ask_user",
                 _ => false,
             };
-            if !lines.is_empty() && !(previous_compact && compact) {
+            let previous = self.entries[..index].iter().rev().find(|entry| Self::chat_entry_visible(entry));
+            if previous.is_some_and(|previous| !(compact(previous) && compact(entry))) {
                 lines.push(Line::from(""));
             }
-            previous_compact = compact;
             match entry {
                 ChatEntry::User(text) => push_user_box(&mut lines, text, message_width),
                 ChatEntry::Assistant { text, streaming } => {
@@ -2959,18 +3063,18 @@ impl App {
                     if tool.name == "ask_user" {
                         // The question and answer are already shown in full.
                         render_question_tool(&mut lines, tool, message_width, selected);
-                        continue;
-                    }
-                    if tool.expanded {
-                        render_tool_expanded(&mut lines, tool, message_width, selected);
                     } else {
-                        render_tool_compact(&mut lines, tool, message_width, selected);
+                        if tool.expanded {
+                            render_tool_expanded(&mut lines, tool, message_width, selected);
+                        } else {
+                            render_tool_compact(&mut lines, tool, message_width, selected);
+                        }
+                        blocks.push(BlockRange {
+                            id: tool.id.clone(),
+                            start,
+                            end: lines.len(),
+                        });
                     }
-                    blocks.push(BlockRange {
-                        id: tool.id.clone(),
-                        start,
-                        end: lines.len(),
-                    });
                 }
                 ChatEntry::Pruned { removed, summary } => {
                     lines.push(border_line(width, "[Pruned]", '┌', '┐', WARNING));
@@ -2998,10 +3102,9 @@ impl App {
                     push_bulleted(&mut lines, text, width, ERROR, Style::default().fg(ERROR));
                 }
             }
-        }
-        // The prompt is away and the model has not started thinking yet.
-        if self.is_pondering() {
-            if !lines.is_empty() {
+        } else if index == self.entries.len() && self.is_pondering() {
+            // The prompt is away and the model has not started thinking yet.
+            if index > 0 {
                 lines.push(Line::from(""));
             }
             let mut spans = vec![Span::styled("› ", Style::default().fg(BORDER))];
@@ -3020,6 +3123,10 @@ impl App {
             lines.push(Line::from(spans));
         }
         RenderedChat { lines, blocks }
+    }
+
+    fn chat_entry_visible(entry: &ChatEntry) -> bool {
+        !matches!(entry, ChatEntry::Tool(tool) if tool.name == "use_skill")
     }
 
     fn handle_overlay(
@@ -4047,27 +4154,22 @@ impl App {
     }
 
     fn toggle_block(&mut self, id: &str) {
-        // Anchor the expanded block before its new lines can push its header
-        // off screen. Leave room below it for the output, even at the tail.
-        let anchor = {
-            let chat = self.render_chat(self.chat_width);
-            let Some(block) = chat.blocks.iter().find(|block| block.id == id) else {
-                return;
-            };
-            let scroll = usize::from(self.current_scroll(chat.lines.len()));
-            let row = block.start.saturating_sub(scroll).min(usize::from(self.chat_viewport) / 2);
-            block.start.saturating_sub(row).min(u16::MAX as usize) as u16
-        };
-        if let Some(expanded) = self.entries.iter_mut().find_map(|entry| match entry {
-            ChatEntry::Thinking { id: block_id, expanded, .. } if block_id.as_str() == id => Some(expanded),
-            ChatEntry::Tool(tool) if tool.id == id => Some(&mut tool.expanded),
+        let row = self.render_chat_viewport(self.chat_width).chat.blocks.iter()
+            .find(|block| block.id == id)
+            .map_or(0, |block| block.start.min(usize::from(self.chat_viewport) / 2));
+        let Some((entry, expanded)) = self.entries.iter_mut().enumerate().find_map(|(index, entry)| match entry {
+            ChatEntry::Thinking { id: block_id, expanded, .. } if block_id.as_str() == id => Some((index, expanded)),
+            ChatEntry::Tool(tool) if tool.id == id && !matches!(tool.name.as_str(), "use_skill" | "ask_user") => Some((index, &mut tool.expanded)),
             _ => None,
-        }) {
-            *expanded = !*expanded;
-            self.focused_block = Some(id.to_string());
-            self.follow_tail = false;
-            self.chat_scroll = anchor;
-        }
+        }) else {
+            return;
+        };
+        *expanded = !*expanded;
+        let rendered = self.render_chat_entry(self.chat_width, entry);
+        let line = rendered.blocks.first().map_or(0, |block| block.start);
+        self.focused_block = Some(id.to_string());
+        self.follow_tail = false;
+        self.chat_scroll = self.move_chat_position(self.chat_width, ChatPosition { entry, line }, -(row as i32));
     }
 
     fn cycle_block(&mut self, delta: i32) {
@@ -5864,6 +5966,55 @@ mod tests {
             assert!(view.block_ids().is_empty());
             assert_eq!(view.chat_lines(80), user_only.chat_lines(80));
         }
+    }
+
+    #[test]
+    fn chat_viewport_reveals_older_rows_as_it_scrolls() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.chat_viewport = 5;
+        app.chat_width = 60;
+        for index in 0..20 {
+            app.entries.push(ChatEntry::Assistant {
+                text: format!("Message {index}"),
+                streaming: false,
+            });
+        }
+
+        let full = app.chat_lines(60);
+        let tail = full.len() - 5;
+        assert_eq!(&app.render_chat_viewport(60).chat.lines[..], &full[tail..]);
+
+        app.scroll_chat(-7);
+        assert_eq!(&app.render_chat_viewport(60).chat.lines[..], &full[tail - 7..tail - 2]);
+        app.scroll_chat(-100);
+        assert_eq!(&app.render_chat_viewport(60).chat.lines[..], &full[..5]);
+        app.scroll_chat(100);
+        assert!(app.follow_tail);
+        assert_eq!(&app.render_chat_viewport(60).chat.lines[..], &full[tail..]);
+
+        assert_eq!(app.entries.len(), 20);
+        assert_eq!(app.visible_history().len(), 20);
+    }
+
+    #[test]
+    fn chat_viewport_can_follow_and_scroll_past_u16_line_offsets() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.chat_viewport = 3;
+        app.chat_width = 60;
+        for index in 0..33_000 {
+            app.entries.push(ChatEntry::Assistant {
+                text: format!("Message {index}"),
+                streaming: false,
+            });
+        }
+
+        let latest = app.render_chat_viewport(60);
+        assert_eq!(latest.chat.lines.len(), 3);
+        assert!(line_text(&latest.chat.lines[2]).contains("Message 32999"));
+        app.scroll_chat(-2);
+        let earlier = app.render_chat_viewport(60);
+        assert!(line_text(&earlier.chat.lines[2]).contains("Message 32998"));
+        assert!(!app.follow_tail);
     }
 
     #[test]

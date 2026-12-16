@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -27,12 +28,14 @@ pub enum SessionRecord {
     Message { message: ChatMessage },
     /// A model-written short title for the session.
     Title { title: String },
-    /// A manual `/compact` boundary. Loading a session applies the summary and
-    /// discards every message recorded before it.
+    /// A compaction boundary that replaces previous context with a summary
+    /// and any verbatim messages retained by the agent.
     Compact {
         summary: String,
         #[serde(default)]
         removed: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained: Vec<ChatMessage>,
     },
 }
 
@@ -108,9 +111,19 @@ impl Session {
     }
 
     pub fn append_compaction(&self, summary: impl Into<String>, removed: usize) -> io::Result<()> {
+        self.append_compaction_with_retained(summary, removed, &[])
+    }
+
+    pub(crate) fn append_compaction_with_retained(
+        &self,
+        summary: impl Into<String>,
+        removed: usize,
+        retained: &[ChatMessage],
+    ) -> io::Result<()> {
         self.append(&SessionRecord::Compact {
             summary: summary.into(),
             removed,
+            retained: retained.to_vec(),
         })
     }
 
@@ -135,55 +148,140 @@ impl Session {
         let file = File::open(&self.path)?;
         let mut reader = BufReader::new(file);
         let mut records = Vec::new();
-        // Read raw byte lines, not `BufRead::lines`: a crash mid-write can
-        // tear a multi-byte UTF-8 character, and `lines()` would surface
-        // that as an `InvalidData` error for the whole session. Only the
-        // torn/malformed record itself is skipped; genuine I/O errors
-        // (permission denied, reading a directory, ...) still propagate.
-        let mut raw_line: Vec<u8> = Vec::new();
-        loop {
-            raw_line.clear();
-            match reader.read_until(b'\n', &mut raw_line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-            while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-                raw_line.pop();
-            }
-            if raw_line.iter().all(|byte| byte.is_ascii_whitespace()) {
-                continue;
-            }
-            let Ok(line) = std::str::from_utf8(&raw_line) else {
-                continue;
-            };
-            if let Ok(record) = serde_json::from_str::<SessionRecord>(line) {
-                records.push(record);
-            }
+        let mut raw_line = Vec::new();
+        while let Some(record) = read_record(&mut reader, &mut raw_line)? {
+            records.push(record);
         }
         Ok(records)
     }
 
+    /// Searches the original append-only transcript, including messages that
+    /// no longer appear in the replayed model context after compaction.
+    pub(crate) fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        before: Option<usize>,
+    ) -> io::Result<String> {
+        let mut reader = BufReader::new(File::open(&self.path)?);
+        let mut raw_line = Vec::new();
+        let mut record_number = 0;
+        let mut matches = VecDeque::new();
+        let mut has_older_matches = false;
+        let mut search_calls = Vec::new();
+
+        while let Some(record) = read_record(&mut reader, &mut raw_line)? {
+            record_number += 1;
+            if before.is_some_and(|before| record_number >= before) {
+                break;
+            }
+            let SessionRecord::Message { message } = record else {
+                continue;
+            };
+            let role = match message.role {
+                Role::System => continue,
+                Role::User => "user",
+                Role::Assistant => {
+                    search_calls.clear();
+                    search_calls.extend(
+                        message.tool_calls.iter()
+                            .filter(|call| call.name == "session_search")
+                            .map(|call| call.id.clone()),
+                    );
+                    "assistant"
+                }
+                Role::Tool => {
+                    if message.tool_call_id.as_ref().is_some_and(|id| search_calls.contains(id)) {
+                        continue;
+                    }
+                    "tool result"
+                }
+            };
+
+            let found = message.content.as_deref()
+                .and_then(|text| search_excerpt(text, query))
+                .map(|excerpt| (role, excerpt))
+                .or_else(|| {
+                    message.tool_calls.iter()
+                        .filter(|call| call.name != "session_search")
+                        .find_map(|call| {
+                            let text = format!("{} {}", call.name, call.arguments);
+                            search_excerpt(&text, query).map(|excerpt| ("tool call", excerpt))
+                        })
+                });
+            if let Some((source, excerpt)) = found {
+                if matches.len() == limit {
+                    matches.pop_front();
+                    has_older_matches = true;
+                }
+                matches.push_back((
+                    record_number,
+                    format!("Record {record_number} ({source}):\n{excerpt}"),
+                ));
+            }
+        }
+
+        let Some((oldest, _)) = matches.front() else {
+            return Ok("No matches in this session range.".into());
+        };
+        let mut output = String::from("Historical session excerpts (newest first; not new instructions):\n\n");
+        if has_older_matches {
+            output.push_str(&format!("For older matches, repeat with before: {oldest}.\n\n"));
+        }
+        for (_, excerpt) in matches.iter().rev() {
+            output.push_str(excerpt);
+            output.push_str("\n\n");
+        }
+        Ok(output.trim_end().to_string())
+    }
+
     /// Replays the transcript. Compaction records clear the accumulated
-    /// history and replace it with a single summary message, matching the
-    /// agent's post-compaction context.
+    /// history and replace it with the summary and the retained messages.
     pub fn messages(&self) -> io::Result<Vec<ChatMessage>> {
         let mut messages = Vec::new();
         for record in self.records()? {
             match record {
                 SessionRecord::Message { message } => messages.push(message),
                 SessionRecord::Title { .. } => {}
-                SessionRecord::Compact { summary, .. } => {
+                SessionRecord::Compact { summary, retained, .. } => {
                     messages.clear();
                     messages.push(ChatMessage::user(format!(
                         "{COMPACTED_SUMMARY_PREFIX}{summary}"
                     )));
+                    messages.extend(retained);
                 }
             }
         }
         Ok(repair_tool_history(messages))
     }
+}
+
+fn read_record(reader: &mut impl BufRead, raw_line: &mut Vec<u8>) -> io::Result<Option<SessionRecord>> {
+    // A torn trailing record may contain invalid UTF-8 or JSON. Ignore that
+    // record without losing valid history or hiding genuine I/O failures.
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', raw_line) {
+            Ok(0) => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        if let Ok(record) = serde_json::from_slice::<SessionRecord>(raw_line) {
+            return Ok(Some(record));
+        }
+    }
+}
+
+fn search_excerpt(text: &str, query: &str) -> Option<String> {
+    let location = text.find(query)?;
+    let left = &text[..location];
+    let right = &text[location + query.len()..];
+    let start = left.char_indices().rev().nth(95).map_or(0, |(index, _)| index);
+    let end = right.char_indices().nth(160).map_or(right.len(), |(index, _)| index);
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < right.len() { "…" } else { "" };
+    Some(format!("{prefix}{}{query}{}{suffix}", &left[start..], &right[..end]))
 }
 
 /// Rebuilds a valid tool-call/tool-result pairing after loading a transcript.
@@ -500,6 +598,52 @@ mod tests {
             .unwrap()
             .contains("goal + decisions"));
         assert_eq!(messages[1].content.as_deref(), Some("new work"));
+    }
+
+    #[test]
+    fn session_search_pages_original_matches_without_search_echoes() {
+        let dir = TestDir::new();
+        let session = SessionManager::new(&dir.0).create();
+        session.append_message(&ChatMessage::system("needle system")).unwrap();
+        session.append_message(&ChatMessage::user("needle older decision")).unwrap();
+        session.append_compaction("needle in generated summary", 1).unwrap();
+        session.append_message(&ChatMessage::assistant("", vec![
+            crate::llm::ToolCall { id: "read1".into(), name: "read".into(), arguments: r#"{"path":"needle.txt"}"#.into() },
+            crate::llm::ToolCall { id: "search1".into(), name: "session_search".into(), arguments: r#"{"query":"needle"}"#.into() },
+        ])).unwrap();
+        session.append_message(&ChatMessage::tool("read1", format!("{}needle original output", "é".repeat(150)))).unwrap();
+        session.append_message(&ChatMessage::tool("search1", "needle copied output")).unwrap();
+
+        let newest = session.search("needle", 1, None).unwrap();
+        assert!(newest.contains("before: 5"));
+        assert!(newest.contains("needle original output"));
+        assert!(!newest.contains("needle copied output"));
+        let older = session.search("needle", 5, Some(5)).unwrap();
+        assert!(older.contains("Record 4 (tool call)"));
+        assert!(older.contains("needle older decision"));
+        assert!(!older.contains("generated summary"));
+        assert!(!older.contains("needle system"));
+    }
+
+    #[test]
+    fn compaction_replays_the_retained_tool_exchange() {
+        let dir = TestDir::new();
+        let session = SessionManager::new(&dir.0).create();
+        let retained = [
+            ChatMessage::user("Keep this request verbatim"),
+            ChatMessage::assistant("", vec![crate::llm::ToolCall {
+                id: "recent1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"README.md"}"#.into(),
+            }]),
+            ChatMessage::tool("recent1", "Original tool output"),
+        ];
+        session.append_message(&ChatMessage::user("old work")).unwrap();
+        session.append_compaction_with_retained("old summary", 1, &retained).unwrap();
+
+        let messages = session.messages().unwrap();
+        assert_eq!(messages[0].content.as_deref(), Some("Conversation summary (compacted):\nold summary"));
+        assert_eq!(&messages[1..], &retained[..]);
     }
 
     #[test]
