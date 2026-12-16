@@ -4517,7 +4517,7 @@ pub fn effort_cycle_candidates(
         for (effort, _, _) in THINKING_EFFORTS.iter().skip(1) {
             if let Some(effort) = effort {
                 seen.push(effort.canonical());
-                candidates.push(effort.clone());
+                candidates.push(Some(effort.clone()));
             }
         }
     } else {

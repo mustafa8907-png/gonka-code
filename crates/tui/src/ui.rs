@@ -543,7 +543,7 @@ fn render_slash_menu(frame: &mut Frame<'_>, input_area: Rect, app: &mut App) {
         for command in app.slash_matches() {
             let description = SLASH_COMMANDS
                 .iter()
-                .find(|(name, _)| name == command)
+                .find(|(name, _)| *name == command)
                 .map(|(_, description)| *description)
                 .unwrap_or("")
                 .to_string();
