@@ -40,9 +40,9 @@ const WARNING: Color = Color::Gray;
 const ERROR: Color = Color::White;
 pub const DIFF_REMOVED: Color = Color::Rgb(248, 113, 113);
 pub const DIFF_ADDED: Color = Color::Rgb(90, 196, 126);
-const USER_BOX_BG: Color = Color::Rgb(48, 48, 48);
-const USER_BOX_BORDER: Color = Color::Rgb(148, 148, 148);
-const USER_BOX_TEXT: Color = Color::Rgb(237, 237, 237);
+pub(crate) const USER_BOX_BG: Color = Color::Rgb(28, 28, 28);
+pub(crate) const USER_BOX_BORDER: Color = Color::White;
+pub(crate) const USER_BOX_TEXT: Color = Color::White;
 /// Subtle accent for Gonka Code's own copy (branding, notices, onboarding),
 /// so our text reads as ours without breaking the monochrome terminal theme.
 pub const OUR_TEXT: Color = Color::Rgb(164, 198, 228);
@@ -90,6 +90,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/inspector", "Show provider, session, context and effort inspector"),
     ("/quit", "Exit Gonka Code"),
     ("/q", "Exit Gonka Code"),
+    ("/exit", "Exit Gonka Code"),
 ];
 
 /// Rows of the `?` shortcuts popup.
@@ -1174,6 +1175,9 @@ impl App {
                     FooterTone::Info,
                     Some(Duration::from_secs(5)),
                 );
+            }
+            AgentEvent::SessionStarted { id } => {
+                self.session_id = Some(id);
             }
             AgentEvent::SessionTitled { title } => {
                 self.session_title = Some(title.clone());

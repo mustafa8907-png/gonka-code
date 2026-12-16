@@ -363,7 +363,7 @@ impl ToolRegistry {
             specs.push(ToolSpec {
                 name: "use_skill".into(),
                 description: format!(
-                    "Load a workspace skill's full instructions. Available: {summary}"
+                    "Load a built-in or workspace skill's full instructions. Available: {summary}"
                 ),
                 parameters: json!({
                     "type": "object",
@@ -409,14 +409,15 @@ Max 400 lines per call; truncated output names the next range."
             },
             ToolSpec {
                 name: "grep".into(),
-                description: "Search file contents for a literal substring (not a regex) and return matching lines as 'path:line: text'. Args: pattern; path (file or directory, default workspace root); include (file-name glob such as '*.rs'). Read-only, so it runs without approval."
+                description: "Search file contents for a literal substring (not a regex) and return matching lines as 'path:line: text'. Args: pattern; path (file or directory, default workspace root); include (file-name glob such as '*.rs'); context (0–5 lines on each side, default 0; marked 'path-line- text'). Read-only, so it runs without approval."
                     .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "pattern": { "type": "string" },
                         "path": { "type": "string" },
-                        "include": { "type": "string" }
+                        "include": { "type": "string" },
+                        "context": { "type": "integer", "minimum": 0, "maximum": 5 }
                     },
                     "required": ["pattern"],
                     "additionalProperties": false
@@ -476,8 +477,9 @@ Max 400 lines per call; truncated output names the next range."
                 name: "patch_file".into(),
                 description: "Replace one or more unique exact substrings in an existing file. \
 Args: path; patches (array of {search, replace} — each search must match exactly once in the \
-original content; all patches are validated before any write, so a failure leaves the file \
-unchanged); or a single {search, replace} pair. patch_file cannot create files — use create_file.".into(),
+original content and match ranges must not overlap; all patches are validated before any write, \
+so a validation failure leaves the file unchanged); or a single {search, replace} pair. \
+patch_file cannot create files — use create_file.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -519,8 +521,8 @@ created. Args: path; content (may be empty).".into(),
             ToolSpec {
                 name: "exec".into(),
                 description: "Run a shell command in the workspace; output is capped. Args: \
-cmd; timeout (seconds, 1-120, default 30); persistent (default false — run in a long-lived \
-shell whose working directory and exported variables survive between calls)."
+cmd; timeout (seconds, 1-120, default 30); persistent (Unix only, default false — run in a \
+long-lived shell whose working directory and exported variables survive between calls)."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -722,7 +724,6 @@ their labeled reports are returned together."
 
         let width = end.to_string().len();
         let mut rows: Vec<String> = Vec::new();
-        let mut emitted = 0usize;
         if include_comment {
             for (offset, line) in lines[start - 1..end].iter().enumerate() {
                 let row = format!("{:>width$} | {line}", start + offset, width = width);
@@ -731,7 +732,6 @@ their labeled reports are returned together."
                     break;
                 }
                 rows.push(row);
-                emitted += 1;
             }
         } else {
             // Block-comment state must be tracked from the file start so a
@@ -751,14 +751,9 @@ their labeled reports are returned together."
                     break;
                 }
                 rows.push(row);
-                emitted += 1;
             }
         }
-        let end = if emitted > 0 {
-            start + emitted - 1
-        } else {
-            end
-        };
+        let end = start + rows.len() + filtered - 1;
 
         let mut output = format!("{raw_path} · lines {start}-{end} of {total}");
         if filtered > 0 {
@@ -769,9 +764,9 @@ their labeled reports are returned together."
         if truncated {
             output.push_str(&format!(
                 "\n(truncated; next: read {raw_path} start {})",
-                start + emitted
+                end + 1
             ));
-        } else if emitted == 0 && filtered > 0 {
+        } else if rows.is_empty() && filtered > 0 {
             // A range made entirely of comment lines would otherwise look like
             // an empty file, and the model would re-request the same range.
             output.push_str(
@@ -804,11 +799,18 @@ their labeled reports are returned together."
             .get("include")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let context = match arguments.get("context") {
+            Some(value) => value
+                .as_u64()
+                .filter(|&count| count <= 5)
+                .ok_or("context must be an integer from 0 to 5")? as usize,
+            None => 0,
+        };
         let pattern_for_task = pattern.clone();
         // Walking and reading files is blocking IO; keep it off the async
         // runtime so a large tree cannot stall the TUI.
         let output = tokio::task::spawn_blocking(move || {
-            grep_blocking(&root, &pattern_for_task, include.as_deref())
+            grep_blocking(&root, &pattern_for_task, include.as_deref(), context)
         })
         .await
         .map_err(|error| format!("grep task failed: {error}"))??;
@@ -1299,16 +1301,18 @@ their labeled reports are returned together."
         let stderr = String::from_utf8_lossy(&stderr);
         let captured_was_capped =
             stdout.len() >= MAX_CAPTURE_BYTES || stderr.len() >= MAX_CAPTURE_BYTES;
-        let mut text = String::new();
-        if !stdout.is_empty() {
-            text.push_str(&stdout);
-        }
-        if !stderr.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&stderr);
-        }
+        // Keep diagnostics ahead of noisy stdout on failure so the tool's
+        // output cap does not hide them.
+        let streams = if status.success() {
+            [&*stdout, &*stderr]
+        } else {
+            [&*stderr, &*stdout]
+        };
+        let mut text = streams
+            .into_iter()
+            .filter(|stream| !stream.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         if captured_was_capped {
             if !text.is_empty() {
                 text.push('\n');
@@ -1545,7 +1549,12 @@ their labeled reports are returned together."
 
 /// Blocking half of `grep`: walking and reading files runs on a blocking
 /// thread so the async runtime (and the TUI) stays responsive.
-fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>) -> Result<String, String> {
+fn grep_blocking(
+    root: &Path,
+    pattern: &str,
+    include: Option<&str>,
+    context: usize,
+) -> Result<String, String> {
     let mut files = Vec::new();
     if root.is_file() {
         files.push(root.to_path_buf());
@@ -1566,14 +1575,22 @@ fn grep_blocking(root: &Path, pattern: &str, include: Option<&str>) -> Result<St
         let Ok(content) = std::fs::read_to_string(&file) else {
             continue;
         };
-        for (index, line) in content.lines().enumerate() {
+        let path = relative_to(root, &file);
+        let lines: Vec<_> = content.lines().collect();
+        let mut next_line = 0;
+        for (index, line) in lines.iter().enumerate() {
             if line.contains(pattern) {
-                output.push_str(&format!(
-                    "{}:{}: {}\n",
-                    relative_to(root, &file),
-                    index + 1,
-                    line.trim()
-                ));
+                let start = next_line.max(index.saturating_sub(context));
+                let end = (index + context + 1).min(lines.len());
+                for (offset, line) in lines[start..end].iter().enumerate() {
+                    let number = start + offset + 1;
+                    let separator = if line.contains(pattern) { ':' } else { '-' };
+                    output.push_str(&format!(
+                        "{path}{separator}{number}{separator} {}\n",
+                        line.trim()
+                    ));
+                }
+                next_line = end;
             }
         }
     }
@@ -2010,6 +2027,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_truncation_counts_hidden_comments_in_the_next_range() {
+        let dir = TestDir::new();
+        let content = format!("{}x = 1\nx = 2\n", "# comment\n".repeat(399));
+        std::fs::write(dir.path().join("a.py"), content).unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("read", json!({ "path": "a.py", "end": 401 })))
+            .await;
+
+        assert!(!outcome.is_error);
+        assert_eq!(
+            outcome.output,
+            "a.py · lines 1-400 of 401 (399 comment lines hidden; include_comment: true to show)\n\
+             (truncated; next: read a.py start 401)\n400 | x = 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_context_labels_matches_and_deduplicates_overlapping_ranges() {
+        let dir = TestDir::new();
+        std::fs::write(
+            dir.path().join("a.txt"),
+            "before\na.b\na.b again\naxb\noutside\n",
+        )
+        .unwrap();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call("grep", json!({ "pattern": "a.b", "context": 1 })))
+            .await;
+        assert!(!outcome.is_error);
+        assert_eq!(
+            outcome.output,
+            "a.txt-1- before\na.txt:2: a.b\na.txt:3: a.b again\na.txt-4- axb\n"
+        );
+    }
+
+    #[tokio::test]
     async fn read_keeps_attribute_and_preprocessor_lines() {
         let dir = TestDir::new();
         std::fs::write(
@@ -2277,6 +2331,22 @@ mod tests {
             .await;
         assert!(outcome.is_error);
         assert!(outcome.output.contains("exit 3"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_failure_keeps_stderr_visible_when_stdout_is_truncated() {
+        let dir = TestDir::new();
+        let tools = ToolRegistry::new(dir.path()).unwrap();
+        let outcome = tools
+            .execute(&call(
+                "exec",
+                json!({ "cmd": "printf '%9000s' noise; echo 'check failed' >&2; exit 3" }),
+            ))
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.starts_with("exit 3\ncheck failed\n"));
+        assert!(outcome.output.ends_with("[truncated]"));
     }
 
     #[tokio::test]

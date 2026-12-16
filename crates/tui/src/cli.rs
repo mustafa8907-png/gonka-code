@@ -40,7 +40,7 @@ const HELP: &str = "Gonka Code TUI commands:\n\
               (fetched live, incl. model-specific ones), plus the built-ins\n\
   /effort     alias for /thinking; /effort <value> (e.g. xhigh) sets it directly\n\
               /inspector  (or Alt+I) show provider, session, context and effort details\n\
-  /quit       exit (also /q)\n\
+  /quit       exit (also /q, /exit)\n\
   \n\
   Enter sends; Shift+Enter inserts a newline.\n\
   Shift+Tab switches the permission mode; ? lists shortcuts.\n\
@@ -182,15 +182,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(session), messages, notice)
                 }
                 None => {
-                    let session = manager.create();
-                    let notice = format!("no previous session; started {}", session.id());
-                    (Some(session), Vec::new(), notice)
+                    let notice =
+                        "no previous session; a new one starts with your first message".to_string();
+                    (None, Vec::new(), notice)
                 }
             }
         } else {
-            let session = manager.create();
-            let notice = format!("started session {}", session.id());
-            (Some(session), Vec::new(), notice)
+            let notice = "session starts with your first message".to_string();
+            (None, Vec::new(), notice)
         }
     } else {
         if options.resume {
@@ -207,10 +206,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let provider_model = provider.model().to_string();
     let session_id = session.as_ref().map(|session| session.id().to_string());
     let history_for_agent = history.clone();
+    let lazy_session = if options.session && session.is_none() {
+        Some(SessionManager::for_workspace(&workspace))
+    } else {
+        None
+    };
     let thinking_effort = connection
         .as_ref()
         .and_then(|connection| connection.thinking_effort.clone());
-    let agent = spawn_agent(&config, provider, session.clone(), history_for_agent)?;
+    let agent = spawn_agent(
+        &config,
+        provider,
+        session.clone(),
+        lazy_session,
+        history_for_agent,
+    )?;
     let (update_tx, mut update_rx) = mpsc::channel::<UpdateEvent>(4);
     let mut runtime = Runtime {
         workspace,
@@ -350,6 +360,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     app.push_notice("agent channel closed");
                     break;
                 };
+                if let AgentEvent::SessionStarted { id } = &agent_event {
+                    if let Ok(sessions) = SessionManager::for_workspace(&runtime.workspace).list() {
+                        if let Some(session) = sessions.into_iter().find(|session| session.id() == id.as_str()) {
+                            runtime.session = Some(session);
+                        }
+                    }
+                }
                 app.handle_event(agent_event);
                 if let Some(request) = app.pending_approval.take() {
                     if app.auto_approves(&request.tool) {
@@ -651,7 +668,7 @@ async fn submit_command(
         return Ok(false);
     }
     match text {
-        "/quit" | "/q" => {
+        "/quit" | "/q" | "/exit" => {
             let _ = runtime.agent.command_tx.send(UserCommand::Quit).await;
             return Ok(true);
         }
@@ -801,18 +818,14 @@ async fn new_session(
     app: &mut App,
     runtime: &mut Runtime,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let session = if runtime.sessions_enabled {
-        Some(SessionManager::for_workspace(&runtime.workspace).create())
+    let notice = if runtime.sessions_enabled {
+        "started a new session; it starts with your first message".to_string()
     } else {
-        None
+        "started a new in-memory session".to_string()
     };
-    let notice = session
-        .as_ref()
-        .map(|session| format!("started session {}", session.id()))
-        .unwrap_or_else(|| "started a new in-memory session".to_string());
     app.reset_chat();
     let connection = runtime.connection.clone();
-    restart_agent(app, runtime, connection, session, Vec::new(), true).await?;
+    restart_agent(app, runtime, connection, None, Vec::new(), true).await?;
     app.push_notice(notice);
     Ok(())
 }
@@ -1089,10 +1102,16 @@ async fn restart_agent(
         context_window_for_model(&provider_model),
     )?;
     app.context_window = runtime.config.context_window;
+    let lazy_session = if runtime.sessions_enabled && session.is_none() {
+        Some(SessionManager::for_workspace(&runtime.workspace))
+    } else {
+        None
+    };
     runtime.agent = spawn_agent(
         &runtime.config,
         provider,
         session.clone(),
+        lazy_session,
         history_for_agent,
     )?;
     runtime.session = session;
@@ -1121,16 +1140,23 @@ fn spawn_agent(
     config: &AgentConfig,
     provider: Arc<dyn LlmProvider>,
     session: Option<Session>,
+    lazy_session: Option<SessionManager>,
     history: Vec<ChatMessage>,
 ) -> Result<AgentHandle, AgentError> {
     let agent = Agent::new(provider, config.clone())?;
     let (command_tx, command_rx) = mpsc::channel::<UserCommand>(32);
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
     let task = tokio::spawn(async move {
-        if let Err(error) = agent
-            .run_with_session(command_rx, event_tx, session, history)
-            .await
-        {
+        let result = if let Some(manager) = lazy_session {
+            agent
+                .run_with_lazy_session(command_rx, event_tx, manager, history)
+                .await
+        } else {
+            agent
+                .run_with_session(command_rx, event_tx, session, history)
+                .await
+        };
+        if let Err(error) = result {
             eprintln!("[agent stopped] {error}");
         }
     });
@@ -1269,7 +1295,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q\n\
+         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q, /exit\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );

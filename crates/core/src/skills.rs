@@ -2,7 +2,8 @@
 //! (AGENTS.md, CLAUDE.md, .cursorrules) or skill definitions (SKILL.md under
 //! `skills/`, `.claude/skills/`, `.cursor/rules/`), they are registered as
 //! skills: the three instruction files are also injected into the system
-//! prompt, the rest load on demand through the `use_skill` tool.
+//! prompt, the rest load on demand through the `use_skill` tool. Built-in
+//! guidance is available on demand unless a workspace skill of the same name exists.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,37 @@ use tokio::fs;
 const MAX_SKILL_CHARS: usize = 8_000;
 /// Combined cap for injected instruction files (AGENTS.md et al).
 const MAX_INJECTED_CHARS: usize = 8_000;
+
+// Only names and descriptions are advertised. The guidance is loaded on demand.
+const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
+    (
+        "ui-design",
+        "design or change a web, app or terminal interface",
+        "Start with the user's design direction and inspect the nearest comparable screen. \
+         Reuse existing components, tokens and interaction patterns. Give the main action a clear \
+         hierarchy; check layout with long content and at relevant screen or terminal sizes. Check \
+         keyboard and focus behavior and the loading, empty and error states that apply. Use a \
+         rendered preview or snapshot when available and report what you could actually verify.",
+    ),
+    (
+        "code-change",
+        "implement or refactor nontrivial behavior",
+        "Trace the normal entry point and relevant callers before editing. Reuse the repository's \
+         representations and APIs; keep behavior outside the request stable. Where the change \
+         affects stored data, retries or partial failures, follow existing compatibility and \
+         recovery rules. Use the repository's checks and add a focused regression test when \
+         existing coverage would miss the changed behavior.",
+    ),
+    (
+        "code-review",
+        "review code or a diff for defects and regressions",
+        "Trace changed paths and their callers. Look for correctness, regressions, data loss and \
+         meaningful test gaps. Report actionable findings in severity order with file and line \
+         references, the conditions that trigger each issue, and its impact. Separate confirmed \
+         issues from uncertainty. If no actionable issue is found, say so and note material \
+         verification gaps.",
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -141,19 +173,29 @@ impl SkillRegistry {
                     format!("{} ({})", skill.name, skill.description)
                 }
             })
+            .chain(
+                BUILTIN_SKILLS
+                    .iter()
+                    .filter(|(name, _, _)| self.skill(name).is_none())
+                    .map(|(name, description, _)| format!("{name} ({description})")),
+            )
             .collect::<Vec<_>>()
             .join(", ")
     }
 
     /// Reads a skill's content, trimmed to the character cap.
     pub async fn load(&self, name: &str) -> Result<String, String> {
-        let skill = self
-            .skill(name)
-            .ok_or_else(|| format!("unknown skill: {name}; available: {}", self.summary()))?;
-        let content = fs::read_to_string(&skill.path)
-            .await
-            .map_err(|error| format!("{}: {error}", skill.path.display()))?;
-        Ok(truncate_chars(content, MAX_SKILL_CHARS))
+        if let Some(skill) = self.skill(name) {
+            let content = fs::read_to_string(&skill.path)
+                .await
+                .map_err(|error| format!("{}: {error}", skill.path.display()))?;
+            return Ok(truncate_chars(content, MAX_SKILL_CHARS));
+        }
+        BUILTIN_SKILLS
+            .iter()
+            .find(|(skill, _, _)| skill.eq_ignore_ascii_case(name))
+            .map(|(_, _, guidance)| guidance.to_string())
+            .ok_or_else(|| format!("unknown skill: {name}; available: {}", self.summary()))
     }
 
     /// Instruction-file contents for the system prompt, oldest-first order
@@ -247,6 +289,9 @@ mod tests {
         .await
         .unwrap();
         fs::write(dir.join(".claude/skills/audit/SKILL.md"), "# Audit\ncheck deps").await.unwrap();
+        fs::write(dir.join("skills/ui-design.md"), "# Workspace UI guidance")
+            .await
+            .unwrap();
 
         let registry = SkillRegistry::discover(&dir);
         let names: Vec<&str> = registry
@@ -254,15 +299,27 @@ mod tests {
             .iter()
             .map(|skill| skill.name.as_str())
             .collect();
-        assert_eq!(names, vec!["scout", "audit"]);
+        assert_eq!(names, vec!["scout", "ui-design", "audit"]);
         assert_eq!(registry.injected_names(), vec!["agents"]);
 
         let scout = registry.load("scout").await.unwrap();
         assert!(scout.contains("Read the repo map first."));
+        assert_eq!(
+            registry.load("UI-DESIGN").await.unwrap(),
+            "# Workspace UI guidance"
+        );
+        assert_eq!(registry.summary().matches("ui-design").count(), 1);
+        assert!(registry.summary().contains("code-review ("));
+        assert!(registry
+            .load("code-review")
+            .await
+            .unwrap()
+            .contains("severity order"));
         assert!(registry.load("nope").await.is_err());
 
         let injected = registry.injected_text().await;
         assert!(injected.contains("always run cargo fmt"));
+        assert!(!injected.contains("severity order"));
 
         fs::remove_dir_all(&dir).await.unwrap();
     }

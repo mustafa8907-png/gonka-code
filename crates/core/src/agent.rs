@@ -21,7 +21,7 @@ use crate::llm::{
 use crate::permissions::{decide, Decision, PermissionMode};
 use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
-use crate::session::{Session, COMPACTED_SUMMARY_PREFIX};
+use crate::session::{Session, SessionManager, COMPACTED_SUMMARY_PREFIX};
 use crate::skills::SkillRegistry;
 use crate::tools::{ApprovedPatchPreview, ToolOutcome, ToolRegistry};
 
@@ -210,9 +210,32 @@ impl Agent {
     /// again, so `--resume` does not duplicate the transcript.
     pub async fn run_with_session(
         self,
+        commands: Receiver<UserCommand>,
+        events: Sender<AgentEvent>,
+        session: Option<Session>,
+        history: Vec<ChatMessage>,
+    ) -> Result<(), AgentError> {
+        self.run_inner(commands, events, session, None, history).await
+    }
+
+    /// Runs the agent with a session that is created lazily when the first
+    /// prompt arrives. Until then no session id or transcript exists.
+    pub async fn run_with_lazy_session(
+        self,
+        commands: Receiver<UserCommand>,
+        events: Sender<AgentEvent>,
+        manager: SessionManager,
+        history: Vec<ChatMessage>,
+    ) -> Result<(), AgentError> {
+        self.run_inner(commands, events, None, Some(manager), history).await
+    }
+
+    async fn run_inner(
+        self,
         mut commands: Receiver<UserCommand>,
         events: Sender<AgentEvent>,
         session: Option<Session>,
+        lazy_manager: Option<SessionManager>,
         history: Vec<ChatMessage>,
     ) -> Result<(), AgentError> {
         let repo_map = RepoMap::build(&self.config.workspace, self.config.repo_map_tokens);
@@ -224,15 +247,17 @@ impl Agent {
         ));
         let mut messages = vec![system.clone()];
         let mut session = session;
-        if history.is_empty() {
-            record_message(&mut session, &system);
-        } else {
+        let resumed = !history.is_empty();
+        if resumed {
             for message in history {
                 if message.role != Role::System {
                     messages.push(message);
                 }
             }
         }
+        // The system message is recorded with the first persisted message, so
+        // starting a session never creates an empty transcript by itself.
+        let mut system_recorded = resumed;
 
         let mut pruner = ContextPruner::new(
             self.config.prune_after_turns,
@@ -257,8 +282,50 @@ impl Agent {
                     if text.is_empty() {
                         continue;
                     }
+                    let lazy_new = session.is_none() && lazy_manager.is_some();
                     pruner.begin_turn();
-                    push_message(&mut messages, &mut session, ChatMessage::user(text));
+                    let user_message = ChatMessage::user(text);
+                    if lazy_new {
+                        // Hold the first message in memory until the model has
+                        // chosen a title; the session is only created and
+                        // saved after that.
+                        messages.push(user_message.clone());
+                    } else {
+                        ensure_system_recorded(&mut session, &system, &mut system_recorded);
+                        push_message(&mut messages, &mut session, user_message.clone());
+                    }
+                    let mut pending_title = None;
+                    if !titled {
+                        titled = true;
+                        let already_titled = session
+                            .as_ref()
+                            .is_some_and(|session| session.title().ok().flatten().is_some());
+                        if (lazy_new || session.is_some()) && !already_titled {
+                            pending_title = self.request_title(text).await;
+                        }
+                    }
+                    if lazy_new {
+                        if let Some(manager) = lazy_manager.as_ref() {
+                            let created = manager.create();
+                            let id = created.id().to_string();
+                            session = Some(created);
+                            ensure_system_recorded(&mut session, &system, &mut system_recorded);
+                            record_message(&mut session, &user_message);
+                            if let Some(title) = pending_title.as_ref() {
+                                if let Some(session) = session.as_ref() {
+                                    let _ = session.append_title(title.clone());
+                                }
+                            }
+                            emit(&events, AgentEvent::SessionStarted { id }).await?;
+                        }
+                    } else if let Some(title) = pending_title.as_ref() {
+                        if let Some(session) = session.as_ref() {
+                            let _ = session.append_title(title.clone());
+                        }
+                    }
+                    if let Some(title) = pending_title {
+                        emit(&events, AgentEvent::SessionTitled { title }).await?;
+                    }
                     let outcome = self
                         .run_turn(
                             &mut messages,
@@ -275,10 +342,6 @@ impl Agent {
                         .await?;
                     if outcome == TurnOutcome::Quit {
                         break;
-                    }
-                    if !titled {
-                        titled = true;
-                        self.generate_title(&messages, &events, &session).await?;
                     }
                 }
                 UserCommand::Compact => {
@@ -317,6 +380,7 @@ impl Agent {
                 }
                 UserCommand::SetPermissionMode(mode) => {
                     self.mode.store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+                    ensure_system_recorded(&mut session, &system, &mut system_recorded);
                     push_message(&mut messages, &mut session, ChatMessage::user(format!(
                         "[permission mode set to {}]", mode.label()
                     )));
@@ -344,28 +408,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Asks the model for a short session title once, after the first turn.
-    /// Title generation is best-effort: any failure is ignored.
-    async fn generate_title(
-        &self,
-        messages: &[ChatMessage],
-        events: &Sender<AgentEvent>,
-        session: &Option<Session>,
-    ) -> Result<(), AgentError> {
-        let Some(session) = session else {
-            return Ok(());
-        };
-        if session.title().ok().flatten().is_some() {
-            return Ok(());
-        }
-        let Some(first) = messages
-            .iter()
-            .find(|message| message.role == Role::User)
-            .and_then(|message| message.content.as_deref())
-        else {
-            return Ok(());
-        };
-        let excerpt: String = first.chars().take(1_200).collect();
+    /// Asks the model for a short session title from the first user request.
+    /// Title generation is best-effort: any failure yields `None`.
+    async fn request_title(&self, first_request: &str) -> Option<String> {
+        let excerpt: String = first_request.chars().take(1_200).collect();
         let request = ChatRequest {
             messages: vec![
                 ChatMessage::system(
@@ -382,7 +428,7 @@ impl Agent {
         )
         .await
         else {
-            return Ok(());
+            return None;
         };
 
         let mut title = String::new();
@@ -399,12 +445,7 @@ impl Agent {
         let _ = tokio::time::timeout(Duration::from_secs(20), collect).await;
 
         let title = clean_title(&title);
-        if title.is_empty() {
-            return Ok(());
-        }
-        let _ = session.append_title(&title);
-        emit(events, AgentEvent::SessionTitled { title }).await?;
-        Ok(())
+        (!title.is_empty()).then_some(title)
     }
 
     /// Runs one model request and consumes its stream, honoring cancel/quit
@@ -2023,6 +2064,20 @@ fn record_message(session: &mut Option<Session>, message: &ChatMessage) {
         // stop the agent loop.
         let _ = session.append_message(message);
     }
+}
+
+/// Persists the system message once, right before the first message that
+/// materialises a transcript.
+fn ensure_system_recorded(
+    session: &mut Option<Session>,
+    system: &ChatMessage,
+    recorded: &mut bool,
+) {
+    if *recorded || session.is_none() {
+        return;
+    }
+    record_message(session, system);
+    *recorded = true;
 }
 
 fn push_message(

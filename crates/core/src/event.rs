@@ -61,6 +61,8 @@ pub enum AgentEvent {
     AutoCompacted { removed: usize },
     /// A model-written short title for the current session.
     SessionTitled { title: String },
+    /// A new session was created lazily when the first prompt arrived.
+    SessionStarted { id: String },
     /// A `/undo` restored the newest checkpoint. `paths` are the
     /// workspace-relative files that were restored or removed.
     Undone { paths: Vec<String> },

@@ -66,7 +66,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cache_write_per_million: env_f64("GONKA_CACHE_WRITE_PRICE", input_price * 1.25)?,
     };
 
-    let (session, history) = if options.session {
+    let (session, lazy_session, history) = if options.session {
         let manager = SessionManager::for_workspace(&workspace);
         if options.resume {
             match manager.latest_with_messages()? {
@@ -77,32 +77,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         messages.len(),
                         session.path().display()
                     );
-                    (Some(session), messages)
+                    (Some(session), None, messages)
                 }
                 None => {
-                    let session = manager.create();
-                    println!(
-                        "no previous session; started {} <- {}",
-                        session.id(),
-                        session.path().display()
-                    );
-                    (Some(session), Vec::new())
+                    println!("no previous session; a new one starts with your first message");
+                    (None, Some(manager), Vec::new())
                 }
             }
         } else {
-            let session = manager.create();
-            println!(
-                "session {} <- {}",
-                session.id(),
-                session.path().display()
-            );
-            (Some(session), Vec::new())
+            (None, Some(manager), Vec::new())
         }
     } else {
         if options.resume {
             eprintln!("warning: --resume ignored because sessions are disabled");
         }
-        (None, Vec::new())
+        (None, None, Vec::new())
     };
 
     println!(
@@ -121,10 +110,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (command_tx, command_rx) = mpsc::channel::<UserCommand>(32);
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
     let agent_task = tokio::spawn(async move {
-        if let Err(error) = agent
-            .run_with_session(command_rx, event_tx, session, history)
-            .await
-        {
+        let result = if let Some(manager) = lazy_session {
+            agent
+                .run_with_lazy_session(command_rx, event_tx, manager, history)
+                .await
+        } else {
+            agent
+                .run_with_session(command_rx, event_tx, session, history)
+                .await
+        };
+        if let Err(error) = result {
             eprintln!("[agent stopped] {error}");
         }
     });
@@ -224,7 +219,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     io::stdout().flush()?;
                     continue;
                 }
-                if matches!(line.as_str(), "/quit" | "/exit") {
+                if matches!(line.as_str(), "/quit" | "/exit" | "/q") {
                     let _ = command_tx.send(UserCommand::Quit).await;
                     break;
                 }
@@ -411,6 +406,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    AgentEvent::SessionStarted { id } => {
+                        end_stream(&mut streamed);
+                        println!("[session] started {id}");
+                    }
                     AgentEvent::SessionTitled { title } => {
                         end_stream(&mut streamed);
                         println!("[session] {title}");
@@ -515,7 +514,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
-         commands: /help, /compact, /undo, /plan, /todos, /quit; approvals: y = allow, n = deny"
+         commands: /help, /compact, /undo, /plan, /todos, /quit, /q, /exit; approvals: y = allow, n = deny"
     );
 }
 

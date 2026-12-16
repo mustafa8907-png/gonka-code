@@ -17,7 +17,8 @@ use crate::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
         catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
         Overlay,
-        PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ThinkingEffortRow, ACCENT, OUR_TEXT,
+        PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ThinkingEffortRow, ACCENT,
+        OUR_TEXT, USER_BOX_BG, USER_BOX_BORDER, USER_BOX_TEXT,
     },
     input::InputEditor,
     providers::{unix_now_secs, Connection, ProviderKind, GONKA_BROKERS},
@@ -62,7 +63,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     let compact = area.height < 16;
-    let input_height = app.input_line_count().clamp(1, 3) as u16;
+    let input_lines = app.input_line_count().clamp(1, 3) as u16;
+    // The composer is framed like the user message box: one border row above
+    // and one below, unless the terminal is too short for the extra rows.
+    let input_height = if compact { input_lines } else { input_lines + 2 };
     let footer = app.footer_status();
     let approval = app.pending_approval.clone();
     let question = app.pending_question.clone();
@@ -145,7 +149,11 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     render_status_row(frame, chunks[index], app);
     index += 1;
     let input_area = chunks[index];
-    render_input(frame, input_area, app);
+    if compact {
+        render_input(frame, input_area, app);
+    } else {
+        render_input_boxed(frame, input_area, app);
+    }
     index += 1;
     if let Some(status) = footer {
         render_footer(frame, chunks[index], &status);
@@ -376,6 +384,60 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let viewport = app.input.viewport(area.height as usize, text_area.width as usize);
     frame.render_widget(
         Paragraph::new(viewport.lines.join("\n")).style(Style::default().fg(TEXT)),
+        text_area,
+    );
+    if app.overlay.is_none() && app.pending_approval.is_none() {
+        frame.set_cursor_position((text_area.x + viewport.cursor.0, text_area.y + viewport.cursor.1));
+    }
+}
+
+fn render_input_boxed(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
+    if area.width < 6 || area.height < 3 {
+        render_input(frame, area, app);
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(USER_BOX_BORDER))
+        .style(Style::default().bg(USER_BOX_BG));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 4 || inner.height == 0 {
+        return;
+    }
+    let prompt_width = 2;
+    let text_style = Style::default().fg(USER_BOX_TEXT).bg(USER_BOX_BG);
+    frame.render_widget(
+        Paragraph::new(Span::styled("> ", text_style)),
+        Rect { width: prompt_width.min(inner.width), ..inner },
+    );
+    let text_area = Rect {
+        x: inner.x + prompt_width,
+        y: inner.y,
+        width: inner.width.saturating_sub(prompt_width),
+        height: inner.height,
+    };
+    if app.input.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "Type your message or @path/to/file",
+                Style::default().fg(DIM).bg(USER_BOX_BG),
+            )),
+            Rect {
+                x: text_area.x + 1,
+                width: text_area.width.saturating_sub(1),
+                ..text_area
+            },
+        );
+        if app.overlay.is_none() && app.pending_approval.is_none() && app.pending_question.is_none() {
+            frame.set_cursor_position((text_area.x, text_area.y));
+        }
+        return;
+    }
+    let viewport = app.input.viewport(inner.height as usize, text_area.width as usize);
+    frame.render_widget(
+        Paragraph::new(viewport.lines.join("\n")).style(text_style),
         text_area,
     );
     if app.overlay.is_none() && app.pending_approval.is_none() {
@@ -2540,10 +2602,16 @@ mod tests {
         }
         draw_once(&mut terminal, &mut app);
         let buffer = terminal.backend().buffer();
-        let row = (0..24).rev().find(|row| buffer[(0, *row)].symbol() == ">").unwrap();
-        assert_eq!(buffer[(0, row)].symbol(), ">");
-        assert_eq!(buffer[(2, row)].symbol(), "h");
-        assert_eq!(buffer[(3, row)].symbol(), "i");
+        let row = (0..24)
+            .rev()
+            .find(|row| (0..100).any(|col| buffer[(col, *row)].symbol() == ">"))
+            .unwrap();
+        let prompt_col = (0..100)
+            .find(|col| buffer[(*col, row)].symbol() == ">")
+            .unwrap();
+        assert_eq!(buffer[(prompt_col, row)].symbol(), ">");
+        assert_eq!(buffer[(prompt_col + 2, row)].symbol(), "h");
+        assert_eq!(buffer[(prompt_col + 3, row)].symbol(), "i");
     }
 
     #[test]
