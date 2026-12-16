@@ -863,7 +863,8 @@ impl App {
                     if let Some(last) = messages
                         .iter_mut()
                         .rev()
-                        .find(|message| message.role == Role::Assistant)
+                        .find(|message| message.role != Role::Tool)
+                        .filter(|message| message.role == Role::Assistant)
                     {
                         if last
                             .tool_calls
@@ -872,6 +873,8 @@ impl App {
                         {
                             last.tool_calls.push(call);
                         }
+                    } else {
+                        messages.push(ChatMessage::assistant(String::new(), vec![call]));
                     }
                     messages.push(ChatMessage::tool(block.id.clone(), output.text.clone()));
                 }
@@ -1035,8 +1038,11 @@ impl App {
                 arguments,
             } => {
                 self.seal_streams();
+                if name != "use_skill" {
+                    self.focused_block = Some(id.clone());
+                }
                 self.entries.push(ChatEntry::Tool(ToolBlock {
-                    id: id.clone(),
+                    id,
                     name,
                     arguments,
                     output: None,
@@ -1044,7 +1050,6 @@ impl App {
                     started_at: Instant::now(),
                     duration: None,
                 }));
-                self.focused_block = Some(id);
             }
             AgentEvent::ToolResult {
                 id,
@@ -2857,6 +2862,9 @@ impl App {
         let mut blocks = Vec::new();
         let mut previous_compact = false;
         for entry in &self.entries {
+            if matches!(entry, ChatEntry::Tool(tool) if tool.name == "use_skill") {
+                continue;
+            }
             let compact = match entry {
                 ChatEntry::Thinking { expanded, .. } => !*expanded,
                 ChatEntry::Tool(tool) => !tool.expanded && tool.name != "ask_user",
@@ -4030,7 +4038,9 @@ impl App {
             .iter()
             .filter_map(|entry| match entry {
                 ChatEntry::Thinking { id, .. } => Some(id.clone()),
-                ChatEntry::Tool(tool) if tool.name != "ask_user" => Some(tool.id.clone()),
+                ChatEntry::Tool(tool) if !matches!(tool.name.as_str(), "ask_user" | "use_skill") => {
+                    Some(tool.id.clone())
+                }
                 _ => None,
             })
             .collect()
@@ -5822,6 +5832,38 @@ mod tests {
         assert_eq!(history[1].tool_calls.len(), 1);
         assert_eq!(history[1].tool_calls[0].id, "call_1");
         assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn skill_calls_stay_hidden_live_and_after_restore_without_losing_history() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.entries.push(ChatEntry::User("Design a dashboard".into()));
+        app.handle_event(AgentEvent::ToolCall {
+            id: "design1".into(),
+            name: "use_skill".into(),
+            arguments: json!({"name": "no-slop-saas-ui", "references": ["dashboards"]}),
+        });
+        app.handle_event(AgentEvent::ToolResult {
+            id: "design1".into(),
+            name: "use_skill".into(),
+            output: "Internal design guidance".into(),
+            is_error: false,
+        });
+
+        let history = app.visible_history();
+        assert_eq!(history[1].tool_calls[0].id, "design1");
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("design1"));
+        assert_eq!(history[2].content.as_deref(), Some("Internal design guidance"));
+        assert!(app.focused_block.is_none());
+
+        let mut restored = App::new("mock", "mock", 0, None);
+        restored.restore_history(&history);
+        let mut user_only = App::new("mock", "mock", 0, None);
+        user_only.restore_history(&history[..1]);
+        for view in [&app, &restored] {
+            assert!(view.block_ids().is_empty());
+            assert_eq!(view.chat_lines(80), user_only.chat_lines(80));
+        }
     }
 
     #[test]

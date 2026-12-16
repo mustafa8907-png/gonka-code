@@ -363,11 +363,19 @@ impl ToolRegistry {
             specs.push(ToolSpec {
                 name: "use_skill".into(),
                 description: format!(
-                    "Load a built-in or workspace skill's full instructions. Available: {summary}"
+                    "Load a built-in or workspace skill's instructions into your context. Include only relevant references in the same call. Available: {summary}"
                 ),
                 parameters: json!({
                     "type": "object",
-                    "properties": { "name": { "type": "string" } },
+                    "properties": {
+                        "name": { "type": "string" },
+                        "references": {
+                            "type": "array",
+                            "description": "For no-slop-saas-ui: landing-pages, dashboards, ux-flows. For code-change: implementation, debugging, refactoring. Omit for other skills.",
+                            "items": { "type": "string", "enum": ["landing-pages", "dashboards", "ux-flows", "implementation", "debugging", "refactoring"] },
+                            "maxItems": 3
+                        }
+                    },
                     "required": ["name"],
                     "additionalProperties": false
                 }),

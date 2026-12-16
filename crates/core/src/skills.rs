@@ -9,13 +9,58 @@ use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
-/// Upper bound for a single loaded skill, mirroring the tool output cap.
+/// Upper bound for each skill document or reference.
 const MAX_SKILL_CHARS: usize = 8_000;
+/// Bound the combined response without cutting any selected reference in half.
+const MAX_SKILL_RESPONSE_CHARS: usize = 16_000;
 /// Combined cap for injected instruction files (AGENTS.md et al).
 const MAX_INJECTED_CHARS: usize = 8_000;
 
+const DESIGN_SKILL: &str = "no-slop-saas-ui";
+const CODE_CHANGE_SKILL: &str = "code-change";
+const DESIGN_REFERENCES: &[(&str, &str, &str)] = &[
+    (
+        "landing-pages",
+        "landing-pages.md",
+        include_str!("../../../skills/design/references/landing-pages.md"),
+    ),
+    (
+        "dashboards",
+        "dashboards.md",
+        include_str!("../../../skills/design/references/dashboards.md"),
+    ),
+    (
+        "ux-flows",
+        "ux-flows.md",
+        include_str!("../../../skills/design/references/ux-flows.md"),
+    ),
+];
+
+const CODE_CHANGE_REFERENCES: &[(&str, &str, &str)] = &[
+    (
+        "implementation",
+        "implementation.md",
+        include_str!("../../../skills/code-change/references/implementation.md"),
+    ),
+    (
+        "debugging",
+        "debugging.md",
+        include_str!("../../../skills/code-change/references/debugging.md"),
+    ),
+    (
+        "refactoring",
+        "refactoring.md",
+        include_str!("../../../skills/code-change/references/refactoring.md"),
+    ),
+];
+
 // Only names and descriptions are advertised. The guidance is loaded on demand.
 const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
+    (
+        DESIGN_SKILL,
+        "substantive SaaS web UI/UX design, redesign, implementation, or UX review; optional references for landing pages, dashboards, and UX flows",
+        include_str!("../../../skills/design/SKILL.md"),
+    ),
     (
         "ui-design",
         "design or change a web, app or terminal interface",
@@ -26,22 +71,14 @@ const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
          rendered preview or snapshot when available and report what you could actually verify.",
     ),
     (
-        "code-change",
-        "implement or refactor nontrivial behavior",
-        "Trace the normal entry point and relevant callers before editing. Reuse the repository's \
-         representations and APIs; keep behavior outside the request stable. Where the change \
-         affects stored data, retries or partial failures, follow existing compatibility and \
-         recovery rules. Use the repository's checks and add a focused regression test when \
-         existing coverage would miss the changed behavior.",
+        CODE_CHANGE_SKILL,
+        "implement a substantial feature, debug a failure, or refactor without changing behavior",
+        include_str!("../../../skills/code-change/SKILL.md"),
     ),
     (
         "code-review",
         "review code or a diff for defects and regressions",
-        "Trace changed paths and their callers. Look for correctness, regressions, data loss and \
-         meaningful test gaps. Report actionable findings in severity order with file and line \
-         references, the conditions that trigger each issue, and its impact. Separate confirmed \
-         issues from uncertainty. If no actionable issue is found, say so and note material \
-         verification gaps.",
+        include_str!("../../../skills/code-review/SKILL.md"),
     ),
 ];
 
@@ -198,6 +235,59 @@ impl SkillRegistry {
             .ok_or_else(|| format!("unknown skill: {name}; available: {}", self.summary()))
     }
 
+    pub(crate) async fn load_with_references(
+        &self,
+        name: &str,
+        references: &[String],
+    ) -> Result<String, String> {
+        if references.is_empty() {
+            return self.load(name).await;
+        }
+        let available = if name.eq_ignore_ascii_case(DESIGN_SKILL) {
+            DESIGN_REFERENCES
+        } else if name.eq_ignore_ascii_case(CODE_CHANGE_SKILL) {
+            CODE_CHANGE_REFERENCES
+        } else {
+            return Err(format!("skill `{name}` does not support references"));
+        };
+        if let Some(unknown) = references
+            .iter()
+            .find(|reference| !available.iter().any(|(id, _, _)| *id == reference.as_str()))
+        {
+            let names = available.iter().map(|(id, _, _)| *id).collect::<Vec<_>>();
+            return Err(format!(
+                "unknown reference `{unknown}` for `{name}`; use {}",
+                names.join(", ")
+            ));
+        }
+
+        let mut content = self.load(name).await?;
+        let workspace_skill = self.skill(name);
+        for &(id, file, bundled) in available {
+            if !references.iter().any(|reference| reference.as_str() == id) {
+                continue;
+            }
+            let reference = if let Some(skill) = workspace_skill {
+                let path = skill.path.with_file_name("references").join(file);
+                let text = fs::read_to_string(&path)
+                    .await
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                truncate_chars(text, MAX_SKILL_CHARS)
+            } else {
+                bundled.to_string()
+            };
+            if content.chars().count() + 2 + reference.chars().count() > MAX_SKILL_RESPONSE_CHARS {
+                return Err(
+                    "combined skill response exceeds 16,000 characters; request fewer references"
+                        .into(),
+                );
+            }
+            content.push_str("\n\n");
+            content.push_str(&reference);
+        }
+        Ok(content)
+    }
+
     /// Instruction-file contents for the system prompt, oldest-first order
     /// (AGENTS.md, CLAUDE.md, .cursorrules) under a shared character cap.
     pub fn injected_names(&self) -> Vec<String> {
@@ -268,6 +358,34 @@ fn truncate_chars(mut text: String, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn built_in_coding_workflows_load_only_the_requested_guidance() {
+        let registry = SkillRegistry::default();
+        let workflows = [
+            ("implementation", "# Feature Implementation"),
+            ("debugging", "# Debugging and Bug Fixes"),
+            ("refactoring", "# Behavior-Preserving Refactoring"),
+        ];
+        for (reference, _) in workflows {
+            let content = registry
+                .load_with_references("code-change", &[reference.into()])
+                .await
+                .unwrap();
+            assert!(content.contains("# Code Change"));
+            for (candidate, heading) in workflows {
+                assert_eq!(content.contains(heading), candidate == reference);
+            }
+        }
+
+        let review = registry.load("code-review").await.unwrap();
+        assert!(review.contains("# Code Review"));
+        assert!(!review.contains("# Code Change"));
+        assert!(registry
+            .load_with_references("code-change", &["dashboards".into()])
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn discovers_instruction_files_and_skills() {

@@ -926,7 +926,16 @@ impl Agent {
                             is_error: true,
                         }
                     } else {
-                        match self.skills.load(name).await {
+                        let result = match arguments.get("references") {
+                            Some(value) => match serde_json::from_value::<Vec<String>>(value.clone()) {
+                                Ok(references) if references.len() <= 3 => {
+                                    self.skills.load_with_references(name, &references).await
+                                }
+                                _ => Err("references must be an array of at most three names".into()),
+                            },
+                            None => self.skills.load(name).await,
+                        };
+                        match result {
                             Ok(content) => ToolOutcome {
                                 output: content,
                                 is_error: false,
@@ -2593,12 +2602,14 @@ mod tests {
     /// auto-mode approver).
     struct ScriptedProvider {
         responses: Mutex<Vec<Vec<LlmEvent>>>,
+        requests: Mutex<Vec<ChatRequest>>,
     }
 
     impl ScriptedProvider {
         fn new(responses: Vec<Vec<LlmEvent>>) -> Self {
             Self {
                 responses: Mutex::new(responses),
+                requests: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2612,7 +2623,8 @@ mod tests {
             "scripted"
         }
 
-        fn stream_chat<'a>(&'a self, _request: ChatRequest) -> LlmFuture<'a> {
+        fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a> {
+            self.requests.lock().unwrap().push(request);
             let mut responses = self.responses.lock().unwrap();
             let events = if responses.is_empty() {
                 vec![LlmEvent::Delta("done".into()), LlmEvent::Done]
@@ -3539,6 +3551,49 @@ mod tests {
 
         commands.send(UserCommand::Quit).await.unwrap();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn design_skill_and_selected_reference_reach_the_next_model_request() {
+        let dir = TestDir::new();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("design1".into()),
+                    name: Some("use_skill".into()),
+                    arguments: Some(
+                        r#"{"name":"no-slop-saas-ui","references":["dashboards"]}"#.into(),
+                    ),
+                },
+                LlmEvent::Done,
+            ],
+            vec![LlmEvent::Delta("Dashboard proposal".into()), LlmEvent::Done],
+        ]));
+        let (commands, mut events, task) =
+            spawn_with_provider(provider.clone(), &dir, PermissionMode::Ask);
+
+        commands
+            .send(UserCommand::Prompt("Design an analytics dashboard".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+        assert!(seen.iter().any(
+            |event| matches!(event, AgentEvent::TokenStream(text) if text == "Dashboard proposal")
+        ));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].tools.iter().any(|tool| tool.name == "use_skill"));
+        let result = requests[1].messages.last().unwrap();
+        assert_eq!(result.role, Role::Tool);
+        assert_eq!(result.tool_call_id.as_deref(), Some("design1"));
+        let content = result.content.as_deref().unwrap();
+        assert!(content.contains("# No-Slop Modern SaaS UI/UX Design"));
+        assert!(content.contains("# Dashboards and Data-Rich Product UI"));
+        assert!(!content.contains("# Landing Pages and Marketing Sites"));
     }
 
     #[tokio::test]
