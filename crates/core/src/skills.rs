@@ -80,6 +80,11 @@ const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
         "review code or a diff for defects and regressions",
         include_str!("../../../skills/code-review/SKILL.md"),
     ),
+    (
+        "security-audit",
+        "defensive cybersecurity audits and static vulnerability reviews of code, diffs, dependencies, or configuration",
+        include_str!("../../../skills/security-audit/SKILL.md"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

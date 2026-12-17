@@ -4273,6 +4273,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn security_audit_skill_is_advertised_and_loaded_in_an_empty_workspace() {
+        let dir = TestDir::new();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("audit1".into()),
+                    name: Some("use_skill".into()),
+                    arguments: Some(r#"{"name":"security-audit"}"#.into()),
+                },
+                LlmEvent::Done,
+            ],
+            vec![LlmEvent::Delta("Audit summary".into()), LlmEvent::Done],
+        ]));
+        let (commands, mut events, task) =
+            spawn_with_provider(provider.clone(), &dir, PermissionMode::Ask);
+
+        commands
+            .send(UserCommand::Prompt(
+                "Bu değişikliği güvenlik açıkları için incele.".into(),
+            ))
+            .await
+            .unwrap();
+        until_done(&mut events).await;
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].messages.iter().any(|message| {
+            message.role == Role::System
+                && message.content.as_deref().is_some_and(|text| {
+                    text.contains("call use_skill with name security-audit")
+                        && !text.contains("# Defensive Security Audit")
+                })
+        }));
+        assert!(requests[0].tools.iter().any(|tool| {
+            tool.name == "use_skill" && tool.description.contains("security-audit (")
+        }));
+        let result = requests[1].messages.last().unwrap();
+        assert_eq!(result.role, Role::Tool);
+        assert_eq!(result.tool_call_id.as_deref(), Some("audit1"));
+        assert!(result
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("# Defensive Security Audit"));
+    }
+
+    #[tokio::test]
     async fn spawn_agents_runs_tasks_in_parallel_and_merges_reports() {
         let dir = TestDir::new();
         let subagent_report = || {

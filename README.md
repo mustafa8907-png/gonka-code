@@ -112,6 +112,7 @@ Built-in skills stay available even when the workspace has no skills of its own:
 - `ui-design` — smaller interface changes across web, app or terminal UIs
 - `code-change` — substantial features, debugging and behavior-preserving refactors, with optional references `implementation`, `debugging` and `refactoring`
 - `code-review` — reviewing code or a diff for defects and regressions
+- `security-audit` — defensive cybersecurity audits and static vulnerability review of code, diffs, dependencies, and configuration; adapted from [Trail of Bits' `sharp-edges`](https://github.com/trailofbits/skills/tree/main/plugins/sharp-edges). The agent is prompted to call `use_skill` with `security-audit` before it starts a security review.
 
 A `use_skill` call can include up to three matching references in the same request; combined skill output is capped at 16,000 characters.
 
@@ -135,7 +136,7 @@ A `use_skill` call can include up to three matching references in the same reque
 crates/core/   gonka-core: agent loop, provider adapters, tools, MCP, event protocol
 crates/cli/    gonka-cli package: separate thin stdin/stdout client binary (not a TUI alias)
 crates/tui/    gonka-code TUI sources (root package binaries: gonka, gonkacode, gonkac)
-skills/        built-in design and code-change skill documents and references
+skills/        built-in skill documents and references
 npm/           npm wrapper package template and platform package preparation script
 ```
 
