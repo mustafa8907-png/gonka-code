@@ -85,7 +85,7 @@ impl ProviderKind {
 /// advertises (empty when the provider does not say). The model picker shows
 /// the effort count as a badge, so users can compare models — and choose an
 /// effort — without connecting to each one first.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
     pub supported_efforts: Vec<ThinkingEffort>,
@@ -127,6 +127,12 @@ pub const SUPPORTED_EFFORTS_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SupportedEffortsCacheEntry {
     efforts: Vec<ThinkingEffort>,
+    fetched_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelsCacheEntry {
+    models: Vec<ModelInfo>,
     fetched_at: u64,
 }
 
@@ -726,6 +732,39 @@ impl Connection {
         Ok(infos)
     }
 
+    /// The persisted model list for this endpoint, with when it was fetched
+    /// (Unix seconds). Used so `/models` and saved profiles reopen instantly
+    /// without a network round-trip; `r` in the picker forces a refresh.
+    pub fn cached_models(&self) -> Option<(Vec<ModelInfo>, u64)> {
+        self.cached_models_at(&models_cache_path())
+    }
+
+    fn cached_models_at(&self, path: &Path) -> Option<(Vec<ModelInfo>, u64)> {
+        let cache = load_models_cache_at(path);
+        cache
+            .get(&models_cache_key(self))
+            .map(|entry| (entry.models.clone(), entry.fetched_at))
+    }
+
+    /// Persists a freshly fetched model list for this endpoint.
+    pub fn store_models_cache(&self, models: &[ModelInfo]) -> Result<(), String> {
+        self.store_models_cache_at(&models_cache_path(), models)
+    }
+
+    fn store_models_cache_at(&self, path: &Path, models: &[ModelInfo]) -> Result<(), String> {
+        let _lock = lock_profiles(path)?;
+        let mut cache = load_models_cache_at(path);
+        cache.insert(
+            models_cache_key(self),
+            ModelsCacheEntry {
+                models: models.to_vec(),
+                fetched_at: unix_now_secs(),
+            },
+        );
+        let payload = serde_json::to_vec_pretty(&cache).map_err(|error| error.to_string())?;
+        write_private_file(path, &payload)
+    }
+
     /// The cached supported-efforts list for this connection's exact
     /// endpoint + model, with when it was fetched (Unix seconds). Seeded
     /// into the picker at startup/connect so it opens instantly with the
@@ -879,6 +918,21 @@ fn parse_model_list(kind: ProviderKind, value: &Value) -> Vec<String> {
             })
             .unwrap_or_default(),
     }
+}
+
+fn models_cache_path() -> PathBuf {
+    gonka_core::paths::provider_path().with_file_name("models.json")
+}
+
+fn models_cache_key(connection: &Connection) -> String {
+    format!("{:?}|{}", connection.kind, connection.normalized_base_url())
+}
+
+fn load_models_cache_at(path: &Path) -> HashMap<String, ModelsCacheEntry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
 }
 
 fn supported_efforts_cache_path() -> PathBuf {

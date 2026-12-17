@@ -235,6 +235,12 @@ impl Session {
         Ok(output.trim_end().to_string())
     }
 
+    /// Serializes the valid records as portable JSONL lines, suitable for
+    /// backing up or importing into another workspace.
+    pub fn export_jsonl(&self) -> io::Result<String> {
+        encode_session_records(&self.records()?)
+    }
+
     /// Replays the transcript. Compaction records clear the accumulated
     /// history and replace it with the summary and the retained messages.
     pub fn messages(&self) -> io::Result<Vec<ChatMessage>> {
@@ -271,6 +277,26 @@ fn read_record(reader: &mut impl BufRead, raw_line: &mut Vec<u8>) -> io::Result<
             return Ok(Some(record));
         }
     }
+}
+
+fn encode_session_records(records: &[SessionRecord]) -> io::Result<String> {
+    let mut output = String::new();
+    for record in records {
+        let line = serde_json::to_string(record)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        output.push_str(&line);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+fn preview_text(content: &str) -> String {
+    let normalized = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut preview: String = normalized.chars().take(160).collect();
+    if normalized.chars().count() > 160 {
+        preview.push('…');
+    }
+    preview
 }
 
 fn search_excerpt(text: &str, query: &str) -> Option<String> {
@@ -342,6 +368,8 @@ pub struct SessionSummary {
     pub id: String,
     pub title: Option<String>,
     pub messages: usize,
+    /// Short preview of the first user message, used for search.
+    pub preview: String,
 }
 
 /// Owns the session directory and session naming.
@@ -457,20 +485,89 @@ impl SessionManager {
         Ok(self
             .list()?
             .into_iter()
-            .map(|session| SessionSummary {
-                title: session.title().ok().flatten(),
-                messages: session
-                    .records()
-                    .map(|records| {
-                        records
-                            .iter()
-                            .filter(|record| matches!(record, SessionRecord::Message { .. }))
-                            .count()
-                    })
-                    .unwrap_or(0),
-                id: session.id,
+            .map(|session| {
+                let records = session.records().unwrap_or_default();
+                let mut messages = 0usize;
+                let mut preview = String::new();
+                for record in &records {
+                    if let SessionRecord::Message { message } = record {
+                        messages += 1;
+                        if preview.is_empty() && message.role == Role::User {
+                            if let Some(content) = &message.content {
+                                preview = preview_text(content);
+                            }
+                        }
+                    }
+                }
+                SessionSummary {
+                    title: session.title().ok().flatten(),
+                    messages,
+                    id: session.id,
+                    preview,
+                }
             })
             .collect())
+    }
+
+    /// Finds one saved session transcript by id.
+    pub fn find_session(&self, id: &str) -> io::Result<Option<Session>> {
+        Ok(self.list()?.into_iter().find(|session| session.id == id))
+    }
+
+    /// Writes one saved session as portable JSONL to `path` and returns the
+    /// number of records exported.
+    pub fn export_to(&self, id: &str, path: &Path) -> io::Result<usize> {
+        let session = self.find_session(id)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("session not found: {id}"))
+        })?;
+        let records = session.records()?;
+        let payload = encode_session_records(&records)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, payload)?;
+        Ok(records.len())
+    }
+
+    /// Imports a JSONL session file as a new session in this workspace.
+    pub fn import_from(&self, path: &Path) -> io::Result<Session> {
+        let content = fs::read_to_string(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("could not read {}: {error}", path.display()),
+            )
+        })?;
+        self.import_jsonl(&content)
+    }
+
+    /// Parses portable JSONL records and stores them under a fresh session id.
+    pub fn import_jsonl(&self, content: &str) -> io::Result<Session> {
+        let mut records = Vec::new();
+        for (index, line) in content.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: SessionRecord = serde_json::from_str(line).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid session record at line {}: {error}", index + 1),
+                )
+            })?;
+            records.push(record);
+        }
+        if records.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session file contains no records",
+            ));
+        }
+        let session = self.create();
+        for record in &records {
+            session.append(record)?;
+        }
+        Ok(session)
     }
 
     /// Renames a session by appending a new title record; the newest title
@@ -816,5 +913,35 @@ mod tests {
         let dir = TestDir::new();
         let manager = SessionManager::new(&dir.0);
         assert!(manager.latest().unwrap().is_none());
+    }
+
+    #[test]
+    fn export_and_import_round_trip_a_session() {
+        let dir = TestDir::new();
+        let manager = SessionManager::new(&dir.0);
+        let session = manager.create();
+        session
+            .append_message(&ChatMessage::user("hello from export"))
+            .unwrap();
+        session.append_title("Greeting").unwrap();
+
+        let export_path = dir.0.join("backup").join("session.jsonl");
+        assert_eq!(manager.export_to(session.id(), &export_path).unwrap(), 2);
+        let exported = fs::read_to_string(&export_path).unwrap();
+        assert!(exported.contains("\"type\":\"message\""));
+
+        let imported = manager.import_jsonl(&exported).unwrap();
+        assert_ne!(imported.id(), session.id());
+        assert_eq!(imported.title().unwrap().as_deref(), Some("Greeting"));
+        let messages = imported.messages().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content.as_deref(), Some("hello from export"));
+
+        let summaries = manager.summaries().unwrap();
+        assert!(summaries
+            .iter()
+            .any(|entry| entry.preview == "hello from export"));
+        assert!(manager.import_jsonl("not json\n").is_err());
+        assert!(manager.import_jsonl("\n").is_err());
     }
 }

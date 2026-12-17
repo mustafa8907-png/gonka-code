@@ -39,11 +39,36 @@ impl ProviderKind {
 /// Selects a provider from `GONKA_PROVIDER` (case-insensitive):
 /// `openai` (default), `anthropic` or `gemini`.
 pub fn from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
+    from_env_with_model(None)
+}
+
+/// Like [`from_env`], but optionally overrides the model chosen by the
+/// provider's environment variable (used by `--model`).
+pub fn from_env_with_model(model: Option<&str>) -> Result<Arc<dyn LlmProvider>, LlmError> {
     let requested = env::var("GONKA_PROVIDER").unwrap_or_else(|_| "openai".into());
+    let model = model.map(str::trim).filter(|value| !value.is_empty());
     match ProviderKind::parse(&requested)? {
-        ProviderKind::OpenAi => Ok(Arc::new(OpenAiProvider::from_env()?)),
-        ProviderKind::Anthropic => Ok(Arc::new(AnthropicProvider::from_env()?)),
-        ProviderKind::Gemini => Ok(Arc::new(GeminiProvider::from_env()?)),
+        ProviderKind::OpenAi => {
+            let mut config = OpenAiConfig::from_env()?;
+            if let Some(model) = model {
+                config.model = model.to_string();
+            }
+            Ok(Arc::new(OpenAiProvider::new(config)?))
+        }
+        ProviderKind::Anthropic => {
+            let mut config = AnthropicConfig::from_env()?;
+            if let Some(model) = model {
+                config.model = model.to_string();
+            }
+            Ok(Arc::new(AnthropicProvider::new(config)?))
+        }
+        ProviderKind::Gemini => {
+            let mut config = GeminiConfig::from_env()?;
+            if let Some(model) = model {
+                config.model = model.to_string();
+            }
+            Ok(Arc::new(GeminiProvider::new(config)?))
+        }
     }
 }
 

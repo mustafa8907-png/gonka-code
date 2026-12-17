@@ -1,6 +1,7 @@
 use std::{
     env,
     io::{self, BufRead, Write},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -12,11 +13,14 @@ use gonka_core::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Options {
     mode: PermissionMode,
     resume: bool,
     session: bool,
+    model: Option<String>,
+    workspace: Option<PathBuf>,
+    session_id: Option<String>,
 }
 
 #[tokio::main]
@@ -37,8 +41,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let workspace = env::current_dir()?;
-    let provider: Arc<dyn LlmProvider> = gonka_core::providers::from_env()?;
+    let current_dir = env::current_dir()?;
+    let workspace = match options.workspace.as_ref() {
+        Some(directory) => {
+            let path = if directory.is_absolute() {
+                directory.clone()
+            } else {
+                current_dir.join(directory)
+            };
+            if !path.is_dir() {
+                return Err(format!("workspace directory not found: {}", path.display()).into());
+            }
+            path
+        }
+        None => current_dir,
+    };
+    let provider: Arc<dyn LlmProvider> =
+        gonka_core::providers::from_env_with_model(options.model.as_deref())?;
 
     let mut config = AgentConfig::new(&workspace);
     config.mode = options.mode;
@@ -68,7 +87,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (session, lazy_session, history) = if options.session {
         let manager = SessionManager::for_workspace(&workspace);
-        if options.resume {
+        if let Some(id) = options.session_id.as_deref() {
+            let session = manager
+                .list()?
+                .into_iter()
+                .find(|session| session.id() == id)
+                .ok_or_else(|| format!("session not found: {id}"))?;
+            let messages = session.messages()?;
+            println!(
+                "resumed session {} ({} messages) <- {}",
+                session.id(),
+                messages.len(),
+                session.path().display()
+            );
+            (Some(session), None, messages)
+        } else if options.resume {
             match manager.latest_with_messages()? {
                 Some((session, messages)) => {
                     println!(
@@ -447,6 +480,9 @@ fn parse_args() -> Result<Options, String> {
         mode: PermissionMode::Ask,
         resume: false,
         session: true,
+        model: None,
+        workspace: None,
+        session_id: None,
     };
     let arguments: Vec<String> = env::args().skip(1).collect();
     let mut index = 0;
@@ -458,8 +494,30 @@ fn parse_args() -> Result<Options, String> {
                 let value = arguments.get(index).ok_or("--mode needs a value")?;
                 options.mode = PermissionMode::parse(value)?;
             }
-            "--resume" => options.resume = true,
+            "--resume" | "--continue" | "-c" => options.resume = true,
+            "--session" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--session needs an id")?;
+                options.session_id = Some(value.to_string());
+            }
+            "--model" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--model needs a value")?;
+                if value.trim().is_empty() {
+                    return Err("--model needs a non-empty value".into());
+                }
+                options.model = Some(value.trim().to_string());
+            }
+            "--workspace" | "-C" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--workspace needs a directory")?;
+                options.workspace = Some(PathBuf::from(value));
+            }
             "--no-session" => options.session = false,
+            "--version" | "-V" => {
+                println!("Gonka Code {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -467,6 +525,9 @@ fn parse_args() -> Result<Options, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
         index += 1;
+    }
+    if options.session_id.is_some() && !options.session {
+        return Err("--session cannot be combined with --no-session".into());
     }
     Ok(options)
 }
@@ -493,15 +554,21 @@ fn print_help() {
     println!(
         "Gonka Code stdin/stdout CLI\n\
          \n\
-         usage: gonka-cli [--mode ask|plan|accept-edits|auto|yolo] [--yes] [--resume] [--no-session]\n\
+         usage: gonka-cli [--mode ask|plan|accept-edits|auto|yolo] [--yes]\n\
+                          [--resume|--continue] [--session ID] [--model NAME]\n\
+                          [--workspace DIR] [--no-session] [--version]\n\
          \n\
          --mode        permission mode: ask (default), plan (read-only; the model\n\
                        records a plan with the todo tool and makes no edits),\n\
                        accept-edits (edits run unasked, commands are approved),\n\
                        auto (approver agent, falls back to ask), yolo (everything unasked)\n\
          --yes         shorthand for --mode yolo\n\
-         --resume      load the newest session transcript for this workspace\n\
+         --resume      load the newest session transcript for this workspace (--continue, -c)\n\
+         --session     resume a specific saved session id\n\
+         --model       override the provider model for this run only\n\
+         --workspace   use DIR as the working directory instead of the current one (-C)\n\
          --no-session  disable transcript recording\n\
+         --version     print the version and exit (-V)\n\
          \n\
          env: GONKA_PROVIDER=openai|anthropic|gemini\n\
               OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_MAX_TOKENS,\n\

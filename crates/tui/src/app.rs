@@ -71,7 +71,7 @@ pub const PRODUCT_NAME: &str = "Gonka Code";
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/about", "Show version and workspace information"),
     ("/new", "Start a fresh session"),
-    ("/sessions", "Resume a saved session"),
+    ("/sessions", "Search, export/import or resume saved sessions"),
     ("/skills", "List discovered workspace skills"),
     ("/compact", "Compact the conversation"),
     ("/undo", "Undo the last file edit"),
@@ -103,7 +103,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift+Tab", "Switch permission mode (Ask / Plan / Accept Edits / Auto / YOLO)"),
     ("PgUp PgDn", "Scroll the transcript, or use the mouse wheel"),
     ("/ or Ctrl+F", "Search providers, brokers and models in picker lists"),
-    ("r / d in Sessions", "Rename / delete the selected session"),
+    ("r / d / e / i in Sessions", "Rename / delete / export selected / import a session file"),
     ("Enter in Checkpoints", "Rewind files to the selected checkpoint"),
     ("Click / Ctrl+T", "Expand or collapse a tool or thinking block in the chat"),
     ("Ctrl+O", "Toggle the pinned todo panel above the prompt"),
@@ -369,6 +369,12 @@ pub enum ModelModal {
 }
 
 #[derive(Debug, Clone)]
+pub enum SessionTransfer {
+    Export { id: String, input: InputEditor },
+    Import { input: InputEditor },
+}
+
+#[derive(Debug, Clone)]
 pub struct SessionsModal {
     pub entries: Vec<SessionSummary>,
     pub selected: usize,
@@ -378,6 +384,8 @@ pub struct SessionsModal {
     pub delete_armed: bool,
     /// Active search text (Some even when empty once / or Ctrl+F pressed).
     pub query: Option<String>,
+    /// Active export/import path prompt for the selected session.
+    pub transfer: Option<SessionTransfer>,
 }
 
 /// Rich /git panel: branch, porcelain changes, diff stat and recent commits,
@@ -426,6 +434,8 @@ pub enum Action {
     ResumeSession(String),
     RenameSession { id: String, title: String },
     DeleteSession(String),
+    ExportSession { id: String, path: String },
+    ImportSession { path: String },
     RestoreCheckpoint(u64),
     SetThinking(Option<ThinkingEffort>),
     /// Refetch the current model's supported efforts (picker `r` key).
@@ -588,7 +598,11 @@ pub fn session_filter(entries: &[SessionSummary], query: Option<&str>) -> Vec<us
         .filter(|(_, entry)| {
             query_matches(
                 query,
-                &[entry.id.as_str(), entry.title.as_deref().unwrap_or("")],
+                &[
+                    entry.id.as_str(),
+                    entry.title.as_deref().unwrap_or(""),
+                    entry.preview.as_str(),
+                ],
             )
         })
         .map(|(index, _)| index)
@@ -2183,12 +2197,33 @@ impl App {
     }
 
     pub fn open_sessions(&mut self, entries: Vec<SessionSummary>) {
+        self.open_sessions_with_query(entries, None);
+    }
+
+    pub fn open_sessions_with_query(&mut self, entries: Vec<SessionSummary>, query: Option<String>) {
         self.overlay = Some(Overlay::Sessions(SessionsModal {
             entries,
             selected: 0,
             rename_input: None,
             delete_armed: false,
+            query,
+            transfer: None,
+        }));
+    }
+
+    pub fn open_model_list(&mut self, connection: Connection, models: Vec<ModelInfo>) {
+        let selected = models
+            .iter()
+            .position(|model| model.id == connection.model)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Models(ModelModal::Models {
+            connection,
+            models,
+            selected,
+            manual: false,
+            manual_input: InputEditor::default(),
             query: None,
+            error: None,
         }));
     }
 
@@ -2499,6 +2534,22 @@ impl App {
                     }
                     *selected = 0;
                 }
+                Overlay::Sessions(modal) => {
+                    let mut input: Option<&mut InputEditor> = None;
+                    if let Some(transfer) = &mut modal.transfer {
+                        input = Some(match transfer {
+                            SessionTransfer::Export { input, .. }
+                            | SessionTransfer::Import { input } => input,
+                        });
+                    } else if let Some(rename) = &mut modal.rename_input {
+                        input = Some(rename);
+                    }
+                    if let Some(input) = input {
+                        for character in text.chars().filter(|c| *c != '\n' && *c != '\r') {
+                            input.insert(character);
+                        }
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2734,7 +2785,7 @@ impl App {
                 step(selected, catalogue_filter(entries, query.as_deref()).len());
             }
             Overlay::Sessions(modal) => {
-                if modal.rename_input.is_none() {
+                if modal.rename_input.is_none() && modal.transfer.is_none() {
                     step(&mut modal.selected, session_filter(&modal.entries, modal.query.as_deref()).len());
                 }
             }
@@ -2851,6 +2902,12 @@ impl App {
 
     pub fn input_line_count(&self) -> usize {
         self.input.line_count()
+    }
+
+    /// Number of visual rows the composer needs at `width`, including
+    /// soft-wrapped long lines.
+    pub fn input_visual_line_count(&self, width: usize) -> usize {
+        self.input.visual_line_count(width)
     }
 
     /// Busy right after a prompt was sent, before any thinking or reply
@@ -3282,6 +3339,38 @@ impl App {
                 (Some(Overlay::Welcome(modal)), Action::None)
             }
             Overlay::Sessions(mut modal) => {
+                if let Some(mut transfer) = modal.transfer.take() {
+                    if code == KeyCode::Esc {
+                        return (Some(Overlay::Sessions(modal)), Action::None);
+                    }
+                    if code == KeyCode::Enter {
+                        let path = match &transfer {
+                            SessionTransfer::Export { input, .. }
+                            | SessionTransfer::Import { input } => input.text().trim().to_string(),
+                        };
+                        if path.is_empty() {
+                            modal.transfer = Some(transfer);
+                            return (Some(Overlay::Sessions(modal)), Action::None);
+                        }
+                        return match transfer {
+                            SessionTransfer::Export { id, .. } => {
+                                (None, Action::ExportSession { id, path })
+                            }
+                            SessionTransfer::Import { .. } => {
+                                (None, Action::ImportSession { path })
+                            }
+                        };
+                    }
+                    {
+                        let input = match &mut transfer {
+                            SessionTransfer::Export { input, .. }
+                            | SessionTransfer::Import { input } => input,
+                        };
+                        let _ = Self::edit_form_input(input, code, modifiers);
+                    }
+                    modal.transfer = Some(transfer);
+                    return (Some(Overlay::Sessions(modal)), Action::None);
+                }
                 if modal.rename_input.is_none() && !modal.delete_armed {
                     if code == KeyCode::Esc && modal.query.is_some() {
                         modal.query = None;
@@ -3357,6 +3446,25 @@ impl App {
                             let title = entry.title.clone().unwrap_or_default();
                             modal.rename_input = Some(InputEditor::from_text(title));
                         }
+                    }
+                    KeyCode::Char('e' | 'E') => {
+                        let selected_id = session_filter(&modal.entries, modal.query.as_deref())
+                            .get(modal.selected)
+                            .and_then(|&index| modal.entries.get(index))
+                            .map(|entry| entry.id.clone());
+                        if let Some(id) = selected_id {
+                            modal.transfer = Some(SessionTransfer::Export {
+                                input: InputEditor::from_text(format!(
+                                    "gonka-session-{id}.jsonl"
+                                )),
+                                id,
+                            });
+                        }
+                    }
+                    KeyCode::Char('i' | 'I') => {
+                        modal.transfer = Some(SessionTransfer::Import {
+                            input: InputEditor::default(),
+                        });
                     }
                     KeyCode::Esc => return (None, Action::None),
                     _ => {}
@@ -3672,6 +3780,10 @@ impl App {
                         match rows.get(selected).copied() {
                             Some(ProfileRow::Profile(index)) => {
                                 let connection = profiles[index].clone();
+                                if let Some((models, _)) = connection.cached_models() {
+                                    self.open_model_list(connection, models);
+                                    return (self.overlay.take(), Action::None);
+                                }
                                 let request_id = self.allocate_model_fetch();
                                 return (
                                     Some(Overlay::Models(ModelModal::Loading {
@@ -4065,6 +4177,15 @@ impl App {
                         return (
                             Some(Overlay::Models(ModelModal::Providers { selected: 0, query: None })),
                             Action::None,
+                        );
+                    }
+                    KeyCode::Char('r' | 'R') => {
+                        let request_id = self.allocate_model_fetch();
+                        return (
+                            Some(Overlay::Models(ModelModal::Loading {
+                                connection: connection.clone(),
+                            })),
+                            Action::FetchModels(request_id, connection),
                         );
                     }
                     // Tab switches to the Custom entry, like `m`.
@@ -5644,8 +5765,8 @@ mod tests {
     #[test]
     fn sessions_search_filters_by_title_and_id() {
         let entries = vec![
-            SessionSummary { id: "111".into(), title: Some("Fix parser".into()), messages: 1 },
-            SessionSummary { id: "222".into(), title: Some("Other work".into()), messages: 1 },
+            SessionSummary { id: "111".into(), title: Some("Fix parser".into()), messages: 1, preview: String::new() },
+            SessionSummary { id: "222".into(), title: Some("Other work".into()), messages: 1, preview: String::new() },
         ];
         assert_eq!(session_filter(&entries, Some("parser")), vec![0]);
         assert_eq!(session_filter(&entries, Some("222")), vec![1]);
@@ -5762,8 +5883,8 @@ mod tests {
     fn sessions_rename_and_delete_emit_actions() {
         let mut app = App::new("mock", "mock", 0, None);
         app.open_sessions(vec![
-            SessionSummary { id: "one".into(), title: Some("Old".into()), messages: 2 },
-            SessionSummary { id: "two".into(), title: None, messages: 0 },
+            SessionSummary { id: "one".into(), title: Some("Old".into()), messages: 2, preview: String::new() },
+            SessionSummary { id: "two".into(), title: None, messages: 0, preview: String::new() },
         ]);
         app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
         app.handle_key(KeyCode::Char('!'), KeyModifiers::NONE);
@@ -5772,7 +5893,7 @@ mod tests {
             Action::RenameSession { id: "one".to_string(), title: "Old!".to_string() }
         );
 
-        app.open_sessions(vec![SessionSummary { id: "one".into(), title: None, messages: 2 }]);
+        app.open_sessions(vec![SessionSummary { id: "one".into(), title: None, messages: 2, preview: String::new() }]);
         app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
         assert_eq!(
             app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
@@ -7018,6 +7139,7 @@ mod tests {
             id: "one".into(),
             title: None,
             messages: 1,
+            preview: String::new(),
         }]);
         assert_eq!(
             app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL),

@@ -16,7 +16,7 @@ use crate::{
     app::{
         approval_preview, broker_filter, effort_color, git_modal_line_count, model_filter,
         catalogue_filter, profile_rows, ProfileRow, provider_filter, session_filter, App, ClickAction, ClickTarget, FooterTone, ModelModal,
-        McpModal, Overlay,
+        McpModal, Overlay, SessionTransfer,
         PRODUCT_NAME, PROVIDER_DESCRIPTIONS, SHORTCUTS, SLASH_COMMANDS, ThinkingEffortRow, ACCENT,
         OUR_TEXT, USER_BOX_BG, USER_BOX_BORDER, USER_BOX_TEXT,
     },
@@ -63,7 +63,18 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     let compact = area.height < 16;
-    let input_lines = app.input_line_count().clamp(1, 3) as u16;
+    // Prompt text wraps at the same width render_input/render_input_boxed
+    // reserve for it, so long drafts grow the composer instead of scrolling
+    // off the right edge.
+    let input_text_width = if compact {
+        area.width.saturating_sub(2)
+    } else {
+        area.width.saturating_sub(4)
+    }
+    .max(1) as usize;
+    let input_lines = app
+        .input_visual_line_count(input_text_width)
+        .clamp(1, if compact { 3 } else { 6 }) as u16;
     // The composer is framed like the user message box: one border row above
     // and one below, unless the terminal is too short for the extra rows.
     let input_height = if compact { input_lines } else { input_lines + 2 };
@@ -1306,14 +1317,14 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
         }
     } else if models.is_empty() {
         if let Some(error) = error {
-            format!("Enter retry · m manual · p providers · / search  ·  {error}")
+            format!("Enter retry · r refresh · m manual · p providers · / search  ·  {error}")
         } else {
-            "Enter retry · m manual · p providers · / search · Esc close".to_string()
+            "Enter retry · r refresh · m manual · p providers · / search · Esc close".to_string()
         }
     } else if let Some(error) = error {
-        format!("↑/↓ select · Enter connect · e effort · p providers · Tab manual · / search  ·  {error}")
+        format!("↑/↓ select · Enter connect · e effort · p providers · r refresh · Tab manual · / search  ·  {error}")
     } else {
-        "↑/↓ select · Enter connect · e effort · p providers · Tab manual · / search · Esc close".to_string()
+        "↑/↓ select · Enter connect · e effort · p providers · r refresh · Tab manual · / search · Esc close".to_string()
     };
     render_footer_line(frame, chunks[6], &footer);
 }
@@ -1397,6 +1408,11 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
         chunks[0],
         &if modal.rename_input.is_some() {
             "Rename session".to_string()
+        } else if let Some(transfer) = &modal.transfer {
+            match transfer {
+                SessionTransfer::Export { .. } => "Export session".to_string(),
+                SessionTransfer::Import { .. } => "Import session".to_string(),
+            }
         } else if modal.delete_armed {
             "Delete session?".to_string()
         } else if modal.query.is_some() {
@@ -1407,8 +1423,21 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
             format!("Sessions — {total} in this workspace")
         },
     );
-    if modal.rename_input.is_none() && !modal.delete_armed {
-        render_search_line(frame, chunks[1], modal.query.as_deref(), "press / then type to filter sessions");
+    if let Some(transfer) = &modal.transfer {
+        let (label, input) = match transfer {
+            SessionTransfer::Export { input, .. } => ("Save to", input),
+            SessionTransfer::Import { input } => ("Open file", input),
+        };
+        let line = Line::from(vec![
+            Span::styled(format!("{label:<9}"), Style::default().fg(DIM)),
+            Span::styled(
+                format!("› {}▌", input.text()),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), chunks[1]);
+    } else if modal.rename_input.is_none() && !modal.delete_armed {
+        render_search_line(frame, chunks[1], modal.query.as_deref(), "press / then type to filter by title, id or message");
     }
     let list_height = chunks[2].height as usize;
     let per_page = (list_height / 2).max(1);
@@ -1481,12 +1510,21 @@ fn render_sessions(frame: &mut Frame<'_>, area: Rect, app: &mut App, modal: &cra
     }
     let footer = if let Some(input) = &modal.rename_input {
         format!("› {}▌ · Enter save · Esc cancel", input.text())
+    } else if let Some(transfer) = &modal.transfer {
+        match transfer {
+            SessionTransfer::Export { .. } => {
+                "Enter export to this path · Esc cancel".to_string()
+            }
+            SessionTransfer::Import { .. } => {
+                "Enter import from this path · Esc cancel".to_string()
+            }
+        }
     } else if modal.delete_armed {
         "Delete this session? Enter confirm · Esc cancel".to_string()
     } else if modal.query.is_some() {
         "type to filter · ↑/↓ select · Enter resume · Esc clear search".to_string()
     } else {
-        "↑/↓ select · Enter resume · / search · r rename · d delete · Esc close".to_string()
+        "↑/↓ select · Enter resume · / search · r rename · d delete · e export · i import · Esc close".to_string()
     };
     render_footer_line(frame, chunks[3], &footer);
 }
@@ -2468,8 +2506,8 @@ mod tests {
         let mut app = App::new("mock", "mock", 0, None);
         app.session_id = Some("111".into());
         app.open_sessions(vec![
-            gonka_core::SessionSummary { id: "111".into(), title: Some("Fix parser".into()), messages: 2 },
-            gonka_core::SessionSummary { id: "222".into(), title: Some("Other work".into()), messages: 1 },
+            gonka_core::SessionSummary { id: "111".into(), title: Some("Fix parser".into()), messages: 2, preview: String::new() },
+            gonka_core::SessionSummary { id: "222".into(), title: Some("Other work".into()), messages: 1, preview: String::new() },
         ]);
         draw_once(&mut terminal, &mut app);
         let text = buffer_text(&terminal);

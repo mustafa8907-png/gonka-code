@@ -24,7 +24,7 @@ use crate::{
 const HELP: &str = "Gonka Code TUI commands:\n\
   /about      show version and workspace information\n\
   /new        start a fresh session\n\
-  /sessions   list and resume saved sessions\n\
+  /sessions   list, search, export/import and resume saved sessions\n\
   /skills     list discovered workspace skills\n\
   /compact    summarize and compact the conversation\n\
   /undo       undo the last file edit\n\
@@ -50,17 +50,23 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   PgUp/PgDn or mouse wheel scroll the chat.\n\
   Click a tool or thinking block to expand/collapse it in the chat. Ctrl+t toggles the latest block.\n\
   Press Esc once, then Esc again, to stop the active model.\n\
+  Sessions: / search · r rename · d delete · e export · i import\n\
   Approvals: ↑/↓ picks Allow, Allow for this session, Deny or Deny for a reason.\n\
   Questions: ↑/↓ picks an option or Write an answer; Enter confirms.\n\
   Ctrl+C, or Esc on an empty prompt, exits Gonka Code.";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Options {
     mode: PermissionMode,
     auto_approve: bool,
     resume: bool,
     session: bool,
     upgrade: bool,
+    model: Option<String>,
+    workspace: Option<PathBuf>,
+    session_id: Option<String>,
+    no_update: bool,
+    no_mcp: bool,
 }
 
 struct AgentHandle {
@@ -117,7 +123,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return upgrade_from_cli().await;
     }
 
-    let workspace = env::current_dir()?;
+    let current_dir = env::current_dir()?;
+    let workspace = match options.workspace.as_ref() {
+        Some(directory) => {
+            let path = if directory.is_absolute() {
+                directory.clone()
+            } else {
+                current_dir.join(directory)
+            };
+            if !path.is_dir() {
+                return Err(format!("workspace directory not found: {}", path.display()).into());
+            }
+            path
+        }
+        None => current_dir,
+    };
     // A saved provider.json wins over ambient environment variables: the
     // user's explicit /model choice must survive launches where the shell
     // exports a default API key.
@@ -131,6 +151,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut connection = saved_connection.or_else(|| Connection::from_env());
     let mut connection_notice: Option<String> = None;
+    if let Some(model) = options.model.as_deref() {
+        match connection.as_mut() {
+            Some(active) => active.model = model.to_string(),
+            None => {
+                connection_notice = Some(format!(
+                    "--model {model} ignored: no provider connected; use /model to connect one"
+                ));
+            }
+        }
+    }
     let provider: Arc<dyn LlmProvider> = match &connection {
         Some(current) => match current.provider() {
             Ok(provider) => provider,
@@ -143,9 +173,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         None => {
-            connection_notice = Some(
-                "No provider connected. Choose a Gonka-compatible broker with /model.".into(),
-            );
+            if connection_notice.is_none() {
+                connection_notice = Some(
+                    "No provider connected. Choose a Gonka-compatible broker with /model.".into(),
+                );
+            }
             Arc::new(UnconfiguredProvider::new())
         }
     };
@@ -157,13 +189,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut config = AgentConfig::new(&workspace);
-    let mcp_error = match McpManager::load(&workspace) {
-        Ok(mcp) => {
-            mcp.restore();
-            config.mcp = Some(mcp);
-            None
+    let mcp_error = if options.no_mcp {
+        None
+    } else {
+        match McpManager::load(&workspace) {
+            Ok(mcp) => {
+                mcp.restore();
+                config.mcp = Some(mcp);
+                None
+            }
+            Err(error) => Some(error),
         }
-        Err(error) => Some(error),
     };
     config.mode = options.mode;
     config.max_steps = env_usize("GONKA_MAX_STEPS", DEFAULT_MAX_STEPS)?.max(1);
@@ -188,7 +224,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let (session, history, session_notice) = if options.session {
         let manager = SessionManager::for_workspace(&workspace);
-        if options.resume {
+        if let Some(id) = options.session_id.as_deref() {
+            let session = manager
+                .list()?
+                .into_iter()
+                .find(|session| session.id() == id)
+                .ok_or_else(|| format!("session not found: {id}"))?;
+            let messages = session.messages()?;
+            let notice = format!(
+                "resumed session {} ({} messages)",
+                session.id(),
+                messages.len()
+            );
+            (Some(session), messages, notice)
+        } else if options.resume {
             match manager.latest_with_messages()? {
                 Some((session, messages)) => {
                     let notice = format!(
@@ -297,15 +346,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     app.context_window = runtime.config.context_window;
 
-    let startup_update = update_tx.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let _ = startup_update.send(UpdateEvent::Start).await;
-    });
+    if !options.no_update {
+        let startup_update = update_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = startup_update.send(UpdateEvent::Start).await;
+        });
+    }
     // Fetch responses carry the request id of the loading modal they were
     // started for, so a stale response can never replace a newer modal.
     let (fetch_tx, mut fetch_rx) =
-        mpsc::channel::<(u64, Result<Vec<ModelInfo>, String>)>(1);
+        mpsc::channel::<(u64, Connection, Result<Vec<ModelInfo>, String>)>(1);
     let (catalogue_tx, mut catalogue_rx) =
         mpsc::channel::<(u64, Vec<CatalogueEntry>, Vec<String>)>(1);
     let (thinking_tx, mut thinking_rx) =
@@ -432,7 +483,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             fetch_result = fetch_rx.recv() => {
-                if let Some((request_id, result)) = fetch_result {
+                if let Some((request_id, connection, result)) = fetch_result {
+                    if let Ok(models) = &result {
+                        // Persist the fetched catalogue so `/models` and saved
+                        // profiles open instantly next time without a fetch.
+                        let _ = connection.store_models_cache(models);
+                    }
                     let error = result.as_ref().err().cloned();
                     // Only an accepted (still-current) response may put up
                     // the error footer or replace the loading modal.
@@ -506,7 +562,7 @@ async fn handle_action(
     action: Action,
     app: &mut App,
     runtime: &mut Runtime,
-    fetch_tx: &mpsc::Sender<(u64, Result<Vec<ModelInfo>, String>)>,
+    fetch_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ModelInfo>, String>)>,
     catalogue_tx: &mpsc::Sender<(u64, Vec<CatalogueEntry>, Vec<String>)>,
     thinking_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ThinkingEffort>, String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
@@ -574,7 +630,8 @@ async fn handle_action(
         Action::FetchModels(request_id, connection) => {
             let tx = fetch_tx.clone();
             tokio::spawn(async move {
-                let _ = tx.send((request_id, connection.fetch_model_infos().await)).await;
+                let result = connection.fetch_model_infos().await;
+                let _ = tx.send((request_id, connection, result)).await;
             });
         }
         Action::SetThinking(effort) => {
@@ -598,7 +655,17 @@ async fn handle_action(
                 let mut entries: Vec<CatalogueEntry> = Vec::new();
                 let mut errors: Vec<String> = Vec::new();
                 for connection in &connections {
-                    match connection.fetch_model_infos().await {
+                    let fetched = match connection.cached_models() {
+                        Some((models, _)) => Ok(models),
+                        None => match connection.fetch_model_infos().await {
+                            Ok(models) => {
+                                let _ = connection.store_models_cache(&models);
+                                Ok(models)
+                            }
+                            Err(error) => Err(error),
+                        },
+                    };
+                    match fetched {
                         Ok(models) => {
                             entries.extend(models.into_iter().map(|model| CatalogueEntry {
                                 connection: connection.clone(),
@@ -655,6 +722,43 @@ async fn handle_action(
             match manager.delete(&id) {
                 Ok(()) => app.push_notice(format!("deleted session {id}")),
                 Err(error) => app.push_notice(format!("could not delete session: {error}")),
+            }
+            reopen_sessions(app, runtime);
+        }
+        Action::ExportSession { id, path } => {
+            let manager = SessionManager::for_workspace(&runtime.workspace);
+            let target = resolve_session_path(&runtime.workspace, &path);
+            match manager.export_to(&id, &target) {
+                Ok(count) => {
+                    let message = format!(
+                        "exported session {id} ({count} records) to {}",
+                        target.display()
+                    );
+                    app.push_notice(message.clone());
+                    app.set_footer(message, FooterTone::Success, Some(Duration::from_secs(8)));
+                }
+                Err(error) => {
+                    let message = format!("could not export session: {error}");
+                    app.push_notice(message.clone());
+                    app.set_footer(message, FooterTone::Error, Some(Duration::from_secs(12)));
+                }
+            }
+            reopen_sessions(app, runtime);
+        }
+        Action::ImportSession { path } => {
+            let manager = SessionManager::for_workspace(&runtime.workspace);
+            let source = resolve_session_path(&runtime.workspace, &path);
+            match manager.import_from(&source) {
+                Ok(session) => {
+                    let message = format!("imported session as {}", session.id());
+                    app.push_notice(message.clone());
+                    app.set_footer(message, FooterTone::Success, Some(Duration::from_secs(8)));
+                }
+                Err(error) => {
+                    let message = format!("could not import session: {error}");
+                    app.push_notice(message.clone());
+                    app.set_footer(message, FooterTone::Error, Some(Duration::from_secs(12)));
+                }
             }
             reopen_sessions(app, runtime);
         }
@@ -744,7 +848,7 @@ async fn submit_command(
     text: String,
     app: &mut App,
     runtime: &mut Runtime,
-    fetch_tx: &mpsc::Sender<(u64, Result<Vec<ModelInfo>, String>)>,
+    fetch_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ModelInfo>, String>)>,
     thinking_tx: &mpsc::Sender<(u64, Connection, Result<Vec<ThinkingEffort>, String>)>,
     update_tx: &mpsc::Sender<UpdateEvent>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -768,11 +872,16 @@ async fn submit_command(
         )),
         "/model" => {
             if let Some(connection) = runtime.connection.clone() {
-                let request_id = app.start_model_fetch(connection.clone());
-                let tx = fetch_tx.clone();
-                tokio::spawn(async move {
-                    let _ = tx.send((request_id, connection.fetch_model_infos().await)).await;
-                });
+                if let Some((models, _)) = connection.cached_models() {
+                    app.open_model_list(connection, models);
+                } else {
+                    let request_id = app.start_model_fetch(connection.clone());
+                    let tx = fetch_tx.clone();
+                    tokio::spawn(async move {
+                        let result = connection.fetch_model_infos().await;
+                        let _ = tx.send((request_id, connection, result)).await;
+                    });
+                }
             } else {
                 app.open_models();
             }
@@ -824,6 +933,16 @@ async fn submit_command(
             let mut entries = manager.summaries()?;
             entries.reverse();
             app.open_sessions(entries);
+        }
+        command if command.starts_with("/sessions ") => {
+            let query = command.trim_start_matches("/sessions").trim();
+            let manager = SessionManager::for_workspace(&runtime.workspace);
+            let mut entries = manager.summaries()?;
+            entries.reverse();
+            app.open_sessions_with_query(
+                entries,
+                (!query.is_empty()).then(|| query.to_string()),
+            );
         }
         "/skills" => {
             let registry = SkillRegistry::discover(&runtime.workspace);
@@ -920,6 +1039,21 @@ async fn new_session(
     restart_agent(app, runtime, connection, None, Vec::new(), true).await?;
     app.push_notice(notice);
     Ok(())
+}
+
+fn resolve_session_path(workspace: &PathBuf, path: &str) -> PathBuf {
+    let path = path.trim();
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        path
+    } else {
+        workspace.join(path)
+    }
 }
 
 fn reopen_sessions(app: &mut App, runtime: &Runtime) {
@@ -1325,6 +1459,11 @@ fn parse_args() -> Result<Options, String> {
         resume: false,
         session: true,
         upgrade: false,
+        model: None,
+        workspace: None,
+        session_id: None,
+        no_update: false,
+        no_mcp: false,
     };
     let arguments: Vec<String> = env::args().skip(1).collect();
     let mut index = 0;
@@ -1342,9 +1481,33 @@ fn parse_args() -> Result<Options, String> {
                 // session-wide auto-approval that `--yes` enabled.
                 options.auto_approve = false;
             }
-            "--resume" => options.resume = true,
+            "--resume" | "--continue" | "-c" => options.resume = true,
+            "--session" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--session needs an id")?;
+                options.session_id = Some(value.to_string());
+            }
+            "--model" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--model needs a value")?;
+                if value.trim().is_empty() {
+                    return Err("--model needs a non-empty value".into());
+                }
+                options.model = Some(value.trim().to_string());
+            }
+            "--workspace" | "-C" => {
+                index += 1;
+                let value = arguments.get(index).ok_or("--workspace needs a directory")?;
+                options.workspace = Some(PathBuf::from(value));
+            }
             "--no-session" => options.session = false,
+            "--no-update" => options.no_update = true,
+            "--no-mcp" => options.no_mcp = true,
             "--upgrade" => options.upgrade = true,
+            "--version" | "-V" => {
+                println!("Gonka Code {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -1353,6 +1516,9 @@ fn parse_args() -> Result<Options, String> {
         }
         index += 1;
     }
+    if options.session_id.is_some() && !options.session {
+        return Err("--session cannot be combined with --no-session".into());
+    }
     Ok(options)
 }
 
@@ -1360,15 +1526,23 @@ fn print_help() {
     println!(
         "Gonka Code TUI\n\
          \n\
-         usage: gonka [--mode ask|plan|accept-edits|auto|yolo] [--yes] [--resume] [--no-session] [--upgrade]\n\
+         usage: gonka [--mode ask|plan|accept-edits|auto|yolo] [--yes] [--resume|--continue]\n\
+                      [--session ID] [--model NAME] [--workspace DIR] [--no-session]\n\
+                      [--no-update] [--no-mcp] [--upgrade] [--version]\n\
          \n\
          --upgrade     install the latest release, then exit\n\
+         --version     print the version and exit (-V)\n\
          --mode        permission mode: ask (default), plan (read-only), accept-edits (edits run\n\
                        unasked, commands are approved), auto (approver agent,\n\
                        falls back to ask), yolo (everything unasked)\n\
          --yes         shorthand for --mode yolo\n\
-         --resume      load the newest session transcript for this workspace\n\
+         --resume      load the newest session transcript for this workspace (--continue, -c)\n\
+         --session     resume a specific saved session id\n\
+         --model       override the connected model for this run only\n\
+         --workspace   use DIR as the working directory instead of the current one (-C)\n\
          --no-session  disable transcript recording\n\
+         --no-update   skip the automatic startup update check\n\
+         --no-mcp      do not load MCP connections for this run\n\
          \n\
          Without a connected provider Gonka Code starts idle; use /model inside\n\
          the TUI to connect a Gonka Network broker, Claude, ChatGPT, Gemini or a\n\
@@ -1387,7 +1561,8 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
-         commands: /about, /new, /sessions, /compact, /undo, /plan, /todos, /help, /model, /models, /mcp, /mcps, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q, /exit\n\
+         commands: /about, /new, /sessions [query], /compact, /undo, /plan, /todos, /help, /model, /models, /mcp, /mcps, /disconnect, /update, /thinking, /effort, /inspector, /quit, /q, /exit\n\
+         sessions: Enter resume, / search, r rename, d delete, e export, i import\n\
          approvals: y/e allow, n/h deny, a auto; double Esc stops the model\n\
          tmux: PgUp/PgDn scroll; prefix+PgUp enters tmux copy mode"
     );
