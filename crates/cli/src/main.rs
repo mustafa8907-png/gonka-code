@@ -614,7 +614,7 @@ fn print_help() {
          --no-session  disable transcript recording\n\
          --version     print the version and exit (-V)\n\
          \n\
-         env: GONKA_PROVIDER=openai|anthropic|gemini\n\
+         env: GONKA_PROVIDER=gonka-code|openai|anthropic|gemini\n\
               OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL, OPENAI_MAX_TOKENS,\n\
               OPENAI_PROMPT_CACHE_KEY\n\
               ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, ANTHROPIC_MODEL, ANTHROPIC_MAX_TOKENS\n\

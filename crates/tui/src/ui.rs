@@ -1242,7 +1242,12 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Length(5), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(area);
     render_title(frame, chunks[0], "Select Model");
-    render_tabs(frame, chunks[1], &["Connected", "Available", "Custom"], 1);
+    let bundled = connection.kind == ProviderKind::GonkaCode;
+    if bundled {
+        render_tabs(frame, chunks[1], &["Connected", "Available"], 1);
+    } else {
+        render_tabs(frame, chunks[1], &["Connected", "Available", "Custom"], 1);
+    }
     render_overview(frame, chunks[2], app);
     let filtered = model_filter(models, query.as_deref());
     let count_label = if query.is_some() {
@@ -1315,6 +1320,8 @@ fn render_model_picker(frame: &mut Frame<'_>, area: Rect, app: &mut App, overlay
             Some(error) => format!("{base}  ·  {error}"),
             None => base.to_string(),
         }
+    } else if bundled {
+        "↑/↓ select · Enter connect · e effort · p providers · / search · Esc close".to_string()
     } else if models.is_empty() {
         if let Some(error) = error {
             format!("Enter retry · r refresh · m manual · p providers · / search  ·  {error}")
@@ -1934,11 +1941,11 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: us
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
-                "Connect a Gonka-compatible broker to start coding.",
+                "Choose a provider to start coding.",
                 Style::default().fg(OUR_TEXT).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "Pick a Gonka Network broker, paste its API key, and Gonka Code fetches the live model list.",
+                "Gonka Code has built-in models that don't need an API key.",
                 Style::default().fg(DIM),
             )),
         ])
@@ -1947,7 +1954,7 @@ fn render_welcome(frame: &mut Frame<'_>, area: Rect, app: &mut App, selected: us
     );
     let options = [
         ("Choose a Gonka broker", "Connect through the Gonka Network directory"),
-        ("Use another provider", "Claude, ChatGPT, Gemini or an OpenAI-compatible endpoint"),
+        ("Use another provider", "Gonka Code, Claude, ChatGPT, Gemini or a custom endpoint"),
         ("Skip for now", "Continue without a provider; /model connects later"),
     ];
     let lines: Vec<Line<'_>> = options

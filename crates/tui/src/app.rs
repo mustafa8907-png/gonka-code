@@ -566,12 +566,13 @@ pub struct App {
 
 /// One-line descriptions for the provider rows, aligned with
 /// `ProviderKind::ALL` and reused by the picker filter.
-pub const PROVIDER_DESCRIPTIONS: [&str; 5] = [
+pub const PROVIDER_DESCRIPTIONS: [&str; ProviderKind::ALL.len()] = [
     "Anthropic Claude API",
     "OpenAI ChatGPT API",
     "Google Gemini API",
     "Custom OpenAI-compatible endpoint",
     "Gonka Network inference brokers",
+    "Built-in models · no API key required",
 ];
 
 fn query_matches(query: Option<&str>, haystacks: &[&str]) -> bool {
@@ -2058,6 +2059,38 @@ impl App {
         } else {
             ModelModal::Profiles { profiles, selected: 0, query: None }
         }));
+    }
+
+    pub fn open_model_catalogue(&mut self, active: Option<&Connection>) {
+        self.open_model_catalogue_with_profiles(active, Connection::profiles_global());
+    }
+
+    fn open_model_catalogue_with_profiles(
+        &mut self,
+        active: Option<&Connection>,
+        mut profiles: Vec<Connection>,
+    ) {
+        let uses_builtin = |connection: &Connection| connection.kind == ProviderKind::GonkaCode;
+        let saved_builtin = profiles.iter().position(uses_builtin);
+        let connection = active
+            .filter(|connection| uses_builtin(connection))
+            .cloned()
+            .or_else(|| saved_builtin.map(|index| profiles[index].clone()))
+            .unwrap_or_else(|| Connection::gonka_code(None));
+        if let Some(index) = saved_builtin {
+            profiles.remove(index);
+        }
+        if profiles.is_empty() {
+            let models = connection.bundled_models().expect("Gonka Code has built-in models");
+            self.open_model_list(connection, models);
+        } else {
+            profiles.insert(0, connection);
+            self.overlay = Some(Overlay::Models(ModelModal::Profiles {
+                profiles,
+                selected: 0,
+                query: None,
+            }));
+        }
     }
 
     pub fn open_mcp(&mut self, rows: Vec<gonka_core::mcp::ServerRow>, add: bool) {
@@ -3856,6 +3889,12 @@ impl App {
                             );
                         };
                         let kind = ProviderKind::ALL[kind_index];
+                        if kind == ProviderKind::GonkaCode {
+                            let connection = Connection::gonka_code(self.thinking_effort.clone());
+                            let models = connection.bundled_models().expect("Gonka Code has built-in models");
+                            self.open_model_list(connection, models);
+                            return (self.overlay.take(), Action::None);
+                        }
                         if kind == ProviderKind::Gonka {
                             return (
                                 Some(Overlay::Models(ModelModal::Brokers { selected: 0, query: None })),
@@ -3934,7 +3973,7 @@ impl App {
                     KeyCode::Esc => {
                         return (
                             Some(Overlay::Models(ModelModal::Providers {
-                                selected: ProviderKind::ALL.len() - 1,
+                                selected: ProviderKind::ALL.iter().position(|kind| *kind == ProviderKind::Gonka).unwrap_or_default(),
                                 query: None,
                             })),
                             Action::None,
@@ -3971,14 +4010,18 @@ impl App {
                     }
                     KeyCode::Char('d' | 'D') => {
                         if let Some(ProfileRow::Profile(index)) = rows.get(selected).copied() {
-                            return (None, Action::DeleteProfile(profiles[index].clone()));
+                            if profiles[index].kind != ProviderKind::GonkaCode {
+                                return (None, Action::DeleteProfile(profiles[index].clone()));
+                            }
                         }
                     }
                     // Shift+Delete (and any Ctrl/Alt chord, rejected in
                     // `handle_overlay`) must not delete a profile.
                     KeyCode::Delete if !modifiers.contains(KeyModifiers::SHIFT) => {
                         if let Some(ProfileRow::Profile(index)) = rows.get(selected).copied() {
-                            return (None, Action::DeleteProfile(profiles[index].clone()));
+                            if profiles[index].kind != ProviderKind::GonkaCode {
+                                return (None, Action::DeleteProfile(profiles[index].clone()));
+                            }
                         }
                     }
                     KeyCode::Enter => {
@@ -4384,7 +4427,7 @@ impl App {
                             Action::None,
                         );
                     }
-                    KeyCode::Char('r' | 'R') => {
+                    KeyCode::Char('r' | 'R') if connection.kind != ProviderKind::GonkaCode => {
                         let request_id = self.allocate_model_fetch();
                         return (
                             Some(Overlay::Models(ModelModal::Loading {
@@ -4394,7 +4437,7 @@ impl App {
                         );
                     }
                     // Tab switches to the Custom entry, like `m`.
-                    KeyCode::Tab | KeyCode::Char('m' | 'M') => {
+                    KeyCode::Tab | KeyCode::Char('m' | 'M') if connection.kind != ProviderKind::GonkaCode => {
                         return (
                             Some(Overlay::Models(ModelModal::Models {
                                 connection,
@@ -6734,6 +6777,53 @@ mod tests {
         assert!(matches!(
             app.overlay,
             Some(Overlay::Models(ModelModal::ApiKey { ref name, .. })) if name == "Local"
+        ));
+    }
+
+    #[test]
+    fn model_catalogue_includes_gonka_code_without_a_saved_profile() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.open_model_catalogue_with_profiles(None, Vec::new());
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Models { connection, models, .. }))
+                if connection.kind == ProviderKind::GonkaCode && models.len() == 3
+        ));
+
+        let other = Connection {
+            kind: ProviderKind::OpenAiCompat,
+            name: "Local".into(),
+            base_url: ProviderKind::OpenAiCompat.default_base_url().into(),
+            model: "local-model".into(),
+            api_key: String::new(),
+            thinking_effort: None,
+        };
+        app.open_model_catalogue_with_profiles(Some(&other), vec![other.clone()]);
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Profiles { profiles, selected: 0, .. }))
+                if profiles.len() == 2 && profiles[0].kind == ProviderKind::GonkaCode && profiles[1] == other
+        ));
+    }
+
+    #[test]
+    fn gonka_code_picker_opens_bundled_models_without_asking_for_a_key() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.overlay = Some(Overlay::Models(ModelModal::Providers {
+            selected: 0,
+            query: Some("no API key required".into()),
+        }));
+        assert!(matches!(app.handle_key(KeyCode::Enter, KeyModifiers::NONE), Action::None));
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Models(ModelModal::Models { connection, models, .. }))
+                if connection.kind == ProviderKind::GonkaCode && models.len() == 3
+        ));
+        assert!(matches!(app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE), Action::None));
+        assert!(matches!(
+            app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            Action::ConnectProvider(connection)
+                if connection.kind == ProviderKind::GonkaCode && connection.api_key.is_empty()
         ));
     }
 

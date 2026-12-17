@@ -1,4 +1,8 @@
-use std::{collections::VecDeque, env};
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    env,
+    future::ready,
+};
 
 use futures_util::{stream, StreamExt};
 use reqwest::Client;
@@ -9,8 +13,20 @@ use crate::llm::{
     ChatMessage, ChatRequest, LlmError, LlmEvent, LlmFuture, LlmProvider, LlmStream, Role,
     ToolCall, ToolSpec, ThinkingEffort, Usage,
 };
+use crate::{skills::SkillRegistry, tools::ToolRegistry};
 
 use super::common::{http_client, http_error, SseParser};
+
+pub const GONKA_CODE_BASE_URL: &str = "https://dztcskidhwdxmejaikxq.supabase.co/functions/v1/v1";
+pub const GONKA_CODE_MODELS: &[&str] = &[
+    "deepseek-ai/DeepSeek-V4-Flash-0731",
+    "zai-org/GLM-5.3-Flash",
+    "MiniMaxAI/MiniMax-M2.7",
+];
+const GATEWAY_REQUIRED_TOOLS: &[&str] = &[
+    "read", "grep", "glob", "patch_file", "create_file", "exec", "git_status", "use_skill",
+    "spawn_agent",
+];
 
 #[derive(Debug, Clone)]
 pub struct OpenAiConfig {
@@ -87,6 +103,7 @@ pub struct OpenAiProvider {
     client: Client,
     endpoint: String,
     config: OpenAiConfig,
+    gonka_code: bool,
 }
 
 impl OpenAiProvider {
@@ -108,7 +125,23 @@ impl OpenAiProvider {
             client: http_client()?,
             endpoint: format!("{base}/chat/completions"),
             config,
+            gonka_code: false,
         })
+    }
+
+    pub fn gonka_code(model: &str, thinking_effort: Option<ThinkingEffort>) -> Result<Self, LlmError> {
+        if !GONKA_CODE_MODELS.contains(&model) {
+            return Err(LlmError::Config(format!("unknown Gonka Code model: {model}")));
+        }
+        let mut provider = Self::new(OpenAiConfig {
+            base_url: GONKA_CODE_BASE_URL.into(),
+            model: model.into(),
+            include_usage: false,
+            thinking_effort,
+            ..OpenAiConfig::default()
+        })?;
+        provider.gonka_code = true;
+        Ok(provider)
     }
 
     fn request_body(&self, request: &ChatRequest) -> Value {
@@ -134,13 +167,52 @@ impl OpenAiProvider {
         if let Some(key) = &self.config.prompt_cache_key {
             body["prompt_cache_key"] = json!(key);
         }
+        if self.gonka_code {
+            let mut tools: Vec<_> = request.tools.iter().map(tool_json).collect();
+            let supplied = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+            let missing: Vec<_> = GATEWAY_REQUIRED_TOOLS
+                .iter()
+                .copied()
+                .filter(|name| !supplied(name))
+                .collect();
+            if !missing.is_empty() {
+                let mut required = ToolRegistry::specs_for(&missing);
+                if missing.contains(&"use_skill") {
+                    required.push(ToolRegistry::skill_spec(&SkillRegistry::default().summary()));
+                }
+                tools.extend(required.iter().map(tool_json));
+            }
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!(if request.tools.is_empty() { "none" } else { "auto" });
+
+            let messages = body["messages"].as_array_mut().expect("built as a JSON array");
+            let instruction = if request.tools.is_empty() {
+                "This request is text-only. Respond with text and do not call any tools.".to_string()
+            } else {
+                let allowed: Vec<_> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+                format!(
+                    "For this request, use only these available Gonka Code tools: {}.",
+                    allowed.join(", ")
+                )
+            };
+            if let Some(system) = messages.first_mut().filter(|message| message["role"] == "system") {
+                let content = system["content"].as_str().unwrap_or_default();
+                system["content"] = json!(format!("{content}\n\n{instruction}"));
+            } else {
+                messages.insert(0, json!({"role": "system", "content": instruction}));
+            }
+        }
         body
     }
 }
 
 impl LlmProvider for OpenAiProvider {
     fn name(&self) -> &str {
-        "openai-compatible"
+        if self.gonka_code {
+            "gonka-code"
+        } else {
+            "openai-compatible"
+        }
     }
 
     fn model(&self) -> &str {
@@ -151,6 +223,9 @@ impl LlmProvider for OpenAiProvider {
         Box::pin(async move {
             let body = self.request_body(&request);
             let mut builder = self.client.post(&self.endpoint).json(&body);
+            if self.gonka_code {
+                builder = builder.header("X-Client", "gonka-code");
+            }
             if let Some(key) = &self.config.api_key {
                 builder = builder.bearer_auth(key);
             }
@@ -182,7 +257,11 @@ impl LlmProvider for OpenAiProvider {
                 let output: LlmStream = Box::pin(stream::iter(
                     events.into_iter().map(Ok::<_, LlmError>),
                 ));
-                return Ok(output);
+                return Ok(if self.gonka_code {
+                    restrict_gateway_tools(output, request.tools)
+                } else {
+                    output
+                });
             }
 
             let upstream = response.bytes_stream();
@@ -232,9 +311,46 @@ impl LlmProvider for OpenAiProvider {
             );
 
             let output: LlmStream = Box::pin(events);
-            Ok(output)
+            Ok(if self.gonka_code {
+                restrict_gateway_tools(output, request.tools)
+            } else {
+                output
+            })
         })
     }
+}
+
+/// The gateway requires real tool definitions even on restricted requests.
+/// Validate complete streamed names before letting any tool call reach the agent.
+fn restrict_gateway_tools(output: LlmStream, tools: Vec<ToolSpec>) -> LlmStream {
+    let allowed: HashSet<_> = tools.into_iter().map(|tool| tool.name).collect();
+    let state = (BTreeMap::<usize, String>::new(), Vec::new());
+    let events = output.scan(state, move |(names, pending), event| {
+        let ready_events = match &event {
+            Ok(LlmEvent::ToolCallDelta { index, name, .. }) => {
+                names
+                    .entry(*index)
+                    .or_default()
+                    .push_str(name.as_deref().unwrap_or(""));
+                pending.push(event);
+                Vec::new()
+            }
+            Ok(LlmEvent::Done) => {
+                if let Some(name) = names.values().find(|name| !allowed.contains(*name)) {
+                    vec![Err(LlmError::Protocol(format!(
+                        "Gonka Code model requested unavailable tool `{name}`"
+                    )))]
+                } else {
+                    let mut events = std::mem::take(pending);
+                    events.push(event);
+                    events
+                }
+            }
+            _ => vec![event],
+        };
+        ready(Some(ready_events))
+    });
+    Box::pin(events.flat_map(stream::iter))
 }
 
 fn message_json(message: &ChatMessage) -> Value {
@@ -409,6 +525,51 @@ fn parse_payload(payload: &str) -> Result<Vec<LlmEvent>, LlmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gonka_code_text_requests_meet_the_gateway_contract_without_enabling_tools() {
+        let provider = OpenAiProvider::gonka_code(GONKA_CODE_MODELS[0], None).unwrap();
+        let body = provider.request_body(&ChatRequest {
+            messages: vec![ChatMessage::user("Summarize this session")],
+            tools: Vec::new(),
+        });
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0]["content"].as_str().unwrap().chars().count() >= 60);
+        assert_eq!(body["tool_choice"], "none");
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), GATEWAY_REQUIRED_TOOLS.len());
+        for name in GATEWAY_REQUIRED_TOOLS {
+            assert!(tools.iter().any(|tool| tool["function"]["name"] == *name));
+        }
+        assert!(provider.config.api_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn gonka_code_gateway_cannot_enable_tools_that_the_request_did_not_offer() {
+        for (parts, allowed) in [(["re", "ad"], true), (["ex", "ec"], false)] {
+            let chunks = parts.map(|name| {
+                Ok::<_, LlmError>(LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: None,
+                    name: Some(name.into()),
+                    arguments: None,
+                })
+            });
+            let input = stream::iter(chunks.into_iter().chain([Ok(LlmEvent::Done)]));
+            let events = restrict_gateway_tools(Box::pin(input), ToolRegistry::specs_for(&["read"]))
+                .collect::<Vec<_>>()
+                .await;
+            if allowed {
+                assert!(matches!(
+                    events.as_slice(),
+                    [Ok(LlmEvent::ToolCallDelta { .. }), Ok(LlmEvent::ToolCallDelta { .. }), Ok(LlmEvent::Done)]
+                ));
+            } else {
+                assert!(matches!(events.as_slice(), [Err(LlmError::Protocol(_))]));
+            }
+        }
+    }
 
     #[test]
     fn parses_content_and_tool_delta() {

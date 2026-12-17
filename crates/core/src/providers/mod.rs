@@ -5,7 +5,7 @@
 
 use std::{env, sync::Arc};
 
-use crate::llm::{LlmError, LlmProvider};
+use crate::llm::{LlmError, LlmProvider, ThinkingEffort};
 
 pub mod anthropic;
 mod catalog;
@@ -16,10 +16,11 @@ pub mod openai;
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
 pub use catalog::EnvModelCatalog;
 pub use gemini::{GeminiConfig, GeminiProvider};
-pub use openai::{OpenAiConfig, OpenAiProvider};
+pub use openai::{OpenAiConfig, OpenAiProvider, GONKA_CODE_BASE_URL, GONKA_CODE_MODELS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
+    GonkaCode,
     OpenAi,
     Anthropic,
     Gemini,
@@ -28,18 +29,19 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn parse(value: &str) -> Result<Self, LlmError> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "gonka-code" => Ok(Self::GonkaCode),
             "" | "openai" | "openai-compatible" => Ok(Self::OpenAi),
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "gemini" | "google" => Ok(Self::Gemini),
             other => Err(LlmError::Config(format!(
-                "unsupported GONKA_PROVIDER={other}; expected openai, anthropic or gemini"
+                "unsupported GONKA_PROVIDER={other}; expected gonka-code, openai, anthropic or gemini"
             ))),
         }
     }
 }
 
 /// Selects a provider from `GONKA_PROVIDER` (case-insensitive):
-/// `openai` (default), `anthropic` or `gemini`.
+/// `openai` (default), `gonka-code`, `anthropic` or `gemini`.
 pub fn from_env() -> Result<Arc<dyn LlmProvider>, LlmError> {
     from_env_with_model(None)
 }
@@ -50,6 +52,16 @@ pub fn from_env_with_model(model: Option<&str>) -> Result<Arc<dyn LlmProvider>, 
     let requested = env::var("GONKA_PROVIDER").unwrap_or_else(|_| "openai".into());
     let model = model.map(str::trim).filter(|value| !value.is_empty());
     match ProviderKind::parse(&requested)? {
+        ProviderKind::GonkaCode => {
+            let configured_model = env::var("GONKA_MODEL").unwrap_or_default();
+            let model = model.unwrap_or(configured_model.trim());
+            let model = if model.is_empty() { GONKA_CODE_MODELS[0] } else { model };
+            let effort = match env::var("GONKA_THINKING_EFFORT") {
+                Ok(value) => ThinkingEffort::from_config(&value)?,
+                Err(_) => None,
+            };
+            Ok(Arc::new(OpenAiProvider::gonka_code(model, effort)?))
+        }
         ProviderKind::OpenAi => {
             let mut config = OpenAiConfig::from_env()?;
             if let Some(model) = model {

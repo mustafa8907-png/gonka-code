@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use crate::{
     app::{Action, App, CatalogueEntry, FooterTone, GitModal},
     providers::{
-        unix_now_secs, Connection, ConnectionCatalog, ModelInfo,
+        unix_now_secs, Connection, ConnectionCatalog, ModelInfo, ProviderKind,
         SUPPORTED_EFFORTS_CACHE_TTL_SECS,
     },
     terminal, ui, update,
@@ -153,36 +153,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // below instead of being silently swallowed.
         profile_migration_error = saved.save_profile_global().err();
     }
-    let mut connection = saved_connection.or_else(|| Connection::from_env());
-    let mut connection_notice: Option<String> = None;
+    let mut startup_connection = saved_connection
+        .or_else(Connection::from_env)
+        .unwrap_or_else(|| Connection::gonka_code(None));
+    let mut connection_notice = None;
     if let Some(model) = options.model.as_deref() {
-        match connection.as_mut() {
-            Some(active) => active.model = model.to_string(),
-            None => {
-                connection_notice = Some(format!(
-                    "--model {model} ignored: no provider connected; use /model to connect one"
-                ));
-            }
-        }
+        startup_connection.model = model.to_string();
     }
-    let provider: Arc<dyn LlmProvider> = match &connection {
-        Some(current) => match current.provider() {
-            Ok(provider) => provider,
-            Err(error) => {
-                connection_notice = Some(format!(
-                    "saved provider could not start: {error}; /model to reconnect"
-                ));
-                connection = None;
-                Arc::new(UnconfiguredProvider::new())
-            }
-        },
-        None => {
-            if connection_notice.is_none() {
-                connection_notice = Some(
-                    "No provider connected. Choose a Gonka-compatible broker with /model.".into(),
-                );
-            }
-            Arc::new(UnconfiguredProvider::new())
+    let (connection, provider) = match startup_connection.provider() {
+        Ok(provider) => (Some(startup_connection), provider),
+        Err(error) => {
+            connection_notice = Some(format!("provider could not start: {error}; use /models to choose one"));
+            (None, Arc::new(UnconfiguredProvider::new()) as Arc<dyn LlmProvider>)
         }
     };
     if let Some(error) = profile_migration_error {
@@ -896,7 +878,7 @@ async fn submit_command(
         }
         // Always reachable so a new provider (including a custom
         // OpenAI-compatible endpoint) can be connected while one is active.
-        "/models" => app.open_models(),
+        "/models" => app.open_model_catalogue(runtime.connection.as_ref()),
         "/list-models"
         | "/models-list"
         | "/available-models"
@@ -904,7 +886,10 @@ async fn submit_command(
         | "/gonka-models" => {
             if let Some(connection) = runtime.connection.clone() {
                 let (models, source) = match connection.cached_models() {
-                    Some((models, _)) => (models, "cached"),
+                    Some((models, _)) => (
+                        models,
+                        if connection.kind == ProviderKind::GonkaCode { "built-in" } else { "cached" },
+                    ),
                     None => {
                         app.set_footer(
                             "Fetching models from the connected provider…",
@@ -1659,12 +1644,11 @@ fn print_help() {
          --no-update   skip the automatic startup update check\n\
          --no-mcp      do not load MCP connections for this run\n\
          \n\
-         Without a connected provider Gonka Code starts idle; use /model inside\n\
-         the TUI to connect a Gonka Network broker, Claude, ChatGPT, Gemini or a\n\
-         local OpenAI-compatible endpoint. The choice is saved in the global\n\
-         data directory and restored on the next launch.\n\
+          Without a configured provider, the TUI uses the keyless Gonka Code\n\
+          provider. Use /models to pick a built-in model or connect another\n\
+          provider. Your choice is saved and restored on the next launch.\n\
          \n\
-         env: GONKA_PROVIDER=openai|anthropic|gemini|gonka\n\
+          env: GONKA_PROVIDER=gonka-code|openai|anthropic|gemini|gonka\n\
               GONKA_BROKER_URL / GONKA_BROKER_API_KEY / GONKA_MODEL\n\
               OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY\n\
               OPENAI_BASE_URL / ANTHROPIC_BASE_URL / GEMINI_BASE_URL\n\

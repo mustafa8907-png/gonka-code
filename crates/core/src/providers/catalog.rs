@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::llm::{LlmProvider, ModelCatalog, ModelListFuture};
 
 use super::common::http_client;
-use super::{from_env_with_model, ProviderKind};
+use super::{from_env_with_model, ProviderKind, GONKA_CODE_MODELS};
 
 #[derive(Debug, Clone, Default)]
 pub struct EnvModelCatalog;
@@ -23,6 +23,14 @@ impl ModelCatalog for EnvModelCatalog {
         Box::pin(async move { fetch_env_models().await })
     }
 
+    fn known_models(&self) -> Vec<String> {
+        let requested = env::var("GONKA_PROVIDER").unwrap_or_default();
+        if matches!(ProviderKind::parse(&requested), Ok(ProviderKind::GonkaCode)) {
+            return GONKA_CODE_MODELS.iter().map(|model| model.to_string()).collect();
+        }
+        Vec::new()
+    }
+
     fn provider_label(&self) -> String {
         match from_env_with_model(None) {
             Ok(provider) => format!("{} (environment)", provider.name()),
@@ -34,13 +42,13 @@ impl ModelCatalog for EnvModelCatalog {
 async fn fetch_env_models() -> Result<Vec<String>, String> {
     let requested = env::var("GONKA_PROVIDER").unwrap_or_else(|_| "openai".into());
     let kind = ProviderKind::parse(&requested).map_err(|error| error.to_string())?;
-    let client = http_client().map_err(|error| error.to_string())?;
     let url;
     let mut bearer = None;
     let mut api_key_header = None;
     let mut gemini_key = None;
     let mut anthropic_version = None;
     match kind {
+        ProviderKind::GonkaCode => return Ok(GONKA_CODE_MODELS.iter().map(|model| model.to_string()).collect()),
         ProviderKind::OpenAi => {
             let config = super::OpenAiConfig::from_env().map_err(|error| error.to_string())?;
             let mut base = config.base_url.trim().trim_end_matches('/').to_string();
@@ -81,7 +89,7 @@ async fn fetch_env_models() -> Result<Vec<String>, String> {
             gemini_key = config.api_key;
         }
     }
-    let mut request = client
+    let mut request = http_client().map_err(|error| error.to_string())?
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/json");
     if let Some(version) = &anthropic_version {
@@ -121,6 +129,7 @@ async fn fetch_env_models() -> Result<Vec<String>, String> {
 
 fn parse_models(kind: ProviderKind, value: &Value) -> Vec<String> {
     match kind {
+        ProviderKind::GonkaCode => unreachable!("built-in models are not fetched"),
         ProviderKind::Gemini => value
             .get("models")
             .and_then(Value::as_array)

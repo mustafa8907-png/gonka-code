@@ -39,7 +39,9 @@ On Windows the binaries are `gonka.exe`, `gonkacode.exe`, `gonkac.exe` and `gonk
 
 ## Connect to Gonka
 
-Inside the TUI run `/model`, choose **Gonka brokers**, pick a broker, and paste the API key you created on that broker's dashboard. The model list is fetched from `GET /v1/models` and cached in `models.json` so later launches reopen it instantly; press `r` in the model picker to refresh. Pick a model and start coding.
+The TUI starts with **Gonka Code** when no provider is already configured. Open `/models` to pick from `deepseek-ai/DeepSeek-V4-Flash-0731`, `zai-org/GLM-5.3-Flash`, and `MiniMaxAI/MiniMax-M2.7`. If you have other saved profiles, **Gonka Code** is the first entry. These models require no API key, and the list is bundled with the app. For the line-oriented CLI, use `GONKA_PROVIDER=gonka-code gonka-cli`, optionally with `--model <id>`.
+
+To use your own API key, choose **Gonka brokers**, pick a broker, and paste the API key you created on that broker's dashboard. The model list is fetched from `GET /v1/models` and cached in `models.json` so later launches reopen it instantly; press `r` in the model picker to refresh.
 
 | Broker | Base URL |
 | --- | --- |

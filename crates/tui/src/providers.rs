@@ -17,6 +17,7 @@ use gonka_core::{
     AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, ModelCatalog,
     ModelListFuture, OpenAiConfig, OpenAiProvider, ThinkingEffort,
 };
+use gonka_core::providers::{GONKA_CODE_BASE_URL, GONKA_CODE_MODELS};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,15 +35,18 @@ pub enum ProviderKind {
     /// A Gonka Network broker picked from GONKA_BROKERS.
     #[serde(rename = "gonka")]
     Gonka,
+    #[serde(rename = "gonka-code")]
+    GonkaCode,
 }
 
 impl ProviderKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Claude,
         Self::ChatGpt,
         Self::Gemini,
         Self::OpenAiCompat,
         Self::Gonka,
+        Self::GonkaCode,
     ];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +56,7 @@ impl ProviderKind {
             Self::Gemini => "Gemini",
             Self::OpenAiCompat => "OpenAI-compatible",
             Self::Gonka => "Gonka brokers",
+            Self::GonkaCode => "Gonka Code",
         }
     }
 
@@ -63,6 +68,7 @@ impl ProviderKind {
             Self::OpenAiCompat => "http://localhost:11434/v1",
             // Chosen from GONKA_BROKERS in the broker picker.
             Self::Gonka => GONKA_BROKERS[0].base_url,
+            Self::GonkaCode => GONKA_CODE_BASE_URL,
         }
     }
 
@@ -73,6 +79,7 @@ impl ProviderKind {
             Self::Gemini => "gemini-2.5-flash",
             Self::OpenAiCompat => "local-model",
             Self::Gonka => GONKA_BROKERS[0].default_model,
+            Self::GonkaCode => GONKA_CODE_MODELS[0],
         }
     }
 
@@ -315,6 +322,18 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub fn gonka_code(thinking_effort: Option<ThinkingEffort>) -> Self {
+        let kind = ProviderKind::GonkaCode;
+        Self {
+            kind,
+            name: kind.label().into(),
+            api_key: String::new(),
+            base_url: kind.default_base_url().into(),
+            model: kind.default_model().into(),
+            thinking_effort,
+        }
+    }
+
     pub fn from_env() -> Option<Self> {
         // An explicit GONKA_PROVIDER wins over every other environment
         // variable: `GONKA_PROVIDER=openai` must not be hijacked by a stray
@@ -324,6 +343,16 @@ impl Connection {
             .ok()
             .map(|value| value.trim().to_ascii_lowercase());
         let kind = match requested.as_deref() {
+            Some("gonka-code") => {
+                let effort = env::var("GONKA_THINKING_EFFORT")
+                    .ok()
+                    .and_then(|value| ThinkingEffort::from_config(&value).ok().flatten());
+                let mut connection = Self::gonka_code(effort);
+                if let Some(model) = env::var("GONKA_MODEL").ok().and_then(|value| non_empty(&value)) {
+                    connection.model = model;
+                }
+                return Some(connection);
+            }
             None | Some("") => {
                 // No explicit choice: the Gonka quickstart variables take
                 // precedence, then the historical OpenAI default.
@@ -381,6 +410,7 @@ impl Connection {
                 "GONKA_MODEL",
                 None,
             ),
+            ProviderKind::GonkaCode => unreachable!("the built-in provider is handled above"),
         };
         let api_key = env::var(key_var)
             .ok()
@@ -558,6 +588,7 @@ impl Connection {
     fn normalized_base_url(&self) -> String {
         let mut base = self.base_url.trim().trim_end_matches('/').to_string();
         match self.kind {
+            ProviderKind::GonkaCode => return GONKA_CODE_BASE_URL.into(),
             ProviderKind::Claude => {
                 if let Some(value) = base.strip_suffix("/v1/messages") {
                     base = value.to_string();
@@ -590,6 +621,9 @@ impl Connection {
 
     pub fn provider(&self) -> Result<Arc<dyn LlmProvider>, String> {
         match self.kind {
+            ProviderKind::GonkaCode => OpenAiProvider::gonka_code(&self.model, self.thinking_effort.clone())
+                .map(|provider| Arc::new(provider) as Arc<dyn LlmProvider>)
+                .map_err(|error| error.to_string()),
             ProviderKind::Claude => {
                 let config = AnthropicConfig {
                     base_url: self.normalized_base_url(),
@@ -647,7 +681,7 @@ impl Connection {
                     format!("{base}/v1beta/models")
                 }
             }
-            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat | ProviderKind::Gonka => {
+            ProviderKind::ChatGpt | ProviderKind::OpenAiCompat | ProviderKind::Gonka | ProviderKind::GonkaCode => {
                 format!("{base}/models")
             }
         }
@@ -666,6 +700,7 @@ impl Connection {
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json");
         match self.kind {
+            ProviderKind::GonkaCode => return Err("Gonka Code uses a built-in model list".into()),
             ProviderKind::Claude => {
                 request = request
                     .header("x-api-key", self.api_key.trim())
@@ -710,6 +745,9 @@ impl Connection {
     }
 
     pub async fn fetch_models(&self) -> Result<Vec<String>, String> {
+        if let Some(models) = self.bundled_models() {
+            return Ok(models.into_iter().map(|model| model.id).collect());
+        }
         let value = self.fetch_models_value().await?;
         let mut models = parse_model_list(self.kind, &value);
         models.sort();
@@ -723,6 +761,9 @@ impl Connection {
     /// Like [`Connection::fetch_models`], but keeps each model's advertised
     /// reasoning efforts for badging and pre-connect effort cycling.
     pub async fn fetch_model_infos(&self) -> Result<Vec<ModelInfo>, String> {
+        if let Some(models) = self.bundled_models() {
+            return Ok(models);
+        }
         let value = self.fetch_models_value().await?;
         let mut infos = parse_model_infos(self.kind, &value);
         infos.sort_by(|left, right| left.id.cmp(&right.id));
@@ -732,10 +773,18 @@ impl Connection {
         Ok(infos)
     }
 
-    /// The persisted model list for this endpoint, with when it was fetched
-    /// (Unix seconds). Used so `/models` and saved profiles reopen instantly
+    pub fn bundled_models(&self) -> Option<Vec<ModelInfo>> {
+        (self.kind == ProviderKind::GonkaCode)
+            .then(|| GONKA_CODE_MODELS.iter().copied().map(ModelInfo::from).collect())
+    }
+
+    /// The built-in list (timestamp 0), or the persisted model list with its
+    /// fetch timestamp (Unix seconds). Used so `/models` and saved profiles reopen instantly
     /// without a network round-trip; `r` in the picker forces a refresh.
     pub fn cached_models(&self) -> Option<(Vec<ModelInfo>, u64)> {
+        if let Some(models) = self.bundled_models() {
+            return Some((models, 0));
+        }
         self.cached_models_at(&models_cache_path())
     }
 
@@ -748,6 +797,9 @@ impl Connection {
 
     /// Persists a freshly fetched model list for this endpoint.
     pub fn store_models_cache(&self, models: &[ModelInfo]) -> Result<(), String> {
+        if self.kind == ProviderKind::GonkaCode {
+            return Ok(());
+        }
         self.store_models_cache_at(&models_cache_path(), models)
     }
 
@@ -818,6 +870,9 @@ impl Connection {
     /// does not advertise efforts" — callers fall back to the built-in list.
     /// A failed list fetch is an error; a failed single-model probe is not.
     pub async fn fetch_supported_efforts(&self) -> Result<Vec<ThinkingEffort>, String> {
+        if self.kind == ProviderKind::GonkaCode {
+            return Ok(Vec::new());
+        }
         let value = self.fetch_models_value().await?;
         let mut efforts = parse_supported_efforts(&value, &self.model, true);
         if efforts.is_empty() {
@@ -966,7 +1021,7 @@ fn parse_model_list(kind: ProviderKind, value: &Value) -> Vec<String> {
                 })
             })
             .unwrap_or_default(),
-        ProviderKind::Claude | ProviderKind::ChatGpt => value
+        ProviderKind::Claude | ProviderKind::ChatGpt | ProviderKind::GonkaCode => value
             .get("data")
             .and_then(Value::as_array)
             .map(|models| {
@@ -1063,7 +1118,7 @@ fn parse_model_infos(kind: ProviderKind, value: &Value) -> Vec<ModelInfo> {
                 }
             }
         }
-        ProviderKind::Claude | ProviderKind::ChatGpt => {
+        ProviderKind::Claude | ProviderKind::ChatGpt | ProviderKind::GonkaCode => {
             if let Some(models) = value.get("data").and_then(Value::as_array) {
                 for model in models {
                     if let Some(id) = model.get("id").and_then(Value::as_str) {
