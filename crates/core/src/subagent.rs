@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::agent::AgentError;
-use crate::event::{AgentEvent, UserCommand};
+use crate::event::{AgentEvent, SubagentStatus, UserCommand};
 use crate::llm::{ChatMessage, ChatRequest, LlmEvent, LlmProvider, ToolCall, ToolSpec, Usage};
 use crate::permissions::{decide, Decision, PermissionMode};
 use crate::tools::{ToolOutcome, ToolRegistry};
@@ -26,6 +26,50 @@ const MAX_STEPS: usize = 32;
 const SUBAGENT_PROMPT: &str = "You are an isolated sub-agent. Complete the task you were \
 given and reply with a concise technical report: what you found or changed, with file paths \
 and evidence. You cannot ask the user questions; state assumptions in the report instead.";
+
+/// Identity and metadata for one sub-agent run. `id` is unique per spawned
+/// agent (also used to group bridged tool calls in the UI and to wait for
+/// background agents); `background` marks detached runs.
+#[derive(Debug, Clone)]
+pub struct SubagentInfo {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub task: String,
+    pub readonly: bool,
+    pub background: bool,
+}
+
+impl SubagentInfo {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        model: impl Into<String>,
+        task: impl Into<String>,
+        readonly: bool,
+        background: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            model: model.into(),
+            task: task.into(),
+            readonly,
+            background,
+        }
+    }
+}
+
+static NEXT_SUBAGENT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Returns a fresh sub-agent id such as `agent-1`.
+pub fn next_id() -> String {
+    format!(
+        "agent-{}",
+        NEXT_SUBAGENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
 
 /// How a sub-agent run ended.
 #[derive(Debug)]
@@ -221,14 +265,63 @@ pub async fn run_live(
     name: &str,
     task: &str,
     readonly: bool,
+    commands: Option<&mut Receiver<UserCommand>>,
+    events: &Sender<AgentEvent>,
+    queued: &mut VecDeque<UserCommand>,
+) -> Result<SubagentResult, AgentError> {
+    let model = provider.model().to_string();
+    let info = SubagentInfo::new(next_id(), name, model, task, readonly, false);
+    run_live_with(
+        provider,
+        tools,
+        mode,
+        info,
+        commands,
+        events,
+        queued,
+    )
+    .await
+}
+
+/// Live-mode variant carrying full [`SubagentInfo`] (id, model, task and
+/// foreground/background flag) for rich UI events and unique bridge ids.
+pub async fn run_live_with(
+    provider: Arc<dyn LlmProvider>,
+    tools: &ToolRegistry,
+    mode: Arc<AtomicU8>,
+    info: SubagentInfo,
     mut commands: Option<&mut Receiver<UserCommand>>,
     events: &Sender<AgentEvent>,
     queued: &mut VecDeque<UserCommand>,
 ) -> Result<SubagentResult, AgentError> {
+    let SubagentInfo {
+        id,
+        name,
+        model,
+        task,
+        readonly,
+        background,
+    } = info;
+    let name = name.as_str();
+    let task = task.as_str();
     emit(
         events,
         AgentEvent::SubagentStarted {
             name: name.to_string(),
+        },
+    )
+    .await?;
+    emit(
+        events,
+        AgentEvent::SubagentUpdate {
+            id: id.clone(),
+            name: name.to_string(),
+            model: model.clone(),
+            task: task.to_string(),
+            readonly,
+            background,
+            status: SubagentStatus::Running,
+            summary: None,
         },
     )
     .await?;
@@ -405,8 +498,9 @@ pub async fn run_live(
             }
             let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
             // Bridge the call to the UI under the sub-agent's name; the
-            // prefixed id keeps the block keys unique per sub-agent.
-            let bridge_id = format!("{name}:{}", call.id);
+            // agent id prefix keeps block keys unique per sub-agent and lets
+            // the UI associate the tool with its sub-agent block.
+            let bridge_id = format!("{id}:{}", call.id);
             let bridge_name = format!("[{name}] {}", call.name);
             emit(
                 events,
@@ -510,11 +604,30 @@ pub async fn run_live(
         SubagentResult::Cancelled => "cancelled by user".to_string(),
         SubagentResult::Quit => "interrupted by user".to_string(),
     };
+    let status = match &result {
+        SubagentResult::Report { outcome, .. } if outcome.is_error => SubagentStatus::Failed,
+        SubagentResult::Report { .. } => SubagentStatus::Completed,
+        SubagentResult::Cancelled | SubagentResult::Quit => SubagentStatus::Cancelled,
+    };
     emit(
         events,
         AgentEvent::SubagentFinished {
             name: name.to_string(),
-            summary,
+            summary: summary.clone(),
+        },
+    )
+    .await?;
+    emit(
+        events,
+        AgentEvent::SubagentUpdate {
+            id,
+            name: name.to_string(),
+            model,
+            task: task.to_string(),
+            readonly,
+            background,
+            status,
+            summary: Some(summary),
         },
     )
     .await?;
@@ -555,13 +668,25 @@ pub async fn run_detached_live(
     readonly: bool,
     events: Sender<AgentEvent>,
 ) -> Result<SubagentResult, AgentError> {
-    run_live(
+    let model = provider.model().to_string();
+    let info = SubagentInfo::new(next_id(), name, model, task, readonly, false);
+    run_detached_with(provider, tools, mode, info, events).await
+}
+
+/// Detached entry point carrying full [`SubagentInfo`] (background runs and
+/// parallel batches with a selected model).
+pub async fn run_detached_with(
+    provider: Arc<dyn LlmProvider>,
+    tools: ToolRegistry,
+    mode: Arc<AtomicU8>,
+    info: SubagentInfo,
+    events: Sender<AgentEvent>,
+) -> Result<SubagentResult, AgentError> {
+    run_live_with(
         provider,
         &tools,
         mode,
-        &name,
-        &task,
-        readonly,
+        info,
         None,
         &events,
         &mut VecDeque::new(),

@@ -27,17 +27,17 @@ pub use agent::{
 };
 pub use checkpoint::{CheckpointInfo, CheckpointStore};
 pub use context_pruner::ContextPruner;
-pub use event::{AgentEvent, CostUpdate, UserCommand};
+pub use event::{AgentEvent, CostUpdate, SubagentStatus, UserCommand};
 pub use permissions::{Decision, PermissionMode};
 pub use llm::{
-    ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, LlmStream, Role, ToolCall,
-    ToolSpec, ThinkingEffort, Usage,
+    ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, LlmStream, ModelCatalog,
+    ModelListFuture, Role, SingleModelCatalog, ToolCall, ToolSpec, ThinkingEffort, Usage,
 };
 pub use llm::unconfigured::UnconfiguredProvider;
 pub use prompt::SYSTEM_PROMPT;
 pub use providers::{
-    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, OpenAiConfig,
-    OpenAiProvider, ProviderKind,
+    AnthropicConfig, AnthropicProvider, EnvModelCatalog, GeminiConfig, GeminiProvider,
+    OpenAiConfig, OpenAiProvider, ProviderKind,
 };
 pub use repo_map::RepoMap;
 pub use session::{Session, SessionManager, SessionRecord, SessionSummary, COMPACTED_SUMMARY_PREFIX};

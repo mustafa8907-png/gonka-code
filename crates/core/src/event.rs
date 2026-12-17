@@ -1,5 +1,29 @@
 use serde_json::Value;
 
+/// Lifecycle state of a sub-agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl SubagentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_finished(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
 /// Events emitted by the agent core. A UI renders these and never
 /// reaches into the agent's internals.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +70,19 @@ pub enum AgentEvent {
     SubagentStarted { name: String },
     /// A spawned sub-agent finished; `summary` is its final report.
     SubagentFinished { name: String, summary: String },
+    /// Detailed sub-agent lifecycle update, carrying identity, model, task,
+    /// foreground/background mode and status so clients can render a
+    /// dedicated, understandable sub-agent block.
+    SubagentUpdate {
+        id: String,
+        name: String,
+        model: String,
+        task: String,
+        readonly: bool,
+        background: bool,
+        status: SubagentStatus,
+        summary: Option<String>,
+    },
     /// A manual `/compact` finished. `removed` is the number of non-system
     /// messages that were replaced by the summary.
     Compacted {
@@ -101,6 +138,13 @@ pub enum UserCommand {
     SetPermissionMode(crate::permissions::PermissionMode),
     /// Show the current todo list back to the client as a notice payload.
     ShowTodos,
+    /// Wait for background sub-agents (started with `background: true`) and
+    /// emit their reports as notices. An empty `ids` list waits for every
+    /// background sub-agent started in this session.
+    WaitSubagents {
+        ids: Vec<String>,
+        timeout_secs: Option<u64>,
+    },
     Approve {
         id: String,
         allowed: bool,

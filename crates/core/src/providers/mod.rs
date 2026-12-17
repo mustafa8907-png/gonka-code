@@ -8,11 +8,13 @@ use std::{env, sync::Arc};
 use crate::llm::{LlmError, LlmProvider};
 
 pub mod anthropic;
+mod catalog;
 pub mod common;
 pub mod gemini;
 pub mod openai;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider};
+pub use catalog::EnvModelCatalog;
 pub use gemini::{GeminiConfig, GeminiProvider};
 pub use openai::{OpenAiConfig, OpenAiProvider};
 

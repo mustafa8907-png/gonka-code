@@ -4,10 +4,9 @@ use crossterm::event::{Event, EventStream, KeyEventKind, MouseButton, MouseEvent
 use futures_util::StreamExt;
 use gonka_core::{
     context_window_for_model, Agent, AgentConfig, AgentError, AgentEvent, ChatMessage,
-    CheckpointStore,
-    LlmProvider, PermissionMode, Pricing, RepoMap, Session, SessionManager, SkillRegistry,
-    ThinkingEffort, UnconfiguredProvider, UserCommand, DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS,
-    DEFAULT_RETRY_DELAY_MS,
+    CheckpointStore, LlmProvider, ModelCatalog, PermissionMode, Pricing, RepoMap, Session,
+    SessionManager, SkillRegistry, ThinkingEffort, UnconfiguredProvider, UserCommand,
+    DEFAULT_LLM_RETRIES, DEFAULT_MAX_STEPS, DEFAULT_RETRY_DELAY_MS,
 };
 use gonka_core::mcp::McpManager;
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -16,7 +15,8 @@ use tokio::sync::mpsc;
 use crate::{
     app::{Action, App, CatalogueEntry, FooterTone, GitModal},
     providers::{
-        unix_now_secs, Connection, ModelInfo, SUPPORTED_EFFORTS_CACHE_TTL_SECS,
+        unix_now_secs, Connection, ConnectionCatalog, ModelInfo,
+        SUPPORTED_EFFORTS_CACHE_TTL_SECS,
     },
     terminal, ui, update,
 };
@@ -30,11 +30,15 @@ const HELP: &str = "Gonka Code TUI commands:\n\
   /undo       undo the last file edit\n\
   /plan       switch to read-only plan mode (Shift+Tab cycles modes)\n\
   /todos      show the working task list\n\
+  /subagents  list sub-agents, their models and status (/agents alias)\n\
+  /wait       wait for background sub-agents and print their reports\n\
   /git        show branch, changes, diff stat and recent commits\n\
   /diff       show the working tree diff summary\n\
   /checkpoints  list edit checkpoints and rewind to one\n\
   /help       show this help\n\
   /model      connect a provider and choose a model\n\
+  /models     select a provider and model\n\
+  /list-models  list model ids available from the connected provider\n\
   /mcp        manage MCP connections; /mcps is an alias\n\
   /mcp add    enter a remote MCP server URL\n\
   /disconnect remove the saved provider connection\n\
@@ -280,9 +284,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let thinking_effort = connection
         .as_ref()
         .and_then(|connection| connection.thinking_effort.clone());
+    let catalog: Option<Arc<dyn ModelCatalog>> = connection
+        .as_ref()
+        .map(|connection| Arc::new(ConnectionCatalog::new(connection.clone())) as Arc<dyn ModelCatalog>);
     let agent = spawn_agent(
         &config,
         provider,
+        catalog,
         session.clone(),
         lazy_session,
         history_for_agent,
@@ -889,6 +897,105 @@ async fn submit_command(
         // Always reachable so a new provider (including a custom
         // OpenAI-compatible endpoint) can be connected while one is active.
         "/models" => app.open_models(),
+        "/list-models"
+        | "/models-list"
+        | "/available-models"
+        | "/models list"
+        | "/gonka-models" => {
+            if let Some(connection) = runtime.connection.clone() {
+                let (models, source) = match connection.cached_models() {
+                    Some((models, _)) => (models, "cached"),
+                    None => {
+                        app.set_footer(
+                            "Fetching models from the connected provider…",
+                            FooterTone::Working,
+                            Some(Duration::from_secs(20)),
+                        );
+                        match connection.fetch_model_infos().await {
+                            Ok(models) => {
+                                let _ = connection.store_models_cache(&models);
+                                (models, "live")
+                            }
+                            Err(error) => {
+                                app.push_notice(format!("could not list models: {error}"));
+                                app.set_footer(
+                                    format!("Model list failed: {error}"),
+                                    FooterTone::Error,
+                                    Some(Duration::from_secs(12)),
+                                );
+                                return Ok(false);
+                            }
+                        }
+                    }
+                };
+                if models.is_empty() {
+                    app.push_notice(format!(
+                        "{} returned no models",
+                        connection.name
+                    ));
+                } else {
+                    let lines: Vec<String> = models
+                        .iter()
+                        .map(|model| {
+                            format!(
+                                "- {}{}",
+                                model.id,
+                                if model.id == connection.model {
+                                    " (current)"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect();
+                    app.push_notice(format!(
+                        "Models from {} ({source}):\n{}",
+                        connection.name,
+                        lines.join("\n")
+                    ));
+                }
+            } else {
+                app.push_notice(
+                    "no provider connected; use /model to connect a Gonka broker",
+                );
+            }
+        }
+        "/subagents" | "/agents" => {
+            let lines = app.subagent_lines();
+            if lines.is_empty() {
+                app.push_notice("no sub-agents in this session yet");
+            } else {
+                for line in lines {
+                    app.push_notice(format!("agent {line}"));
+                }
+            }
+        }
+        command if command == "/wait" || command.starts_with("/wait ") => {
+            let ids: Vec<String> = command
+                .split_whitespace()
+                .skip(1)
+                .map(str::to_string)
+                .collect();
+            let running = app.running_background_subagents();
+            let message = if ids.is_empty() {
+                format!(
+                    "Waiting for {running} background sub-agent{}…",
+                    if running == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("Waiting for background sub-agents: {}…", ids.join(", "))
+            };
+            app.busy = true;
+            app.set_footer(message, FooterTone::Working, None);
+            runtime
+                .agent
+                .command_tx
+                .send(UserCommand::WaitSubagents {
+                    ids,
+                    timeout_secs: None,
+                })
+                .await?;
+        }
         "/mcp" | "/mcps" | "/mcp add" | "/mcps add" => {
             if let Some(mcp) = &runtime.config.mcp {
                 app.open_mcp(mcp.rows(), text.ends_with(" add"));
@@ -1333,9 +1440,13 @@ async fn restart_agent(
     } else {
         None
     };
+    let catalog: Option<Arc<dyn ModelCatalog>> = connection
+        .as_ref()
+        .map(|connection| Arc::new(ConnectionCatalog::new(connection.clone())) as Arc<dyn ModelCatalog>);
     runtime.agent = spawn_agent(
         &runtime.config,
         provider,
+        catalog,
         session.clone(),
         lazy_session,
         history_for_agent,
@@ -1365,11 +1476,15 @@ async fn restart_agent(
 fn spawn_agent(
     config: &AgentConfig,
     provider: Arc<dyn LlmProvider>,
+    catalog: Option<Arc<dyn ModelCatalog>>,
     session: Option<Session>,
     lazy_session: Option<SessionManager>,
     history: Vec<ChatMessage>,
 ) -> Result<AgentHandle, AgentError> {
-    let agent = Agent::new(provider, config.clone())?;
+    let mut agent = Agent::new(provider, config.clone())?;
+    if let Some(catalog) = catalog {
+        agent = agent.with_model_catalog(catalog);
+    }
     let (command_tx, command_rx) = mpsc::channel::<UserCommand>(32);
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(256);
     let task = tokio::spawn(async move {

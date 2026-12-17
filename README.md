@@ -79,7 +79,7 @@ The agent can use these built-in tools:
 - **Files and search:** `read`, `grep`, `glob`, `patch_file`, `create_file`
 - **Shell and Git:** `exec` (including an optional persistent Unix shell), `git_status`, `git_diff`, `git_log`
 - **Planning and interaction:** `todo`, `ask_user`, `use_skill`, `session_search`
-- **Sub-agents:** `spawn_agent` and `spawn_agents` for isolated or parallel self-contained tasks
+- **Sub-agents:** `spawn_agent` and `spawn_agents` for isolated or parallel self-contained tasks. Each sub-agent can run on a different model (`model`, discoverable with `list_models`), and `background: true` starts detached sub-agents whose reports are collected with `wait_agent` (or `list_agents` to inspect status). The TUI shows each sub-agent as an expandable block with name, model, task, status, tool activity and report.
 - **Web:** `web_search` and `web_fetch` for public web search and reading HTTP/HTTPS pages as Markdown
 - **MCP:** connected remote MCP tools, plus `mcp_login` when a server needs browser sign-in
 
@@ -126,7 +126,7 @@ A `use_skill` call can include up to three matching references in the same reque
 - **Permission modes:** Ask, Accept Edits, Auto and YOLO, with inline approvals, per-session allowance and a destructive-command filter that runs in every mode. Auto mode asks the configured model to approve, deny or escalate each call.
 - **Thinking effort:** `/thinking` (alias `/effort`) fetches the reasoning efforts the connected model advertises from the provider's model list and shows every one of them — including model-specific names outside the built-in Auto/Low/Medium/High/XHigh/Max list, each color-coded — alongside the built-ins the model did not advertise. `/effort <value>` sets an effort directly, with Tab-completion over the fetched efforts while typing. Fetched efforts are cached per endpoint+model (24h) in `efforts.json` next to `provider.json`, badged by count in the model/catalogue pickers, and cycled with Ctrl+E; if a provider rejects the selected effort as unsupported, pressing `f` falls back to an advertised one.
 - **Resilience:** retry handling with silent reconnect for flaky brokers, partial-reply recovery after interrupted streams, bounded tool output and context pruning.
-- **Commands:** `/about`, `/new`, `/sessions [query]`, `/skills`, `/compact`, `/undo`, `/plan`, `/todos`, `/git`, `/diff`, `/checkpoints`, `/help`, `/model`, `/models`, `/mcp` (`/mcps`), `/disconnect`, `/update`, `/thinking` (`/effort`), `/inspector`, `/quit` (`/q`, `/exit`).
+- **Commands:** `/about`, `/new`, `/sessions [query]`, `/skills`, `/compact`, `/undo`, `/plan`, `/todos`, `/subagents` (`/agents`), `/wait [ids]`, `/git`, `/diff`, `/checkpoints`, `/help`, `/model`, `/models`, `/list-models`, `/mcp` (`/mcps`), `/disconnect`, `/update`, `/thinking` (`/effort`), `/inspector`, `/quit` (`/q`, `/exit`).
 - **CLI flags:** `gonka --help` lists `--mode`, `--yes`, `--resume`/`--continue`, `--session <id>`, `--model <name>`, `--workspace <dir>` (`-C`), `--no-session`, `--no-update`, `--no-mcp`, `--upgrade` and `--version` (`-V`); `gonka-cli` supports `--mode`, `--yes`, `--resume`/`--continue`, `--session`, `--model`, `--workspace`/`-C`, `--no-session` and `--version`.
 - **Shortcuts:** `?` lists shortcuts, Shift+Tab cycles permission modes, Ctrl+E cycles thinking effort, Ctrl+O toggles the pinned todo panel, Esc Esc stops the active model, and Alt+I opens the inspector.
 

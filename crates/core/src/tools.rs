@@ -628,16 +628,39 @@ option (1, 2, ...) or type free text."
                 }),
             },
             ToolSpec {
+                name: "list_models".into(),
+                description: "List the model ids available from the connected provider (for \
+example a Gonka broker) so you can choose one for spawn_agent or spawn_agents. Args: \
+query (optional case-insensitive substring filter); refresh (default false — true fetches \
+the live list from the provider instead of using the cached list). Read-only, so it runs \
+without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "refresh": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
                 name: "spawn_agent".into(),
                 description: "Run an isolated sub-agent on one self-contained task; it \
-cannot ask questions and its final report is returned here."
+cannot ask questions. Its final report is returned here (or, with background: true, \
+immediately with an agent id while it keeps running detached — collect the report with \
+wait_agent). Args: task; name; readonly (default true — read-only investigation; false \
+allows file edits and shell); model (optional model id from list_models; omit to use the \
+current model); background (default false)."
                     .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "task": { "type": "string" },
                         "name": { "type": "string" },
-                        "readonly": { "type": "boolean" }
+                        "readonly": { "type": "boolean" },
+                        "model": { "type": "string" },
+                        "background": { "type": "boolean" }
                     },
                     "required": ["task"],
                     "additionalProperties": false
@@ -646,7 +669,9 @@ cannot ask questions and its final report is returned here."
             ToolSpec {
                 name: "spawn_agents".into(),
                 description: "Run 2-4 isolated sub-agents in parallel on independent tasks; \
-their labeled reports are returned together."
+their labeled reports are returned together (or, with background: true, immediately with \
+agent ids to collect later with wait_agent). Each task accepts task, name, readonly \
+(default true) and model (optional id from list_models; omit for the current model)."
                     .into(),
                 parameters: json!({
                     "type": "object",
@@ -658,14 +683,48 @@ their labeled reports are returned together."
                                 "properties": {
                                     "task": { "type": "string" },
                                     "name": { "type": "string" },
-                                    "readonly": { "type": "boolean" }
+                                    "readonly": { "type": "boolean" },
+                                    "model": { "type": "string" }
                                 },
                                 "required": ["task"],
                                 "additionalProperties": false
                             }
-                        }
+                        },
+                        "background": { "type": "boolean" }
                     },
                     "required": ["tasks"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "wait_agent".into(),
+                description: "Wait for background sub-agents (started with spawn_agent or \
+spawn_agents and background: true) to finish and return their labeled reports; alias \
+wait_agents. Args: id or ids (omit to wait for all background sub-agents; a single-agent \
+report is returned for an id); timeout (seconds, 1-600, optional). Read-only, so it runs \
+without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "ids": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "timeout": { "type": "integer" }
+                    },
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "list_agents".into(),
+                description: "List background sub-agents started in this session with their \
+id, name, model, status and task. Read-only, so it runs without approval."
+                    .into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
                     "additionalProperties": false
                 }),
             },
@@ -721,6 +780,13 @@ their labeled reports are returned together."
             // routing was skipped.
             "ask_user" => Err("ask_user is answered by the client, not executed".into()),
             "use_skill" => Err("use_skill is resolved by the agent loop".into()),
+            "list_models" | "models" => Err("list_models is resolved by the agent loop".into()),
+            "wait_agent" | "wait_agents" | "wait_subagent" | "wait_subagents" => {
+                Err("wait_agent is resolved by the agent loop".into())
+            }
+            "list_agents" | "subagents" => {
+                Err("list_agents is resolved by the agent loop".into())
+            }
             name if name == "mcp_login" || name.starts_with("mcp__") => match &self.mcp {
                 Some(mcp) => mcp.execute(name, &arguments).await,
                 None => Err("MCP is unavailable in this client".into()),

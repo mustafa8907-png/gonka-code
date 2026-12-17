@@ -9,8 +9,7 @@ use std::{
 use crossterm::event::{KeyCode, KeyModifiers};
 use gonka_core::{
     AgentEvent, ChatMessage, CheckpointInfo, CostUpdate, PermissionMode, Role, SessionSummary,
-    ThinkingEffort,
-    ToolCall,
+    SubagentStatus, ThinkingEffort, ToolCall,
 };
 use ratatui::{
     layout::Rect,
@@ -77,12 +76,16 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/undo", "Undo the last file edit"),
     ("/plan", "Switch to read-only plan mode"),
     ("/todos", "Show the working task list"),
+    ("/subagents", "List sub-agents, their models and status"),
+    ("/agents", "List sub-agents, their models and status"),
+    ("/wait", "Wait for background sub-agents to finish"),
     ("/git", "Show branch, changes, diff stat and recent commits"),
     ("/diff", "Show the working tree diff summary"),
     ("/checkpoints", "List edit checkpoints and rewind to one"),
     ("/help", "Show help"),
     ("/model", "Select a provider and model"),
     ("/models", "Select a provider and model"),
+    ("/list-models", "List models available from the connected provider"),
     ("/mcp", "Manage MCP connections"),
     ("/mcps", "Manage MCP connections"),
     ("/disconnect", "Remove the saved provider connection"),
@@ -105,7 +108,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("/ or Ctrl+F", "Search providers, brokers and models in picker lists"),
     ("r / d / e / i in Sessions", "Rename / delete / export selected / import a session file"),
     ("Enter in Checkpoints", "Rewind files to the selected checkpoint"),
-    ("Click / Ctrl+T", "Expand or collapse a tool or thinking block in the chat"),
+    ("Click / Ctrl+T", "Expand or collapse a tool, thinking or sub-agent block in the chat"),
     ("Ctrl+O", "Toggle the pinned todo panel above the prompt"),
     ("Ctrl+E", "Cycle the thinking effort for this model"),
     ("Alt+I / /inspector", "Show the session and provider inspector"),
@@ -163,6 +166,23 @@ struct ToolBlock {
 }
 
 #[derive(Debug, Clone)]
+struct SubagentBlock {
+    id: String,
+    name: String,
+    model: String,
+    task: String,
+    readonly: bool,
+    background: bool,
+    status: SubagentStatus,
+    summary: Option<String>,
+    expanded: bool,
+    started_at: Instant,
+    duration: Option<Duration>,
+    tool_count: usize,
+    last_activity: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 enum ChatEntry {
     User(String),
     Assistant { text: String, streaming: bool },
@@ -173,6 +193,7 @@ enum ChatEntry {
         expanded: bool,
     },
     Tool(ToolBlock),
+    Subagent(SubagentBlock),
     Pruned { removed: usize, summary: String },
     Notice(String),
     Error(String),
@@ -918,6 +939,7 @@ impl App {
                     messages.push(ChatMessage::tool(block.id.clone(), output.text.clone()));
                 }
                 ChatEntry::Thinking { .. }
+                | ChatEntry::Subagent(_)
                 | ChatEntry::Pruned { .. }
                 | ChatEntry::Notice(_)
                 | ChatEntry::Error(_) => {}
@@ -930,10 +952,16 @@ impl App {
     /// current turn, so nothing keeps rendering as streaming.
     pub fn finalize_streaming(&mut self) {
         for entry in &mut self.entries {
-            if let ChatEntry::Assistant { streaming, .. } | ChatEntry::Thinking { streaming, .. } =
-                entry
-            {
-                *streaming = false;
+            match entry {
+                ChatEntry::Assistant { streaming, .. }
+                | ChatEntry::Thinking { streaming, .. } => {
+                    *streaming = false;
+                }
+                ChatEntry::Subagent(block) if block.status == SubagentStatus::Running => {
+                    block.status = SubagentStatus::Cancelled;
+                    block.duration = Some(block.started_at.elapsed());
+                }
+                _ => {}
             }
         }
         self.busy = false;
@@ -1076,6 +1104,22 @@ impl App {
                 name,
                 arguments,
             } => {
+                if let Some((agent_id, _)) = id.split_once(':') {
+                    for entry in self.entries.iter_mut().rev() {
+                        if let ChatEntry::Subagent(block) = entry {
+                            if block.id == agent_id {
+                                block.tool_count += 1;
+                                let tool = name
+                                    .strip_prefix('[')
+                                    .and_then(|rest| rest.split_once("] "))
+                                    .map(|(_, tool)| tool)
+                                    .unwrap_or(name.as_str());
+                                block.last_activity = Some(tool.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
                 self.seal_streams();
                 if name != "use_skill" {
                     self.focused_block = Some(id.clone());
@@ -1153,18 +1197,60 @@ impl App {
                 self.follow_tail = true;
                 self.pending_question = Some(QuestionRequest { id, question, options });
             }
-            AgentEvent::SubagentStarted { name } => {
+            // Legacy summary events are kept for clients that only know them;
+            // the TUI renders dedicated sub-agent blocks from SubagentUpdate.
+            AgentEvent::SubagentStarted { .. } | AgentEvent::SubagentFinished { .. } => {}
+            AgentEvent::SubagentUpdate {
+                id,
+                name,
+                model,
+                task,
+                readonly,
+                background,
+                status,
+                summary,
+            } => {
                 self.seal_streams();
-                self.entries
-                    .push(ChatEntry::Notice(format!("sub-agent '{name}' started")));
-                self.follow_tail = true;
-            }
-            AgentEvent::SubagentFinished { name, summary } => {
-                self.seal_streams();
-                self.entries.push(ChatEntry::Notice(format!(
-                    "sub-agent '{name}' finished: {}",
-                    summary.lines().next().unwrap_or_default()
-                )));
+                let mut updated = false;
+                for entry in self.entries.iter_mut().rev() {
+                    if let ChatEntry::Subagent(block) = entry {
+                        if block.id == id {
+                            block.name = name.clone();
+                            block.model = model.clone();
+                            block.task = task.clone();
+                            block.readonly = readonly;
+                            block.background = background;
+                            block.status = status;
+                            if let Some(summary) = &summary {
+                                block.summary = Some(summary.clone());
+                                block.duration = Some(block.started_at.elapsed());
+                            } else if status.is_finished() {
+                                block.duration = Some(block.started_at.elapsed());
+                            }
+                            updated = true;
+                            break;
+                        }
+                    }
+                }
+                if !updated {
+                    let finished = status.is_finished();
+                    self.entries.push(ChatEntry::Subagent(SubagentBlock {
+                        id: id.clone(),
+                        name,
+                        model,
+                        task,
+                        readonly,
+                        background,
+                        status,
+                        summary,
+                        expanded: false,
+                        started_at: Instant::now(),
+                        duration: finished.then_some(Duration::ZERO),
+                        tool_count: 0,
+                        last_activity: None,
+                    }));
+                    self.focused_block = Some(id);
+                }
                 self.follow_tail = true;
             }
             AgentEvent::Undone { paths } => {
@@ -2348,6 +2434,19 @@ impl App {
                 inspector_kv(&mut lines, "Fetched", &age, width);
             }
         }
+        let subagents = self.subagent_lines();
+        if !subagents.is_empty() {
+            lines.push(Line::from(""));
+            inspector_heading(&mut lines, "Sub-agents");
+            for subagent in &subagents {
+                for wrapped in wrap_inspector_text(subagent, width.saturating_sub(2).max(1)) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {wrapped}"),
+                        Style::default().fg(TEXT),
+                    )));
+                }
+            }
+        }
         if !self.todo_lines.is_empty() {
             lines.push(Line::from(""));
             inspector_heading(&mut lines, "Todos");
@@ -2859,6 +2958,75 @@ impl App {
     }
 
     /// Right side of the composer status row.
+    /// Number of sub-agents currently marked running in the transcript.
+    pub fn running_subagent_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::Subagent(block) if block.status == SubagentStatus::Running
+                )
+            })
+            .count()
+    }
+
+    /// Number of background sub-agents still running.
+    pub fn running_background_subagents(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::Subagent(block)
+                        if block.background && block.status == SubagentStatus::Running
+                )
+            })
+            .count()
+    }
+
+    /// One human-readable line per sub-agent in the transcript, earliest
+    /// first. Used by `/subagents` (alias `/agents`).
+    pub fn subagent_lines(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::Subagent(block) => {
+                    let elapsed = block
+                        .duration
+                        .unwrap_or_else(|| block.started_at.elapsed());
+                    let mode = if block.background {
+                        "background"
+                    } else {
+                        "foreground"
+                    };
+                    let tools = match block.tool_count {
+                        0 => String::new(),
+                        count => format!(" · {count} tool{}", if count == 1 { "" } else { "s" }),
+                    };
+                    let task = block.task.lines().next().unwrap_or_default().trim();
+                    Some(format!(
+                        "{} [{}] · model {} · {} · {} · {} · {}{}{}",
+                        block.name,
+                        block.id,
+                        block.model,
+                        block.status.label(),
+                        mode,
+                        if block.readonly { "read-only" } else { "workspace-write" },
+                        format_duration(elapsed),
+                        tools,
+                        if task.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {task}")
+                        }
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn status_text(&self) -> String {
         let cost = self
             .cost
@@ -2866,22 +3034,31 @@ impl App {
             .filter(|cost| cost.session_usd > 0.0)
             .map(|cost| format!(" · ${:.4} session", cost.session_usd))
             .unwrap_or_default();
+        let running = self.running_subagent_count();
+        let agents = if running > 0 {
+            format!(
+                " · {running} sub-agent{} running",
+                if running == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
         if self.stop_armed {
             return "Esc again to stop".into();
         }
         if self.pending_approval.is_some() {
-            return format!("approval required{cost}");
+            return format!("approval required{cost}{agents}");
         }
         if self.pending_question.is_some() {
-            return format!("question pending — select or write an answer{cost}");
+            return format!("question pending — select or write an answer{cost}{agents}");
         }
         if self.busy {
-            return format!("{} working{cost}", self.spinner());
+            return format!("{} working{cost}{agents}", self.spinner());
         }
         if self.auto_approve_session {
-            return format!("ready · auto-approve on{cost}");
+            return format!("ready · auto-approve on{cost}{agents}");
         }
-        format!("ready{cost}")
+        format!("ready{cost}{agents}")
     }
 
     /// Share of the context window taken by the latest prompt, as whole percent.
@@ -3070,6 +3247,7 @@ impl App {
             let compact = |entry: &ChatEntry| match entry {
                 ChatEntry::Thinking { expanded, .. } => !*expanded,
                 ChatEntry::Tool(tool) => !tool.expanded && tool.name != "ask_user",
+                ChatEntry::Subagent(block) => !block.expanded,
                 _ => false,
             };
             let previous = self.entries[..index].iter().rev().find(|entry| Self::chat_entry_visible(entry));
@@ -3173,6 +3351,33 @@ impl App {
                             end: lines.len(),
                         });
                     }
+                }
+                ChatEntry::Subagent(block) => {
+                    let start = lines.len();
+                    let selected = self.focused_block.as_deref() == Some(block.id.as_str());
+                    if block.expanded {
+                        render_subagent_expanded(
+                            &mut lines,
+                            block,
+                            message_width,
+                            width,
+                            selected,
+                            self.spinner(),
+                        );
+                    } else {
+                        render_subagent_compact(
+                            &mut lines,
+                            block,
+                            width,
+                            selected,
+                            self.spinner(),
+                        );
+                    }
+                    blocks.push(BlockRange {
+                        id: block.id.clone(),
+                        start,
+                        end: lines.len(),
+                    });
                 }
                 ChatEntry::Pruned { removed, summary } => {
                     lines.push(border_line(width, "[Pruned]", '┌', '┐', WARNING));
@@ -4341,6 +4546,7 @@ impl App {
             .iter()
             .filter_map(|entry| match entry {
                 ChatEntry::Thinking { id, .. } => Some(id.clone()),
+                ChatEntry::Subagent(block) => Some(block.id.clone()),
                 ChatEntry::Tool(tool) if !matches!(tool.name.as_str(), "ask_user" | "use_skill") => {
                     Some(tool.id.clone())
                 }
@@ -4355,6 +4561,7 @@ impl App {
             .map_or(0, |block| block.start.min(usize::from(self.chat_viewport) / 2));
         let Some((entry, expanded)) = self.entries.iter_mut().enumerate().find_map(|(index, entry)| match entry {
             ChatEntry::Thinking { id: block_id, expanded, .. } if block_id.as_str() == id => Some((index, expanded)),
+            ChatEntry::Subagent(block) if block.id == id => Some((index, &mut block.expanded)),
             ChatEntry::Tool(tool) if tool.id == id && !matches!(tool.name.as_str(), "use_skill" | "ask_user") => Some((index, &mut tool.expanded)),
             _ => None,
         }) else {
@@ -4439,6 +4646,21 @@ impl App {
                     if block_id == id && *expanded =>
                 {
                     return Some(text.clone());
+                }
+                ChatEntry::Subagent(block) if block.id == id && block.expanded => {
+                    let mut text = format!(
+                        "{} [{}] · model {} · {}{}\nTask: {}",
+                        block.name,
+                        block.id,
+                        block.model,
+                        block.status.label(),
+                        if block.background { " · background" } else { "" },
+                        block.task
+                    );
+                    if let Some(summary) = &block.summary {
+                        text.push_str(&format!("\nReport:\n{summary}"));
+                    }
+                    return Some(text);
                 }
                 _ => {}
             }
@@ -5183,6 +5405,17 @@ fn render_question_tool(
 
 /// User-facing labels only. Tool IDs and arguments on the wire stay unchanged.
 pub fn tool_display_name(name: &str, completed: bool) -> Cow<'static, str> {
+    // Bridged sub-agent tool calls are named `[agent-name] tool_name`; show
+    // them as an indented-looking `agent › Tool` label so parallel agents
+    // stay easy to follow.
+    if let Some(rest) = name.strip_prefix('[') {
+        if let Some((agent, tool)) = rest.split_once("] ") {
+            return Cow::Owned(format!(
+                "{agent} › {}",
+                tool_display_name(tool, completed)
+            ));
+        }
+    }
     let label = match name {
         "read" | "read_lines" => "Read",
         "exec" => "Execute",
@@ -5201,8 +5434,11 @@ pub fn tool_display_name(name: &str, completed: bool) -> Cow<'static, str> {
         "todo" => "Tasks",
         "ask_user" => "Question",
         "use_skill" => "Load Skill",
+        "list_models" | "models" => "List Models",
         "spawn_agent" => "Run Agent",
         "spawn_agents" => "Run Agents",
+        "wait_agent" | "wait_agents" | "wait_subagent" | "wait_subagents" => "Wait Agents",
+        "list_agents" | "subagents" => "List Sub-agents",
         "tool" | "" => "Tool",
         remote if remote.starts_with("mcp__") => {
             let label = remote[5..].rsplit_once('_').map_or(&remote[5..], |(label, _)| label);
@@ -5224,9 +5460,19 @@ pub fn tool_display_name(name: &str, completed: bool) -> Cow<'static, str> {
     Cow::Borrowed(label)
 }
 
+/// Strips a bridged `[agent-name] ` prefix from a tool name.
+fn base_tool_name(name: &str) -> &str {
+    if let Some(rest) = name.strip_prefix('[') {
+        if let Some((_, tool)) = rest.split_once("] ") {
+            return tool;
+        }
+    }
+    name
+}
+
 fn tool_subject(tool: &ToolBlock) -> Option<&str> {
     let args = &tool.arguments;
-    match tool.name.as_str() {
+    match base_tool_name(&tool.name) {
         "read" | "read_lines" | "create_file" | "patch_file" | "git_diff" | "git_log" => {
             string_argument(args, "path")
         }
@@ -5235,6 +5481,10 @@ fn tool_subject(tool: &ToolBlock) -> Option<&str> {
         "web_search" => string_argument(args, "query"),
         "web_fetch" | "mcp_login" => string_argument(args, "url"),
         "use_skill" | "spawn_agent" => string_argument(args, "name"),
+        "list_models" => string_argument(args, "query"),
+        "wait_agent" | "wait_agents" | "wait_subagent" | "wait_subagents" => {
+            string_argument(args, "id")
+        }
         _ => None,
     }
 }
@@ -5278,6 +5528,158 @@ fn patch_pairs(arguments: &Value) -> Vec<(&str, &str)> {
     }
 }
 
+fn subagent_mark(block: &SubagentBlock, spinner: &'static str) -> &'static str {
+    match block.status {
+        SubagentStatus::Running => spinner,
+        SubagentStatus::Completed => "✓",
+        SubagentStatus::Failed => "✗",
+        SubagentStatus::Cancelled => "○",
+    }
+}
+
+fn subagent_heading(block: &SubagentBlock, spinner: &'static str, expanded: bool) -> String {
+    let mut title = format!(
+        "{} Agent {} · {}",
+        subagent_mark(block, spinner),
+        block.name,
+        if block.model.is_empty() {
+            "-"
+        } else {
+            block.model.as_str()
+        }
+    );
+    if block.background {
+        title.push_str(" · background");
+    }
+    if block.readonly {
+        title.push_str(" · read-only");
+    }
+    if block.tool_count > 0 {
+        title.push_str(&format!(
+            " · {} tool{}",
+            block.tool_count,
+            if block.tool_count == 1 { "" } else { "s" }
+        ));
+    }
+    match block.status {
+        SubagentStatus::Running => {
+            if let Some(activity) = &block.last_activity {
+                title.push_str(&format!(" · {activity}"));
+            }
+            title.push_str(" · running");
+        }
+        status => {
+            let elapsed = block
+                .duration
+                .unwrap_or_else(|| block.started_at.elapsed());
+            title.push_str(&format!(
+                " · {} · {}",
+                status.label(),
+                format_duration(elapsed)
+            ));
+        }
+    }
+    let _ = expanded;
+    title
+}
+
+fn render_subagent_compact(
+    lines: &mut Vec<Line<'static>>,
+    block: &SubagentBlock,
+    width: usize,
+    selected: bool,
+    spinner: &'static str,
+) {
+    lines.push(Line::from(vec![
+        Span::styled("▸ ", Style::default().fg(BORDER)),
+        Span::styled(
+            truncate_width(&subagent_heading(block, spinner, false), width.saturating_sub(2)),
+            line_style(selected, TOOL),
+        ),
+    ]));
+}
+
+fn render_subagent_expanded(
+    lines: &mut Vec<Line<'static>>,
+    block: &SubagentBlock,
+    width: usize,
+    wrap_width: usize,
+    selected: bool,
+    spinner: &'static str,
+) {
+    lines.push(
+        border_line(
+            wrap_width,
+            &format!("▾ {}", subagent_heading(block, spinner, true)),
+            '┌',
+            '┐',
+            TOOL,
+        )
+        .style(line_style(selected, TOOL)),
+    );
+    let inner = width.saturating_sub(4).max(1);
+    let task = if block.task.trim().is_empty() {
+        "(no task text)"
+    } else {
+        block.task.trim()
+    };
+    for line in hard_wrap(&format!("Task: {task}"), inner) {
+        push_box_line(lines, &line, wrap_width, Style::default().fg(OUR_TEXT));
+    }
+    let meta = format!(
+        "Model: {} · id: {} · {} · {}{}",
+        if block.model.is_empty() {
+            "-"
+        } else {
+            block.model.as_str()
+        },
+        block.id,
+        if block.readonly {
+            "read-only"
+        } else {
+            "workspace-write"
+        },
+        if block.background {
+            "background"
+        } else {
+            "foreground"
+        },
+        if let Some(activity) = &block.last_activity {
+            format!(" · last: {activity}")
+        } else {
+            String::new()
+        }
+    );
+    for line in hard_wrap(&meta, inner) {
+        push_box_line(lines, &line, wrap_width, Style::default().fg(BORDER));
+    }
+    if let Some(summary) = &block.summary {
+        for (index, line) in summary.lines().enumerate() {
+            let text = if index == 0 {
+                format!("Report: {line}")
+            } else {
+                format!("        {line}")
+            };
+            for wrapped in hard_wrap(&text, inner) {
+                let style = if block.status == SubagentStatus::Failed {
+                    Style::default().fg(ERROR)
+                } else {
+                    Style::default().fg(ASSISTANT)
+                };
+                push_box_line(lines, &wrapped, wrap_width, style);
+            }
+        }
+    } else if block.status == SubagentStatus::Running {
+        push_box_line(
+            lines,
+            "working…",
+            wrap_width,
+            Style::default().fg(BORDER),
+        );
+    }
+    lines.push(border_line(wrap_width, "", '└', '┘', TOOL));
+}
+
 fn render_tool_compact(
     lines: &mut Vec<Line<'static>>,
     tool: &ToolBlock,
@@ -5305,7 +5707,7 @@ fn render_tool_expanded(
         border_line(width, &format!("▾ {}", tool_heading(tool, true)), '┌', '┐', TOOL)
             .style(line_style(selected, TOOL)),
     );
-    match tool.name.as_str() {
+    match base_tool_name(&tool.name) {
         "read" | "read_lines" => render_read_detail(lines, tool, width),
         "patch_file" => {
             let pairs = patch_pairs(&tool.arguments);
@@ -5331,7 +5733,7 @@ fn render_tool_expanded(
         }
         _ => push_tool_arguments(lines, tool, width),
     }
-    if !matches!(tool.name.as_str(), "read" | "read_lines") {
+    if !matches!(base_tool_name(&tool.name), "read" | "read_lines") {
         push_tool_output(lines, tool, width, TOOL_DETAIL_LIMIT);
     }
     lines.push(border_line(width, "", '└', '┘', TOOL));
@@ -7452,6 +7854,78 @@ mod tests {
                 ..
             })) if connection.thinking_effort == Some(ThinkingEffort::Medium)
         ));
+    }
+
+    #[test]
+    fn subagent_update_renders_model_task_status_and_expandable_report() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::SubagentUpdate {
+            id: "agent-1".into(),
+            name: "scout".into(),
+            model: "fast-model".into(),
+            task: "inspect the workspace".into(),
+            readonly: true,
+            background: true,
+            status: SubagentStatus::Running,
+            summary: None,
+        });
+        let compact = render_text(&app, 100);
+        assert!(compact.contains("Agent"), "{compact}");
+        assert!(compact.contains("scout"), "{compact}");
+        assert!(compact.contains("fast-model"), "{compact}");
+        assert!(compact.contains("background"), "{compact}");
+        assert!(compact.contains("running"), "{compact}");
+        assert_eq!(app.running_subagent_count(), 1);
+        assert_eq!(app.running_background_subagents(), 1);
+        assert!(app.status_text().contains("1 sub-agent running"));
+
+        app.handle_event(AgentEvent::SubagentUpdate {
+            id: "agent-1".into(),
+            name: "scout".into(),
+            model: "fast-model".into(),
+            task: "inspect the workspace".into(),
+            readonly: true,
+            background: true,
+            status: SubagentStatus::Completed,
+            summary: Some("found 3 files".into()),
+        });
+        assert_eq!(app.running_subagent_count(), 0);
+        let compact = render_text(&app, 100);
+        assert!(compact.contains("done"), "{compact}");
+        assert!(!compact.contains("Report:"), "{compact}");
+        app.toggle_block("agent-1");
+        let expanded = render_text(&app, 100);
+        assert!(expanded.contains("Task: inspect the workspace"), "{expanded}");
+        assert!(expanded.contains("Report: found 3 files"), "{expanded}");
+        let lines = app.subagent_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("fast-model"));
+        assert!(lines[0].contains("done"));
+        assert!(lines[0].contains("background"));
+    }
+
+    #[test]
+    fn bridged_subagent_tool_calls_update_the_agent_block() {
+        let mut app = App::new("mock", "mock", 0, None);
+        app.handle_event(AgentEvent::SubagentUpdate {
+            id: "agent-7".into(),
+            name: "scout".into(),
+            model: "model-x".into(),
+            task: "look around".into(),
+            readonly: true,
+            background: false,
+            status: SubagentStatus::Running,
+            summary: None,
+        });
+        app.handle_event(AgentEvent::ToolCall {
+            id: "agent-7:call_1".into(),
+            name: "[scout] read".into(),
+            arguments: serde_json::json!({"path": "src/lib.rs"}),
+        });
+        let rendered = render_text(&app, 100);
+        assert!(rendered.contains("1 tool"), "{rendered}");
+        assert!(rendered.contains("scout › Read"), "{rendered}");
+        assert!(app.subagent_lines()[0].contains("read"));
     }
 
     fn render_text(app: &App, width: u16) -> String {

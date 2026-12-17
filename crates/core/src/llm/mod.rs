@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -465,6 +465,80 @@ pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
     fn model(&self) -> &str;
     fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a>;
+}
+
+pub type ModelListFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
+
+/// Resolves model names for sub-agents and lists the models available from
+/// the connected provider. Clients with a single fixed provider can keep the
+/// default [`SingleModelCatalog`]; clients that support several models (the
+/// TUI's saved broker connection, for example) implement this trait.
+pub trait ModelCatalog: Send + Sync {
+    /// Builds a provider for `model`. `None` (or an empty name) returns the
+    /// parent's active model. Unknown models may return a user-facing error.
+    fn provider_for(&self, model: Option<&str>) -> Result<Arc<dyn LlmProvider>, String>;
+
+    /// Cached/known model ids. Empty means "not known yet; fetch live".
+    fn known_models(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Fetches the live model list from the connected provider.
+    fn fetch_models<'a>(&'a self) -> ModelListFuture<'a> {
+        Box::pin(async move {
+            let models = self.known_models();
+            if models.is_empty() {
+                Err("model listing is not supported by this client".into())
+            } else {
+                Ok(models)
+            }
+        })
+    }
+
+    /// Human-readable provider label for tool output.
+    fn provider_label(&self) -> String {
+        String::new()
+    }
+}
+
+/// Default catalog for a single connected provider: only its active model can
+/// be used by sub-agents.
+pub struct SingleModelCatalog {
+    provider: Arc<dyn LlmProvider>,
+}
+
+impl SingleModelCatalog {
+    pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl ModelCatalog for SingleModelCatalog {
+    fn provider_for(&self, model: Option<&str>) -> Result<Arc<dyn LlmProvider>, String> {
+        match model.map(str::trim).filter(|model| !model.is_empty()) {
+            None => Ok(self.provider.clone()),
+            Some(model) if model == self.provider.model() => Ok(self.provider.clone()),
+            Some(model) => Err(format!(
+                "model '{model}' is not available from this client; \
+                 omit the model to use '{}'",
+                self.provider.model()
+            )),
+        }
+    }
+
+    fn known_models(&self) -> Vec<String> {
+        let model = self.provider.model().trim();
+        if model.is_empty() || model == "-" {
+            Vec::new()
+        } else {
+            vec![model.to_string()]
+        }
+    }
+
+    fn provider_label(&self) -> String {
+        self.provider.name().to_string()
+    }
 }
 
 #[cfg(test)]

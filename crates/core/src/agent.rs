@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -8,16 +8,17 @@ use std::{
 use futures_util::StreamExt;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::time::{sleep_until, Instant};
 
 use crate::approver;
 use crate::context_pruner::{ContextPruner, DEFAULT_MIN_OUTPUT_CHARS, DEFAULT_RETAIN_TURNS};
-use crate::subagent;
 use crate::event::{AgentEvent, CostUpdate, UserCommand};
 use crate::llm::{
-    ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, Role, ToolCall, Usage,
+    ChatMessage, ChatRequest, LlmError, LlmEvent, LlmProvider, ModelCatalog, Role,
+    SingleModelCatalog, ToolCall, Usage,
 };
+use crate::subagent::{self, SubagentInfo};
 use crate::permissions::{decide, Decision, PermissionMode};
 use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
@@ -139,6 +140,8 @@ pub enum AgentError {
 /// Optional append-only persistence is injected via `run_with_session`.
 pub struct Agent {
     provider: Arc<dyn LlmProvider>,
+    /// Resolves model ids to providers for sub-agents and powers list_models.
+    models: Arc<dyn ModelCatalog>,
     tools: ToolRegistry,
     skills: SkillRegistry,
     config: AgentConfig,
@@ -146,6 +149,76 @@ pub struct Agent {
     /// swaps it without restarting the session. Encoded as the
     /// `PermissionMode` variant index in claim order of `ALL`.
     mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Background sub-agents started with `background: true`.
+    background: tokio::sync::Mutex<BackgroundState>,
+}
+
+/// Completion sent by a detached background sub-agent when it ends.
+struct BackgroundCompletion {
+    id: String,
+    name: String,
+    model: String,
+    task: String,
+    result: Result<subagent::SubagentResult, AgentError>,
+}
+
+/// Metadata for a background sub-agent still running.
+struct RunningBackground {
+    id: String,
+    name: String,
+    model: String,
+    task: String,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Registry of background sub-agents plus the channel that reports their
+/// completion to whichever wait/list call runs next.
+struct BackgroundState {
+    sender: UnboundedSender<BackgroundCompletion>,
+    receiver: Option<UnboundedReceiver<BackgroundCompletion>>,
+    running: Vec<RunningBackground>,
+    completed: BTreeMap<String, BackgroundCompletion>,
+    /// Spawn order, used to label reports deterministically.
+    order: Vec<String>,
+}
+
+impl BackgroundState {
+    fn finish(&mut self, completion: BackgroundCompletion) {
+        let id = completion.id.clone();
+        self.running.retain(|running| running.id != id);
+        self.completed.insert(id, completion);
+    }
+
+    /// Drains already-received completions without blocking. Used by
+    /// list_agents and cleanup paths.
+    fn drain_ready(&mut self) {
+        let BackgroundState {
+            receiver,
+            running,
+            completed,
+            ..
+        } = self;
+        let Some(receiver) = receiver.as_mut() else {
+            return;
+        };
+        let mut drained = Vec::new();
+        while let Ok(completion) = receiver.try_recv() {
+            drained.push(completion);
+        }
+        for completion in drained {
+            let id = completion.id.clone();
+            running.retain(|entry| entry.id != id);
+            completed.insert(id, completion);
+        }
+    }
+}
+
+/// Outcome of waiting for background sub-agents.
+enum WaitBackgroundOutcome {
+    Done { outcome: ToolOutcome, usage: Usage },
+    Rejected(String),
+    Cancelled,
+    Quit,
 }
 
 impl Agent {
@@ -159,13 +232,31 @@ impl Agent {
             .with_skill_summary(skills.summary())
             .with_mcp(config.mcp.clone());
         let mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(config.mode.code()));
+        let models: Arc<dyn ModelCatalog> = Arc::new(SingleModelCatalog::new(provider.clone()));
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let background = tokio::sync::Mutex::new(BackgroundState {
+            sender,
+            receiver: Some(receiver),
+            running: Vec::new(),
+            completed: BTreeMap::new(),
+            order: Vec::new(),
+        });
         Ok(Self {
             provider,
+            models,
             tools,
             skills,
             config,
             mode,
+            background,
         })
+    }
+
+    /// Attaches a model catalog so sub-agents can pick other models from the
+    /// connected provider and `list_models` can report them.
+    pub fn with_model_catalog(mut self, models: Arc<dyn ModelCatalog>) -> Self {
+        self.models = models;
+        self
     }
 
     fn current_mode(&self) -> PermissionMode {
@@ -409,10 +500,51 @@ impl Agent {
                 UserCommand::Answer { .. } => {
                     emit(&events, AgentEvent::Error("no question pending".into())).await?;
                 }
+                UserCommand::WaitSubagents {
+                    ids,
+                    timeout_secs,
+                } => {
+                    match self
+                        .wait_background(
+                            &ids,
+                            timeout_secs,
+                            &mut commands,
+                            &events,
+                            &mut queued,
+                        )
+                        .await?
+                    {
+                        WaitBackgroundOutcome::Done { outcome, usage } => {
+                            if !usage.is_zero() {
+                                let update =
+                                    cost_update(usage, self.config.pricing, &mut session_usd);
+                                emit(&events, AgentEvent::CostUpdate(update)).await?;
+                            }
+                            emit(&events, AgentEvent::Notice(outcome.output)).await?;
+                            emit(&events, AgentEvent::TurnDone).await?;
+                        }
+                        WaitBackgroundOutcome::Rejected(reason) => {
+                            emit(&events, AgentEvent::Notice(reason)).await?;
+                            emit(&events, AgentEvent::TurnDone).await?;
+                        }
+                        WaitBackgroundOutcome::Cancelled => {
+                            emit(
+                                &events,
+                                AgentEvent::Notice(
+                                    "wait cancelled; background sub-agents keep running".into(),
+                                ),
+                            )
+                            .await?;
+                            emit(&events, AgentEvent::TurnDone).await?;
+                        }
+                        WaitBackgroundOutcome::Quit => break,
+                    }
+                }
                 UserCommand::Cancel => {}
                 UserCommand::Quit => break,
             }
         }
+        self.abort_background().await;
         Ok(())
     }
 
@@ -969,6 +1101,54 @@ impl Agent {
                         }
                     };
                     ToolExecution::Done(outcome)
+                } else if matches!(call.name.as_str(), "list_models" | "models") {
+                    ToolExecution::Done(self.list_models(&arguments).await)
+                } else if matches!(
+                    call.name.as_str(),
+                    "wait_agent" | "wait_agents" | "wait_subagent" | "wait_subagents"
+                ) {
+                    match self
+                        .wait_agents_tool(&arguments, commands, events, queued)
+                        .await?
+                    {
+                        WaitBackgroundOutcome::Done { outcome, usage } => {
+                            if !usage.is_zero() {
+                                let update =
+                                    cost_update(usage, self.config.pricing, session_usd);
+                                emit(events, AgentEvent::CostUpdate(update)).await?;
+                            }
+                            ToolExecution::Done(outcome)
+                        }
+                        WaitBackgroundOutcome::Rejected(reason) => {
+                            ToolExecution::Done(ToolOutcome {
+                                output: reason,
+                                is_error: true,
+                            })
+                        }
+                        WaitBackgroundOutcome::Cancelled => ToolExecution::Cancelled,
+                        WaitBackgroundOutcome::Quit => {
+                            record_interrupted_call(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                call,
+                                &arguments,
+                            )
+                            .await?;
+                            interrupt_remaining(
+                                messages,
+                                session,
+                                pruner,
+                                events,
+                                &calls[index + 1..],
+                            )
+                            .await?;
+                            return Ok(TurnOutcome::Quit);
+                        }
+                    }
+                } else if matches!(call.name.as_str(), "list_agents" | "subagents") {
+                    ToolExecution::Done(self.list_background_agents().await)
                 } else if call.name == "spawn_agent" {
                     match self
                         .run_spawn_agent(&arguments, commands, events, queued)
@@ -1539,7 +1719,8 @@ impl Agent {
                 Some(UserCommand::Prompt(_))
                 | Some(UserCommand::Compact)
                 | Some(UserCommand::Undo)
-                | Some(UserCommand::Answer { .. }) => {
+                | Some(UserCommand::Answer { .. })
+                | Some(UserCommand::WaitSubagents { .. }) => {
                     emit(
                         events,
                         AgentEvent::Error("approval pending; answer y/n".into()),
@@ -1641,7 +1822,8 @@ impl Agent {
                 Some(UserCommand::Prompt(_))
                 | Some(UserCommand::Compact)
                 | Some(UserCommand::Undo)
-                | Some(UserCommand::Approve { .. }) => {
+                | Some(UserCommand::Approve { .. })
+                | Some(UserCommand::WaitSubagents { .. }) => {
                     emit(
                         events,
                         AgentEvent::Error("question pending; answer first".into()),
@@ -1653,6 +1835,24 @@ impl Agent {
                 None => return Err(AgentError::CommandClosed),
             }
         }
+    }
+
+    fn model_error_outcome(error: String) -> subagent::SubagentResult {
+        subagent::SubagentResult::Report {
+            outcome: ToolOutcome {
+                output: error,
+                is_error: true,
+            },
+            usage: Usage::default(),
+        }
+    }
+
+    /// Resolves the provider for an optional `model` argument.
+    fn resolve_subagent_provider(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Arc<dyn LlmProvider>, String> {
+        self.models.provider_for(model)
     }
 
     /// Spawns a one-shot sub-agent for a `spawn_agent` tool call.
@@ -1669,31 +1869,66 @@ impl Agent {
             .map(str::trim)
             .filter(|task| !task.is_empty())
         else {
-            return Ok(subagent::SubagentResult::Report {
-                outcome: ToolOutcome {
-                    output: "error: spawn_agent needs a non-empty `task`".into(),
-                    is_error: true,
-                },
-                usage: Usage::default(),
-            });
+            return Ok(Self::model_error_outcome(
+                "error: spawn_agent needs a non-empty `task`".into(),
+            ));
         };
         let readonly = arguments
             .get("readonly")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let background = arguments
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let requested_model = arguments
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        let provider = match self.resolve_subagent_provider(requested_model) {
+            Ok(provider) => provider,
+            Err(error) => {
+                return Ok(Self::model_error_outcome(match requested_model {
+                    Some(model) => format!("error: model '{model}' is unavailable: {error}"),
+                    None => format!("error: could not start sub-agent: {error}"),
+                }))
+            }
+        };
         let name = arguments
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("sub-agent")
             .trim()
             .to_string();
-        subagent::run_live(
-            self.provider.clone(),
-            &self.tools,
-            self.mode.clone(),
-            &name,
+        let id = subagent::next_id();
+        let model = provider.model().to_string();
+        let info = SubagentInfo::new(
+            id.clone(),
+            name.clone(),
+            model.clone(),
             task,
             readonly,
+            background,
+        );
+        if background {
+            self.spawn_background(info, provider, events).await?;
+            return Ok(subagent::SubagentResult::Report {
+                outcome: ToolOutcome {
+                    output: format!(
+                        "started background sub-agent '{name}' (id: {id}, model: {model}, readonly: {readonly}). \
+Use wait_agent with id \"{id}\" (or no id to wait for all background sub-agents) to collect its report."
+                    ),
+                    is_error: false,
+                },
+                usage: Usage::default(),
+            });
+        }
+        subagent::run_live_with(
+            provider,
+            &self.tools,
+            self.mode.clone(),
+            info,
             Some(commands),
             events,
             queued,
@@ -1717,6 +1952,16 @@ impl Agent {
                 "error: spawn_agents needs a `tasks` array".into(),
             ));
         };
+        let background = arguments
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        struct TaskSpec {
+            name: String,
+            task: String,
+            readonly: bool,
+            provider: Arc<dyn LlmProvider>,
+        }
         let mut specs = Vec::new();
         for value in tasks {
             let Some(task) = value
@@ -1729,19 +1974,39 @@ impl Agent {
                     "error: every entry in `tasks` needs a non-empty `task`".into(),
                 ));
             };
-            specs.push((
-                value
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("sub-agent")
-                    .trim()
-                    .to_string(),
-                task.to_string(),
-                value
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("sub-agent")
+                .trim()
+                .to_string();
+            let requested_model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty());
+            let provider = match self.resolve_subagent_provider(requested_model) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    return Ok(ParallelOutcome::Rejected(match requested_model {
+                        Some(model) => format!(
+                            "error: model '{model}' for sub-agent '{name}' is unavailable: {error}"
+                        ),
+                        None => format!(
+                            "error: could not start sub-agent '{name}': {error}"
+                        ),
+                    }))
+                }
+            };
+            specs.push(TaskSpec {
+                name,
+                task: task.to_string(),
+                readonly: value
                     .get("readonly")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
-            ));
+                provider,
+            });
         }
         if specs.is_empty() {
             return Ok(ParallelOutcome::Rejected(
@@ -1754,29 +2019,60 @@ impl Agent {
             )));
         }
 
+        if background {
+            let mut lines = Vec::new();
+            let mut ids = Vec::new();
+            for (index, spec) in specs.into_iter().enumerate() {
+                let id = subagent::next_id();
+                let name = format!("{}-{index}", spec.name);
+                let model = spec.provider.model().to_string();
+                let info = SubagentInfo::new(
+                    id.clone(),
+                    name.clone(),
+                    model.clone(),
+                    spec.task.clone(),
+                    spec.readonly,
+                    true,
+                );
+                self.spawn_background(info, spec.provider, events).await?;
+                lines.push(format!(
+                    "- {id} · {name} · model {model} · readonly {} · task: {}",
+                    spec.readonly, spec.task
+                ));
+                ids.push(id);
+            }
+            return Ok(ParallelOutcome::Reports {
+                text: format!(
+                    "started {} background sub-agents:\n{}\nUse wait_agent with id or ids [{}] (or no id to wait for all) to collect their reports.",
+                    lines.len(),
+                    lines.join("\n"),
+                    ids.join(", ")
+                ),
+                usage: Usage::default(),
+            });
+        }
+
         let mut batch = tokio::task::JoinSet::new();
-        for (index, (name, task, readonly)) in specs.iter().enumerate() {
-            let provider = self.provider.clone();
+        for (index, spec) in specs.into_iter().enumerate() {
             let tools = self.tools.clone();
             // Shared atomic, not a snapshot: detached sub-agents observe
             // permission-mode changes the parent applies while the batch
             // is in flight.
             let mode = self.mode.clone();
             let events = events.clone();
-            let name = format!("{name}-{index}");
-            let task = task.clone();
-            let readonly = *readonly;
+            let name = format!("{}-{index}", spec.name);
+            let info = SubagentInfo::new(
+                subagent::next_id(),
+                name.clone(),
+                spec.provider.model().to_string(),
+                spec.task,
+                spec.readonly,
+                false,
+            );
+            let provider = spec.provider;
             batch.spawn(async move {
-                let result = subagent::run_detached_live(
-                    provider,
-                    tools,
-                    mode,
-                    name.clone(),
-                    task,
-                    readonly,
-                    events,
-                )
-                .await;
+                let result =
+                    subagent::run_detached_with(provider, tools, mode, info, events).await;
                 (index, name, result)
             });
         }
@@ -1840,6 +2136,385 @@ impl Agent {
         };
         Ok(outcome)
     }
+
+    /// Starts a detached background sub-agent and records it for wait/list.
+    async fn spawn_background(
+        &self,
+        info: SubagentInfo,
+        provider: Arc<dyn LlmProvider>,
+        events: &Sender<AgentEvent>,
+    ) -> Result<(), AgentError> {
+        let id = info.id.clone();
+        let name = info.name.clone();
+        let model = info.model.clone();
+        let task = info.task.clone();
+        let tools = self.tools.clone();
+        let mode = self.mode.clone();
+        let events = events.clone();
+        let completion_id = id.clone();
+        let completion_name = name.clone();
+        let completion_model = model.clone();
+        let completion_task = task.clone();
+        // Record the running entry before spawning so a very fast completion
+        // can never leave a stale "running" row behind.
+        let mut state = self.background.lock().await;
+        let sender = state.sender.clone();
+        state.order.push(id.clone());
+        state.running.push(RunningBackground {
+            id,
+            name,
+            model,
+            task,
+            handle: None,
+        });
+        let handle = tokio::spawn(async move {
+            let result =
+                subagent::run_detached_with(provider, tools, mode, info, events).await;
+            let _ = sender.send(BackgroundCompletion {
+                id: completion_id,
+                name: completion_name,
+                model: completion_model,
+                task: completion_task,
+                result,
+            });
+        });
+        if let Some(last) = state.running.last_mut() {
+            last.handle = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Aborts every running background sub-agent (used when the agent exits).
+    async fn abort_background(&self) {
+        let mut state = self.background.lock().await;
+        for running in state.running.drain(..) {
+            if let Some(handle) = running.handle {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Waits for background sub-agents and formats their labeled reports.
+    async fn wait_background(
+        &self,
+        requested: &[String],
+        timeout_secs: Option<u64>,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<WaitBackgroundOutcome, AgentError> {
+        if let Some(seconds) = timeout_secs {
+            if !(1..=600).contains(&seconds) {
+                return Ok(WaitBackgroundOutcome::Rejected(
+                    "error: timeout must be between 1 and 600 seconds".into(),
+                ));
+            }
+        }
+        let (targets, mut receiver) = {
+            let mut state = self.background.lock().await;
+            state.drain_ready();
+            let targets: Vec<String> = if requested.is_empty() {
+                state.order.clone()
+            } else {
+                let mut seen = HashSet::new();
+                let mut ids = Vec::new();
+                for id in requested {
+                    let id = id.trim();
+                    if id.is_empty() || !seen.insert(id.to_string()) {
+                        continue;
+                    }
+                    if !state.order.iter().any(|known| known == id) {
+                        return Ok(WaitBackgroundOutcome::Rejected(format!(
+                            "error: unknown background sub-agent id '{id}'; use list_agents to see background sub-agents"
+                        )));
+                    }
+                    ids.push(id.to_string());
+                }
+                ids
+            };
+            if targets.is_empty() {
+                return Ok(WaitBackgroundOutcome::Rejected(
+                    "no background sub-agents have been started in this session".into(),
+                ));
+            }
+            let Some(receiver) = state.receiver.take() else {
+                return Ok(WaitBackgroundOutcome::Rejected(
+                    "another wait for background sub-agents is already in progress".into(),
+                ));
+            };
+            (targets, receiver)
+        };
+
+        let deadline =
+            timeout_secs.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        let wait_result: Result<Option<Vec<String>>, AgentError> = async {
+            loop {
+                {
+                    let mut state = self.background.lock().await;
+                    let mut drained = Vec::new();
+                    while let Ok(completion) = receiver.try_recv() {
+                        drained.push(completion);
+                    }
+                    for completion in drained {
+                        state.finish(completion);
+                    }
+                    if targets
+                        .iter()
+                        .all(|id| state.completed.contains_key(id))
+                    {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    command = commands.recv() => {
+                        match command {
+                            Some(UserCommand::Cancel) => {
+                                return Ok(Some(vec!["cancelled".into()]));
+                            }
+                            Some(UserCommand::Quit) => {
+                                return Ok(Some(vec!["quit".into()]));
+                            }
+                            Some(other) => {
+                                match self.apply_inline_command(other, events).await {
+                                    Ok(Some(other)) => queued.push_back(other),
+                                    Ok(None) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            None => return Err(AgentError::CommandClosed),
+                        }
+                    }
+                    completion = receiver.recv() => {
+                        match completion {
+                            Some(completion) => {
+                                let mut state = self.background.lock().await;
+                                state.finish(completion);
+                            }
+                            None => {
+                                return Ok(Some(vec!["closed".into()]));
+                            }
+                        }
+                    }
+                    _ = wait_deadline(deadline) => {
+                        return Ok(Some(vec!["timeout".into()]));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        .await;
+        self.background.lock().await.receiver = Some(receiver);
+        match wait_result? {
+            Some(signal) => {
+                let signal = signal.first().map(String::as_str).unwrap_or_default();
+                return Ok(match signal {
+                    "cancelled" => WaitBackgroundOutcome::Cancelled,
+                    "quit" => WaitBackgroundOutcome::Quit,
+                    "timeout" => WaitBackgroundOutcome::Rejected(format!(
+                        "timed out waiting for background sub-agent(s): {}",
+                        targets.join(", ")
+                    )),
+                    _ => WaitBackgroundOutcome::Rejected(
+                        "background sub-agent channel closed".into(),
+                    ),
+                });
+            }
+            None => {}
+        }
+
+        let state = self.background.lock().await;
+        let mut usage = Usage::default();
+        let mut sections = Vec::new();
+        let mut all_failed = true;
+        for id in &targets {
+            let Some(completion) = state.completed.get(id) else {
+                continue;
+            };
+            let (body, is_error, part) = match &completion.result {
+                Ok(subagent::SubagentResult::Report { outcome, usage }) => {
+                    (outcome.output.clone(), outcome.is_error, *usage)
+                }
+                Ok(subagent::SubagentResult::Cancelled) => {
+                    ("cancelled by user".to_string(), true, Usage::default())
+                }
+                Ok(subagent::SubagentResult::Quit) => {
+                    ("interrupted by user".to_string(), true, Usage::default())
+                }
+                Err(error) => (
+                    format!("sub-agent error: {error}"),
+                    true,
+                    Usage::default(),
+                ),
+            };
+            usage = usage.merge(part);
+            if !is_error {
+                all_failed = false;
+            }
+            sections.push(format!(
+                "== {} [{} · {}] ==\n{}",
+                completion.name, completion.id, completion.model, body
+            ));
+        }
+        if sections.is_empty() {
+            return Ok(WaitBackgroundOutcome::Rejected(
+                "background sub-agents produced no reports".into(),
+            ));
+        }
+        Ok(WaitBackgroundOutcome::Done {
+            outcome: ToolOutcome {
+                output: sections.join("\n\n"),
+                is_error: all_failed,
+            },
+            usage,
+        })
+    }
+
+    /// Handles the `wait_agent` (`wait_agents`) tool call.
+    async fn wait_agents_tool(
+        &self,
+        arguments: &Value,
+        commands: &mut Receiver<UserCommand>,
+        events: &Sender<AgentEvent>,
+        queued: &mut VecDeque<UserCommand>,
+    ) -> Result<WaitBackgroundOutcome, AgentError> {
+        let mut ids = Vec::new();
+        if let Some(id) = arguments.get("id").and_then(Value::as_str) {
+            ids.push(id.to_string());
+        }
+        if let Some(list) = arguments.get("ids").and_then(Value::as_array) {
+            for value in list {
+                if let Some(id) = value.as_str() {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        let timeout_secs = arguments.get("timeout").and_then(Value::as_u64);
+        self.wait_background(&ids, timeout_secs, commands, events, queued)
+            .await
+    }
+
+    /// Lists background sub-agents and their status for the `list_agents` tool.
+    async fn list_background_agents(&self) -> ToolOutcome {
+        let mut state = self.background.lock().await;
+        state.drain_ready();
+        if state.order.is_empty() {
+            return ToolOutcome {
+                output: "no background sub-agents have been started in this session".into(),
+                is_error: false,
+            };
+        }
+        let mut lines = Vec::new();
+        for id in &state.order {
+            if let Some(running) = state.running.iter().find(|entry| &entry.id == id) {
+                lines.push(format!(
+                    "- {} · {} · model {} · running · task: {}",
+                    running.id, running.name, running.model, running.task
+                ));
+            } else if let Some(completion) = state.completed.get(id) {
+                let status = match &completion.result {
+                    Ok(subagent::SubagentResult::Report { outcome, .. }) => {
+                        if outcome.is_error {
+                            "failed"
+                        } else {
+                            "done"
+                        }
+                    }
+                    Ok(subagent::SubagentResult::Cancelled)
+                    | Ok(subagent::SubagentResult::Quit) => "cancelled",
+                    Err(_) => "failed",
+                };
+                lines.push(format!(
+                    "- {} · {} · model {} · {} · task: {}",
+                    completion.id, completion.name, completion.model, status, completion.task
+                ));
+            }
+        }
+        ToolOutcome {
+            output: lines.join("\n"),
+            is_error: false,
+        }
+    }
+
+    /// Resolves the `list_models` tool: cached list by default, live fetch when
+    /// empty or `refresh: true`, with an optional case-insensitive substring
+    /// filter.
+    async fn list_models(&self, arguments: &Value) -> ToolOutcome {
+        let refresh = arguments
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut models = if refresh {
+            Vec::new()
+        } else {
+            self.models.known_models()
+        };
+        let source = if models.is_empty() {
+            match self.models.fetch_models().await {
+                Ok(fetched) => {
+                    models = fetched;
+                    "fetched live"
+                }
+                Err(error) => {
+                    return ToolOutcome {
+                        output: format!("could not list models: {error}"),
+                        is_error: true,
+                    }
+                }
+            }
+        } else {
+            "cached"
+        };
+        models.sort();
+        models.dedup();
+        let current = self.models.provider_for(None).ok().map(|provider| provider.model().to_string());
+        if let Some(query) = &query {
+            models.retain(|model| model.to_ascii_lowercase().contains(query));
+        }
+        let label = self.models.provider_label();
+        let header = if label.is_empty() {
+            format!("models ({source}):")
+        } else {
+            format!("{label} models ({source}):")
+        };
+        if models.is_empty() {
+            let suffix = query
+                .as_deref()
+                .map(|query| format!(" matching '{query}'"))
+                .unwrap_or_default();
+            return ToolOutcome {
+                output: format!("{header}\nno models found{suffix}"),
+                is_error: false,
+            };
+        }
+        let mut lines = vec![header];
+        if let Some(current) = &current {
+            lines.push(format!("current model: {current}"));
+        }
+        for model in &models {
+            let marker = if current.as_deref() == Some(model.as_str()) {
+                " (current)"
+            } else {
+                ""
+            };
+            lines.push(format!("- {model}{marker}"));
+        }
+        lines.push(
+            "Pass a model id to spawn_agent or spawn_agents as `model` to run that sub-agent on it."
+                .into(),
+        );
+        ToolOutcome {
+            output: lines.join("\n"),
+            is_error: false,
+        }
+    }
+
 
     /// Drains already-pending commands (the `queued` deque first, then
     /// anything sitting in the channel) before a mutation is allowed to
@@ -1999,6 +2674,22 @@ impl Agent {
                 emit(events, AgentEvent::Error(format!("approver: {error}"))).await?;
                 self.request_approval(call, arguments, commands, events)
                     .await
+            }
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        // The agent task can be aborted by a client (provider switch, /new,
+        // exit), which skips the normal end-of-loop cleanup. Abort any
+        // still-running background sub-agents so they cannot outlive the
+        // agent or keep mutating the workspace unwatched.
+        if let Ok(mut state) = self.background.try_lock() {
+            for running in state.running.drain(..) {
+                if let Some(handle) = running.handle {
+                    handle.abort();
+                }
             }
         }
     }
@@ -2664,6 +3355,15 @@ fn assistant_with_thinking(
     message
 }
 
+/// Sleeps until `deadline`, or forever when no timeout is configured. Used
+/// inside `tokio::select!` for optional wait timeouts.
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn execute_with_cancel(
     tools: &ToolRegistry,
     call: &ToolCall,
@@ -2736,6 +3436,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::event::SubagentStatus;
     use crate::llm::{LlmError, LlmFuture, LlmStream, Role};
     use crate::session::SessionManager;
 
@@ -2778,13 +3479,19 @@ mod tests {
     /// for flows that touch more than one model request (sub-agents, the
     /// auto-mode approver).
     struct ScriptedProvider {
+        model_name: &'static str,
         responses: Mutex<Vec<Vec<LlmEvent>>>,
         requests: Mutex<Vec<ChatRequest>>,
     }
 
     impl ScriptedProvider {
         fn new(responses: Vec<Vec<LlmEvent>>) -> Self {
+            Self::named("scripted", responses)
+        }
+
+        fn named(model_name: &'static str, responses: Vec<Vec<LlmEvent>>) -> Self {
             Self {
+                model_name,
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
             }
@@ -2797,7 +3504,7 @@ mod tests {
         }
 
         fn model(&self) -> &str {
-            "scripted"
+            self.model_name
         }
 
         fn stream_chat<'a>(&'a self, request: ChatRequest) -> LlmFuture<'a> {
@@ -3846,6 +4553,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn security_audit_skill_is_advertised_and_loaded_in_an_empty_workspace() {
+        let dir = TestDir::new();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("audit1".into()),
+                    name: Some("use_skill".into()),
+                    arguments: Some(r#"{"name":"security-audit"}"#.into()),
+                },
+                LlmEvent::Done,
+            ],
+            vec![LlmEvent::Delta("Audit summary".into()), LlmEvent::Done],
+        ]));
+        let (commands, mut events, task) =
+            spawn_with_provider(provider.clone(), &dir, PermissionMode::Ask);
+
+        commands
+            .send(UserCommand::Prompt(
+                "Bu değişikliği güvenlik açıkları için incele.".into(),
+            ))
+            .await
+            .unwrap();
+        until_done(&mut events).await;
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].messages.iter().any(|message| {
+            message.role == Role::System
+                && message.content.as_deref().is_some_and(|text| {
+                    text.contains("call use_skill with name security-audit")
+                        && !text.contains("# Defensive Security Audit")
+                })
+        }));
+        assert!(requests[0].tools.iter().any(|tool| {
+            tool.name == "use_skill" && tool.description.contains("security-audit (")
+        }));
+        let result = requests[1].messages.last().unwrap();
+        assert_eq!(result.role, Role::Tool);
+        assert_eq!(result.tool_call_id.as_deref(), Some("audit1"));
+        assert!(result
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("# Defensive Security Audit"));
+    }
+
+    #[tokio::test]
     async fn ask_user_returns_the_users_answer() {
         let dir = TestDir::new();
         let (commands, mut events, task) = spawn_with_provider(
@@ -4273,56 +5030,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn security_audit_skill_is_advertised_and_loaded_in_an_empty_workspace() {
-        let dir = TestDir::new();
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                LlmEvent::ToolCallDelta {
-                    index: 0,
-                    id: Some("audit1".into()),
-                    name: Some("use_skill".into()),
-                    arguments: Some(r#"{"name":"security-audit"}"#.into()),
-                },
-                LlmEvent::Done,
-            ],
-            vec![LlmEvent::Delta("Audit summary".into()), LlmEvent::Done],
-        ]));
-        let (commands, mut events, task) =
-            spawn_with_provider(provider.clone(), &dir, PermissionMode::Ask);
-
-        commands
-            .send(UserCommand::Prompt(
-                "Bu değişikliği güvenlik açıkları için incele.".into(),
-            ))
-            .await
-            .unwrap();
-        until_done(&mut events).await;
-        commands.send(UserCommand::Quit).await.unwrap();
-        task.await.unwrap().unwrap();
-
-        let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].messages.iter().any(|message| {
-            message.role == Role::System
-                && message.content.as_deref().is_some_and(|text| {
-                    text.contains("call use_skill with name security-audit")
-                        && !text.contains("# Defensive Security Audit")
-                })
-        }));
-        assert!(requests[0].tools.iter().any(|tool| {
-            tool.name == "use_skill" && tool.description.contains("security-audit (")
-        }));
-        let result = requests[1].messages.last().unwrap();
-        assert_eq!(result.role, Role::Tool);
-        assert_eq!(result.tool_call_id.as_deref(), Some("audit1"));
-        assert!(result
-            .content
-            .as_deref()
-            .unwrap()
-            .contains("# Defensive Security Audit"));
-    }
-
-    #[tokio::test]
     async fn spawn_agents_runs_tasks_in_parallel_and_merges_reports() {
         let dir = TestDir::new();
         let subagent_report = || {
@@ -4367,6 +5074,217 @@ mod tests {
             AgentEvent::ToolResult { output, is_error: false, .. }
                 if output.contains("== alpha-0 ==") && output.contains("== beta-1 ==")
                     && output.contains("scouted: 3 files")
+        )));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    struct TestCatalog {
+        parent: Arc<dyn LlmProvider>,
+        models: Vec<(String, Arc<dyn LlmProvider>)>,
+        known: Vec<String>,
+    }
+
+    impl ModelCatalog for TestCatalog {
+        fn provider_for(&self, model: Option<&str>) -> Result<Arc<dyn LlmProvider>, String> {
+            match model.map(str::trim).filter(|model| !model.is_empty()) {
+                None => Ok(self.parent.clone()),
+                Some(requested) => self
+                    .models
+                    .iter()
+                    .find(|(name, _)| name == requested)
+                    .map(|(_, provider)| provider.clone())
+                    .ok_or_else(|| format!("unknown model {requested}")),
+            }
+        }
+
+        fn known_models(&self) -> Vec<String> {
+            self.known.clone()
+        }
+
+        fn fetch_models<'a>(&'a self) -> crate::llm::ModelListFuture<'a> {
+            Box::pin(async move { Ok(self.known.clone()) })
+        }
+
+        fn provider_label(&self) -> String {
+            "test provider".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn list_models_tool_reports_catalog_models_and_filters() {
+        let dir = TestDir::new();
+        let parent = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("m0".into()),
+                    name: Some("list_models".into()),
+                    arguments: Some(r#"{"query":"beta"}"#.into()),
+                },
+                LlmEvent::Done,
+            ],
+            vec![LlmEvent::Delta("done".into()), LlmEvent::Done],
+        ]));
+        let catalog = Arc::new(TestCatalog {
+            parent: parent.clone(),
+            models: Vec::new(),
+            known: vec![
+                "alpha-model".into(),
+                "beta-model".into(),
+                "beta-fast".into(),
+            ],
+        });
+        let mut config = AgentConfig::new(dir.path());
+        config.mode = PermissionMode::Ask;
+        let agent = Agent::new(parent.clone(), config)
+            .unwrap()
+            .with_model_catalog(catalog);
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(64);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+
+        commands
+            .send(UserCommand::Prompt("list models".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: false, .. }
+                if output.contains("test provider models (cached):")
+                    && output.contains("- beta-model")
+                    && output.contains("- beta-fast")
+                    && !output.contains("alpha-model")
+        )));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_uses_selected_model_from_catalog() {
+        let dir = TestDir::new();
+        let parent = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("s0".into()),
+                    name: Some("spawn_agent".into()),
+                    arguments: Some(
+                        r#"{"task":"use the fast model","name":"scout","model":"fast"}"#.into(),
+                    ),
+                },
+                LlmEvent::Done,
+            ],
+            vec![LlmEvent::Delta("parent done".into()), LlmEvent::Done],
+        ]));
+        let fast = Arc::new(ScriptedProvider::named(
+            "fast-model",
+            vec![vec![
+                LlmEvent::Delta("report from fast-model".into()),
+                LlmEvent::Done,
+            ]],
+        ));
+        let catalog = Arc::new(TestCatalog {
+            parent: parent.clone(),
+            models: vec![("fast".into(), fast.clone())],
+            known: vec!["fast".into(), "scripted".into()],
+        });
+        let mut config = AgentConfig::new(dir.path());
+        config.mode = PermissionMode::Ask;
+        let agent = Agent::new(parent.clone(), config)
+            .unwrap()
+            .with_model_catalog(catalog);
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(64);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+
+        commands
+            .send(UserCommand::Prompt("delegate to fast".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+        assert!(has_tool_result(&seen, "report from fast-model", false));
+        assert_eq!(fast.requests.lock().unwrap().len(), 1);
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::SubagentUpdate { model, status: SubagentStatus::Completed, .. }
+                if model == "fast-model"
+        )));
+        commands.send(UserCommand::Quit).await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_subagent_reports_through_wait_agent() {
+        let dir = TestDir::new();
+        let parent = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("b0".into()),
+                    name: Some("spawn_agent".into()),
+                    arguments: Some(
+                        r#"{"task":"work in background","name":"scout","model":"fast","background":true}"#
+                            .into(),
+                    ),
+                },
+                LlmEvent::Done,
+            ],
+            vec![
+                LlmEvent::ToolCallDelta {
+                    index: 0,
+                    id: Some("b1".into()),
+                    name: Some("wait_agent".into()),
+                    arguments: Some("{}".into()),
+                },
+                LlmEvent::Done,
+            ],
+            vec![LlmEvent::Delta("parent done".into()), LlmEvent::Done],
+        ]));
+        let fast = Arc::new(ScriptedProvider::named(
+            "fast-model",
+            vec![vec![
+                LlmEvent::Delta("background report".into()),
+                LlmEvent::Done,
+            ]],
+        ));
+        let catalog = Arc::new(TestCatalog {
+            parent: parent.clone(),
+            models: vec![("fast".into(), fast.clone())],
+            known: vec!["fast".into()],
+        });
+        let mut config = AgentConfig::new(dir.path());
+        config.mode = PermissionMode::Ask;
+        let agent = Agent::new(parent.clone(), config)
+            .unwrap()
+            .with_model_catalog(catalog);
+        let (commands, command_rx) = mpsc::channel(8);
+        let (event_tx, mut events) = mpsc::channel(64);
+        let task = tokio::spawn(agent.run(command_rx, event_tx));
+
+        commands
+            .send(UserCommand::Prompt("background work".into()))
+            .await
+            .unwrap();
+        let seen = until_done(&mut events).await;
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: false, .. }
+                if output.contains("started background sub-agent 'scout'")
+        )));
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolResult { output, is_error: false, .. }
+                if output.contains("background report") && output.contains("fast-model")
+        )));
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::SubagentUpdate {
+                background: true,
+                status: SubagentStatus::Completed,
+                ..
+            }
         )));
         commands.send(UserCommand::Quit).await.unwrap();
         task.await.unwrap().unwrap();

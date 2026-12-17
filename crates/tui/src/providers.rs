@@ -14,8 +14,8 @@ use std::{
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use gonka_core::{
-    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, OpenAiConfig,
-    OpenAiProvider, ThinkingEffort,
+    AnthropicConfig, AnthropicProvider, GeminiConfig, GeminiProvider, LlmProvider, ModelCatalog,
+    ModelListFuture, OpenAiConfig, OpenAiProvider, ThinkingEffort,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -841,6 +841,66 @@ impl Connection {
             self.models_url(),
             percent_encode_segment(model)
         ))
+    }
+}
+
+/// [`ModelCatalog`] backed by the active saved connection: sub-agents may
+/// pick any model served by the same provider/broker, and `list_models`
+/// reports the cached or live model list for that endpoint.
+#[derive(Debug, Clone)]
+pub struct ConnectionCatalog {
+    connection: Connection,
+}
+
+impl ConnectionCatalog {
+    pub fn new(connection: Connection) -> Self {
+        Self { connection }
+    }
+}
+
+impl ModelCatalog for ConnectionCatalog {
+    fn provider_for(&self, model: Option<&str>) -> Result<Arc<dyn LlmProvider>, String> {
+        match model.map(str::trim).filter(|model| !model.is_empty()) {
+            None => self.connection.provider(),
+            Some(model) => {
+                let mut connection = self.connection.clone();
+                connection.model = model.to_string();
+                connection.provider()
+            }
+        }
+    }
+
+    fn known_models(&self) -> Vec<String> {
+        let Some((models, _)) = self.connection.cached_models() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = models.into_iter().map(|model| model.id).collect();
+        if !self.connection.model.trim().is_empty()
+            && !ids.iter().any(|id| id == &self.connection.model)
+        {
+            ids.push(self.connection.model.clone());
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    fn fetch_models<'a>(&'a self) -> ModelListFuture<'a> {
+        Box::pin(async move {
+            let infos = self.connection.fetch_model_infos().await?;
+            let _ = self.connection.store_models_cache(&infos);
+            let mut ids: Vec<String> = infos.into_iter().map(|model| model.id).collect();
+            ids.sort();
+            ids.dedup();
+            if ids.is_empty() {
+                return Err("provider returned no models".into());
+            }
+            Ok(ids)
+        })
+    }
+
+    fn provider_label(&self) -> String {
+        format!("{} ({})", self.connection.name, self.connection.base_url)
     }
 }
 

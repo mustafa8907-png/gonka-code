@@ -139,7 +139,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("type /help for commands; approval: y = allow, n = deny");
 
-    let agent = Agent::new(provider, config)?;
+    let agent = Agent::new(provider, config)?
+        .with_model_catalog(Arc::new(gonka_core::EnvModelCatalog));
     let (command_tx, command_rx) = mpsc::channel::<UserCommand>(32);
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(256);
     let agent_task = tokio::spawn(async move {
@@ -285,6 +286,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             break;
                         }
                     }
+                    "/wait" => {
+                        if command_tx
+                            .send(UserCommand::WaitSubagents {
+                                ids: Vec::new(),
+                                timeout_secs: None,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        turn_active = true;
+                        println!("[wait] waiting for background sub-agents...");
+                    }
+                    "/models" | "/list-models" => {
+                        match gonka_core::ModelCatalog::fetch_models(&gonka_core::EnvModelCatalog).await {
+                            Ok(models) => {
+                                println!("[models] {} available:", models.len());
+                                for model in models {
+                                    println!("  {model}");
+                                }
+                            }
+                            Err(error) => println!("[models] could not list models: {error}"),
+                        }
+                        print!("> ");
+                        io::stdout().flush()?;
+                    }
                     other if other.starts_with('/') => {
                         println!("unknown command; type /help");
                         print!("> ");
@@ -390,16 +418,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         io::stdout().flush()?;
                         pending_question = Some(id);
                     }
-                    AgentEvent::SubagentStarted { name } => {
+                    AgentEvent::SubagentStarted { .. }
+                    | AgentEvent::SubagentFinished { .. } => {}
+                    AgentEvent::SubagentUpdate {
+                        id,
+                        name,
+                        model,
+                        task,
+                        readonly,
+                        background,
+                        status,
+                        summary,
+                    } => {
                         end_stream(&mut streamed);
-                        println!("[sub-agent] {name} started");
-                    }
-                    AgentEvent::SubagentFinished { name, summary } => {
-                        end_stream(&mut streamed);
-                        println!(
-                            "[sub-agent] {name} finished: {}",
-                            terminal_text(&summary, 2_000)
-                        );
+                        if status == gonka_core::SubagentStatus::Running {
+                            println!(
+                                "[sub-agent] {name} ({id}, model {model}{}{}) started: {task}",
+                                if background { ", background" } else { "" },
+                                if readonly { ", read-only" } else { "" }
+                            );
+                        } else {
+                            println!(
+                                "[sub-agent] {name} ({id}, model {model}) {}: {}",
+                                status.label(),
+                                terminal_text(summary.as_deref().unwrap_or(""), 2_000)
+                            );
+                        }
                     }
                     AgentEvent::Compacted { summary, removed } => {
                         end_stream(&mut streamed);
@@ -581,7 +625,7 @@ fn print_help() {
               GONKA_REPO_MAP_TOKENS (0 disables the repo map)\n\
               GONKA_THINKING_EFFORT=auto|low|medium|high|xhigh|max|<any effort the model advertises>\n\
          \n\
-         commands: /help, /compact, /undo, /plan, /todos, /quit, /q, /exit; approvals: y = allow, n = deny"
+         commands: /help, /compact, /undo, /plan, /todos, /models, /wait, /quit, /q, /exit; approvals: y = allow, n = deny"
     );
 }
 
