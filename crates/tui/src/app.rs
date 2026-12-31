@@ -24,26 +24,32 @@ use crate::{
     providers::{unix_now_secs, Connection, ModelInfo, ProviderKind, GONKA_BROKERS},
 };
 
-// The UI paints no background of its own: neutral text follows the terminal
-// theme and only the accents use fixed colors.
-const BORDER: Color = Color::DarkGray;
-const DIM: Color = Color::DarkGray;
+// The UI keeps the terminal's own background and uses a small fixed-color
+// palette (calm blue/mauve/diff tones) for accents and structure. Body text
+// stays at the terminal default so it reads on both light and dark themes.
+const BORDER: Color = Color::Rgb(93, 96, 118);
+const DIM: Color = Color::Rgb(110, 115, 141);
 const TEXT: Color = Color::Reset;
 const USER: Color = Color::White;
-/// Gonka Code is monochrome: white on the terminal's black background.
-pub const ACCENT: Color = Color::White;
-const ASSISTANT: Color = ACCENT;
-const TOOL: Color = Color::White;
-const THINKING: Color = Color::Gray;
-const WARNING: Color = Color::Gray;
-const ERROR: Color = Color::White;
+/// Gonka Code accent: calm blue, used for branding, headings and active state.
+pub const ACCENT: Color = Color::Rgb(137, 180, 250);
+/// Tool output reads as ordinary output text (terminal default).
+const ASSISTANT: Color = TEXT;
+/// Tool call headings and borders: soft mauve so tools stand apart from prose.
+const TOOL: Color = Color::Rgb(203, 166, 247);
+/// Thinking labels: sky blue, italic-friendly low-key accent.
+const THINKING: Color = Color::Rgb(125, 211, 252);
+/// Warnings and pruned-context frames: warm sand.
+const WARNING: Color = Color::Rgb(238, 212, 159);
+/// Errors: calm red.
+const ERROR: Color = Color::Rgb(243, 139, 168);
 pub const DIFF_REMOVED: Color = Color::Rgb(248, 113, 113);
-pub const DIFF_ADDED: Color = Color::Rgb(90, 196, 126);
+pub const DIFF_ADDED: Color = Color::Rgb(130, 220, 160);
 pub(crate) const USER_BOX_BG: Color = Color::Rgb(28, 28, 28);
-pub(crate) const USER_BOX_BORDER: Color = Color::White;
-pub(crate) const USER_BOX_TEXT: Color = Color::White;
+pub(crate) const USER_BOX_BORDER: Color = Color::Rgb(137, 180, 250);
+pub(crate) const USER_BOX_TEXT: Color = Color::Rgb(224, 235, 255);
 /// Subtle accent for Gonka Code's own copy (branding, notices, onboarding),
-/// so our text reads as ours without breaking the monochrome terminal theme.
+/// so our text reads as ours without breaking the terminal theme.
 pub const OUR_TEXT: Color = Color::Rgb(164, 198, 228);
 /// Bullet in front of informational and warning lines.
 pub const NOTICE: Color = OUR_TEXT;

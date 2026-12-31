@@ -26,7 +26,7 @@ use crate::{
 
 // The UI paints no background of its own, so text follows the terminal theme;
 // only accents carry fixed colors.
-const DIM: Color = Color::DarkGray;
+const DIM: Color = Color::Rgb(110, 115, 141);
 const TEXT: Color = Color::Reset;
 const BLUE: Color = Color::White;
 const LIGHT_BLUE: Color = Color::White;
@@ -351,8 +351,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, status: &crate::app::FooterS
     let color = match status.tone {
         FooterTone::Info => DIM,
         FooterTone::Working => ACCENT,
-        FooterTone::Success => Color::White,
-        FooterTone::Error => Color::White,
+        FooterTone::Success => Color::Rgb(166, 227, 161),
+        FooterTone::Error => Color::Rgb(243, 139, 168),
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -410,7 +410,7 @@ fn render_input_boxed(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(USER_BOX_BORDER))
+        .border_style(Style::default().fg(if app.busy { ACCENT } else { USER_BOX_BORDER }))
         .style(Style::default().bg(USER_BOX_BG));
     let inner = block.inner(area);
     frame.render_widget(block, area);

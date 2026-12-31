@@ -20,7 +20,7 @@ npm installs the platform package matching your system automatically — `@gonka
 
 - **Decentralized inference.** Pick a Gonka broker, paste its API key, and every model call goes through the Gonka Network instead of a single centralized provider.
 - **Terminal-native.** A fast Ratatui TUI with inline diffs, tool approvals, sessions, sub-agents, skills, web tools and remote MCP connections — no browser, no IDE lock-in.
-- **Terminal-native neutral theme.** The TUI paints no background of its own: primary text uses the terminal's default foreground over whatever background your terminal provides, so it stays readable on light as well as dark terminals. Styling is mostly monochrome, with dim gray secondary text and restrained functional color only where it carries meaning (diff +/- lines, the context-pressure bar, and effort/permission indicators).
+- **Lightweight terminal-native theme.** The TUI paints no background of its own: primary text uses the terminal's default foreground over whatever background your terminal provides, so it stays readable on light as well as dark terminals. Styling is sparse but colored: a calm blue accent for branding, headings and active state, soft mauve/sky tones for tool and thinking blocks, green/red for diffs, warm sand for warnings, and calm red for errors, with dim secondary text throughout.
 - **Bring your own key.** No middleman account, no subscription. Use any broker you like.
 
 ## Build from source
