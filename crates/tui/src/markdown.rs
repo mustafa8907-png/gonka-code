@@ -12,12 +12,14 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TEXT: Color = Color::Reset;
-// Body text follows the terminal default; headings, code and links use a
-// small fixed palette that reads on both dark and light backgrounds.
-const ACCENT: Color = Color::Rgb(137, 180, 250);
-const CODE: Color = Color::Rgb(149, 157, 187);
-const LINK: Color = Color::Rgb(137, 180, 250);
-const DIM: Color = Color::Rgb(110, 115, 141);
+// Emphasis follows the terminal's default foreground (Reset, usually bold or
+// underlined at the use site) rather than a fixed white/pale color, so
+// headings and links stay readable on light terminal backgrounds too. Code
+// uses a mid gray that reads on both dark and light backgrounds.
+const ACCENT: Color = Color::Reset;
+const CODE: Color = Color::DarkGray;
+const LINK: Color = Color::Reset;
+const DIM: Color = Color::DarkGray;
 
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let width = width.max(8);
