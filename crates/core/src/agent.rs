@@ -20,7 +20,7 @@ use crate::llm::{
 };
 use crate::subagent::{self, SubagentInfo};
 use crate::permissions::{decide, Decision, PermissionMode, PLAN_SWITCH_BLOCKED_NOTICE};
-use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
+use crate::prompt::{system_message_for_model, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
 use crate::session::{Session, SessionManager, COMPACTED_SUMMARY_PREFIX};
 use crate::skills::SkillRegistry;
@@ -364,10 +364,11 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let repo_map = RepoMap::build(&self.config.workspace, self.config.repo_map_tokens);
         let instructions = self.skills.injected_text().await;
-        let system = ChatMessage::system(system_message_with_repo_map(
+        let system = ChatMessage::system(system_message_for_model(
             &self.config.workspace,
             repo_map.text(),
             &instructions,
+            self.provider.model(),
         ));
         let mut messages = vec![system.clone()];
         let mut session = session;
@@ -810,6 +811,7 @@ impl Agent {
                     &self.config.workspace,
                     self.config.repo_map_tokens,
                     instructions,
+                    self.provider.model(),
                 )
                 .await;
                 *repo_map_dirty = false;
@@ -2996,6 +2998,7 @@ async fn refresh_system_repo_map(
     workspace: &std::path::Path,
     repo_map_tokens: usize,
     instructions: &str,
+    model: &str,
 ) {
     let workspace_owned = workspace.to_path_buf();
     let Ok(repo_map_text) = tokio::task::spawn_blocking(move || {
@@ -3013,10 +3016,11 @@ async fn refresh_system_repo_map(
     else {
         return;
     };
-    system.content = Some(system_message_with_repo_map(
+    system.content = Some(system_message_for_model(
         workspace,
         &repo_map_text,
         instructions,
+        model,
     ));
 }
 

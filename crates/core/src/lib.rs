@@ -34,7 +34,7 @@ pub use llm::{
     ModelListFuture, Role, SingleModelCatalog, ToolCall, ToolSpec, ThinkingEffort, Usage,
 };
 pub use llm::unconfigured::UnconfiguredProvider;
-pub use prompt::SYSTEM_PROMPT;
+pub use prompt::{model_guidance, system_message_for_model, SYSTEM_PROMPT};
 pub use providers::{
     AnthropicConfig, AnthropicProvider, EnvModelCatalog, GeminiConfig, GeminiProvider,
     OpenAiConfig, OpenAiProvider, ProviderKind,
