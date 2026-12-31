@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use crate::agent::AgentError;
 use crate::event::{AgentEvent, SubagentStatus, UserCommand};
 use crate::llm::{ChatMessage, ChatRequest, LlmEvent, LlmProvider, ToolCall, ToolSpec, Usage};
-use crate::permissions::{decide, Decision, PermissionMode};
+use crate::permissions::{decide, Decision, PermissionMode, PLAN_SWITCH_BLOCKED_NOTICE};
 use crate::tools::{ToolOutcome, ToolRegistry};
 
 /// Sub-agents work in bounded bursts; a report is due well before this.
@@ -96,7 +96,9 @@ fn live_mode(mode: &Arc<AtomicU8>) -> PermissionMode {
 
 /// Applies one non-terminal parent command: permission-mode changes take
 /// effect (and are broadcast) immediately, everything else is queued for
-/// the parent loop exactly as before.
+/// the parent loop exactly as before. A sub-agent run is always part of a
+/// task, so switching into Plan is declined here as well: the task keeps
+/// running under the current mode instead of turning read-only mid-way.
 async fn handle_other(
     other: UserCommand,
     mode: &Arc<AtomicU8>,
@@ -105,6 +107,16 @@ async fn handle_other(
 ) -> Result<(), AgentError> {
     match other {
         UserCommand::SetPermissionMode(new_mode) => {
+            let current = live_mode(mode);
+            if new_mode.is_plan() && !current.is_plan() {
+                emit(
+                    events,
+                    AgentEvent::PermissionModeChanged { mode: current },
+                )
+                .await?;
+                emit(events, AgentEvent::Notice(PLAN_SWITCH_BLOCKED_NOTICE.into())).await?;
+                return Ok(());
+            }
             mode.store(new_mode.code(), Ordering::Relaxed);
             emit(
                 events,
@@ -799,7 +811,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome, DrainOutcome::Cancelled);
-        assert_eq!(live_mode(&mode), PermissionMode::Plan);
+        // Switching into Plan mid-task is declined; the mode stays YOLO.
+        assert_eq!(live_mode(&mode), PermissionMode::Yolo);
         assert_eq!(
             queued.into_iter().collect::<Vec<_>>(),
             vec![
@@ -815,8 +828,12 @@ mod tests {
         assert!(matches!(
             events_rx.recv().await,
             Some(AgentEvent::PermissionModeChanged {
-                mode: PermissionMode::Plan
+                mode: PermissionMode::Yolo
             })
+        ));
+        assert!(matches!(
+            events_rx.recv().await,
+            Some(AgentEvent::Notice(message)) if message == PLAN_SWITCH_BLOCKED_NOTICE
         ));
     }
 

@@ -19,7 +19,7 @@ use crate::llm::{
     SingleModelCatalog, ToolCall, Usage,
 };
 use crate::subagent::{self, SubagentInfo};
-use crate::permissions::{decide, Decision, PermissionMode};
+use crate::permissions::{decide, Decision, PermissionMode, PLAN_SWITCH_BLOCKED_NOTICE};
 use crate::prompt::{system_message_with_repo_map, SYSTEM_PROMPT};
 use crate::repo_map::{RepoMap, DEFAULT_TOKEN_BUDGET};
 use crate::session::{Session, SessionManager, COMPACTED_SUMMARY_PREFIX};
@@ -263,6 +263,33 @@ impl Agent {
         PermissionMode::from_code(self.mode.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Applies a permission-mode change that arrives while a task is in
+    /// flight. Leaving Plan (or switching between non-Plan modes) still takes
+    /// effect immediately, but switching *into* Plan is declined so a running
+    /// task is never forced into read-only planning halfway through. The
+    /// client is told the effective mode is unchanged and why. Returns
+    /// whether the new mode was applied.
+    async fn apply_live_mode_command(
+        &self,
+        mode: PermissionMode,
+        events: &Sender<AgentEvent>,
+    ) -> Result<bool, AgentError> {
+        let current = self.current_mode();
+        if mode.is_plan() && !current.is_plan() {
+            emit(events, AgentEvent::PermissionModeChanged { mode: current }).await?;
+            emit(
+                events,
+                AgentEvent::Notice(PLAN_SWITCH_BLOCKED_NOTICE.into()),
+            )
+            .await?;
+            return Ok(false);
+        }
+        self.mode
+            .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
+        emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+        Ok(true)
+    }
+
     /// Applies mode/todo commands immediately while a turn is in flight.
     /// Queueing them until the outer loop returns would leave the client and
     /// the agent on different modes for the rest of the turn (or drop the
@@ -274,9 +301,7 @@ impl Agent {
     ) -> Result<Option<UserCommand>, AgentError> {
         match command {
             UserCommand::SetPermissionMode(mode) => {
-                self.mode
-                    .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
-                emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                self.apply_live_mode_command(mode, events).await?;
                 Ok(None)
             }
             UserCommand::ShowTodos => {
@@ -1694,11 +1719,11 @@ impl Agent {
                     emit(events, AgentEvent::Error("approval id mismatch".into())).await?;
                 }
                 Some(UserCommand::SetPermissionMode(mode)) => {
-                    self.mode
-                        .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
-                    emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                    if !self.apply_live_mode_command(mode, events).await? {
+                        continue;
+                    }
                     // The pending call may no longer be allowed under the
-                    // new mode (for example switching to Plan).
+                    // new mode (for example switching out of Plan).
                     match decide(mode, &call.name, arguments).await {
                         Decision::Allow => return Ok(approval),
                         Decision::Reject(reason) => {
@@ -1806,9 +1831,7 @@ impl Agent {
                     emit(events, AgentEvent::Error("question id mismatch".into())).await?;
                 }
                 Some(UserCommand::SetPermissionMode(mode)) => {
-                    self.mode
-                        .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
-                    emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                    self.apply_live_mode_command(mode, events).await?;
                 }
                 Some(UserCommand::ShowTodos) => {
                     let lines = self.tools.todo_lines();
@@ -2547,10 +2570,9 @@ Use wait_agent with id \"{id}\" (or no id to wait for all background sub-agents)
                 UserCommand::Cancel => break Some(Approval::Cancel),
                 UserCommand::Quit => break Some(Approval::Quit),
                 UserCommand::SetPermissionMode(mode) => {
-                    mode_changed = true;
-                    self.mode
-                        .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
-                    emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
+                    if self.apply_live_mode_command(mode, events).await? {
+                        mode_changed = true;
+                    }
                 }
                 other => {
                     if let Some(other) = self.apply_inline_command(other, events).await? {
@@ -2605,30 +2627,29 @@ Use wait_agent with id \"{id}\" (or no id to wait for all background sub-agents)
                         Some(UserCommand::Cancel) => return Ok(Approval::Cancel),
                         Some(UserCommand::Quit) => return Ok(Approval::Quit),
                         Some(UserCommand::SetPermissionMode(mode)) => {
-                            self.mode
-                                .store(mode.code(), std::sync::atomic::Ordering::Relaxed);
-                            emit(events, AgentEvent::PermissionModeChanged { mode }).await?;
-                            match decide(mode, &call.name, arguments).await {
-                                Decision::Allow => {
-                                    if let Some(approval) = self
-                                        .poll_pending_before_mutation(
-                                            call, arguments, &allow, commands, events, queued,
-                                        )
-                                        .await?
-                                    {
-                                        return Ok(approval);
+                            if self.apply_live_mode_command(mode, events).await? {
+                                match decide(mode, &call.name, arguments).await {
+                                    Decision::Allow => {
+                                        if let Some(approval) = self
+                                            .poll_pending_before_mutation(
+                                                call, arguments, &allow, commands, events, queued,
+                                            )
+                                            .await?
+                                        {
+                                            return Ok(approval);
+                                        }
+                                        return Ok(allow);
                                     }
-                                    return Ok(allow);
+                                    Decision::Reject(reason) => {
+                                        return Ok(Approval::Deny(Some(reason)))
+                                    }
+                                    Decision::AskUser => {
+                                        return self
+                                            .request_approval(call, arguments, commands, events)
+                                            .await
+                                    }
+                                    Decision::AskApprover => {}
                                 }
-                                Decision::Reject(reason) => {
-                                    return Ok(Approval::Deny(Some(reason)))
-                                }
-                                Decision::AskUser => {
-                                    return self
-                                        .request_approval(call, arguments, commands, events)
-                                        .await
-                                }
-                                Decision::AskApprover => {}
                             }
                         }
                         Some(other) => {
@@ -4856,7 +4877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_observes_mode_switch_to_plan() {
+    async fn subagent_declines_mode_switch_to_plan_during_task() {
         let dir = TestDir::new();
         let marker = dir
             .path()
@@ -4888,11 +4909,13 @@ mod tests {
             .send(UserCommand::SetPermissionMode(PermissionMode::Plan))
             .await
             .unwrap();
-        // The single sub-agent applies the mode as the command arrives.
+        // Switching into Plan mid-task is declined: the sub-agent stays in
+        // YOLO and reports the unchanged mode back instead of turning
+        // read-only halfway through the task.
         loop {
             if matches!(
                 next_event(&mut events).await,
-                AgentEvent::PermissionModeChanged { mode: PermissionMode::Plan }
+                AgentEvent::PermissionModeChanged { mode: PermissionMode::Yolo }
             ) {
                 break;
             }
@@ -4902,9 +4925,13 @@ mod tests {
         let seen = until_done(&mut events).await;
         assert!(has_tool_result(&seen, "report: attempted", false));
         assert!(
-            !dir.path().join("marker.txt").exists(),
-            "exec under a live-switched plan mode must not run"
+            dir.path().join("marker.txt").exists(),
+            "the in-flight task must keep running in its original mode"
         );
+        assert!(seen.iter().any(|event| matches!(
+            event,
+            AgentEvent::Notice(message) if message == PLAN_SWITCH_BLOCKED_NOTICE
+        )));
 
         commands.send(UserCommand::Quit).await.unwrap();
         task.await.unwrap().unwrap();

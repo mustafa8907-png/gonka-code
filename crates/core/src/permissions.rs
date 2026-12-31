@@ -99,6 +99,10 @@ impl PermissionMode {
     }
 }
 
+/// Notice emitted when a client asks for Plan mode while a task is running.
+pub const PLAN_SWITCH_BLOCKED_NOTICE: &str =
+    "plan mode cannot be enabled while a task is running; finish or stop the task first";
+
 /// What may happen to a tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {

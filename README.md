@@ -85,7 +85,7 @@ The agent can use these built-in tools:
 - **Web:** `web_search` and `web_fetch` for public web search and reading HTTP/HTTPS pages as Markdown
 - **MCP:** connected remote MCP tools, plus `mcp_login` when a server needs browser sign-in
 
-Line-numbered unified diff previews appear before file edits, and on-disk checkpoints let `/undo` walk back through earlier edits (the newest 50 edits per workspace). Plan mode (`/plan` or Shift+Tab) restricts the agent to read-only investigation and plan presentation.
+Line-numbered unified diff previews appear before file edits, and on-disk checkpoints let `/undo` walk back through earlier edits (the newest 50 edits per workspace). Plan mode (`/plan` or Shift+Tab) restricts the agent to read-only investigation and plan presentation. Switching into Plan while a task is already running is declined with a notice so the in-flight task keeps its current mode; switch after the task finishes.
 
 ### Sessions and context
 
