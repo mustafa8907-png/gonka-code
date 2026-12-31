@@ -6320,7 +6320,9 @@ mod tests {
 
     #[test]
     fn picker_filters_match_labels_and_models_case_insensitively() {
-        assert_eq!(provider_filter(Some("gonka")), vec![4]);
+        // Both the Gonka broker kind and the keyless built-in Gonka Code
+        // provider carry "gonka" in their label.
+        assert_eq!(provider_filter(Some("gonka")), vec![4, 5]);
         assert_eq!(provider_filter(Some("anthropic")), vec![0]);
         let dahl = GONKA_BROKERS.iter().position(|broker| broker.id == "dahl").unwrap();
         assert_eq!(broker_filter(Some("dahl")), vec![dahl]);
